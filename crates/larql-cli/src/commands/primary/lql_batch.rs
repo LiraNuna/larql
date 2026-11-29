@@ -7,7 +7,9 @@
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::{BlendComponent, CausalGranularity, OverlayTargetSpec};
+use larql_lql::operations::{
+    BlendComponent, CausalGranularity, OrthogonalGranularity, OverlayTargetSpec,
+};
 use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -27,6 +29,22 @@ pub(super) struct ProbeRecord {
     pub(super) prompt: Option<String>,
     #[serde(default)]
     pub(super) path: Option<String>,
+    #[serde(default, alias = "overlay_a", alias = "base", alias = "candidate")]
+    pub(super) path_a: Option<String>,
+    #[serde(
+        default,
+        alias = "overlay_b",
+        alias = "donor",
+        alias = "protect",
+        alias = "protected"
+    )]
+    pub(super) path_b: Option<String>,
+    #[serde(default)]
+    pub(super) weight: Option<f64>,
+    #[serde(default)]
+    pub(super) only_destructive: Option<bool>,
+    #[serde(default)]
+    pub(super) add_protected: Option<bool>,
     #[serde(default)]
     pub(super) output: Option<String>,
     #[serde(default, alias = "source_checkpoint")]
@@ -84,7 +102,7 @@ pub(super) struct ProbeRecord {
     #[serde(default, alias = "top_positions")]
     pub(super) top_k: Option<usize>,
     #[serde(default)]
-    pub(super) granularity: Option<CausalGranularity>,
+    pub(super) granularity: Option<String>,
 }
 
 pub fn run_prompts_jsonl(
@@ -316,7 +334,17 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                 .ok_or_else(|| "`causal_sweep` requires `prompt`".to_string())?;
             let ta = parse_target(rec.for_target.as_ref(), "for")?;
             let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
-            let gran = rec.granularity.unwrap_or(CausalGranularity::Layer);
+            let gran = match rec.granularity.as_deref().unwrap_or("layer") {
+                "layer" => CausalGranularity::Layer,
+                "matrix" => CausalGranularity::Matrix,
+                "kv_group" => CausalGranularity::KvGroup,
+                "head" => CausalGranularity::Head,
+                other => {
+                    return Err(format!(
+                        "invalid `causal_sweep` granularity `{other}` (expected layer, matrix, kv_group, or head)"
+                    ));
+                }
+            };
             let layer_list = parse_optional_layer_vec(rec.layers.as_ref())?;
             let scale = rec.scale.unwrap_or(0.0);
             let report = session
@@ -460,6 +488,66 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                 "top": top_rows,
                 "elapsed_ms": pred.elapsed_ms,
             }))
+        }
+        "overlay_interference" => {
+            let a = rec
+                .path_a
+                .as_deref()
+                .or(rec.path.as_deref())
+                .ok_or_else(|| "`overlay_interference` requires `path_a` (or `overlay_a`)".to_string())?;
+            let b = rec
+                .path_b
+                .as_deref()
+                .ok_or_else(|| "`overlay_interference` requires `path_b` (or `overlay_b`)".to_string())?;
+            let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(24);
+            let report = session
+                .overlay_interference(a, b, top_k)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
+        "project_orthogonal" => {
+            let cand = rec
+                .path_a
+                .as_deref()
+                .or(rec.path.as_deref())
+                .ok_or_else(|| "`project_orthogonal` requires `candidate` / `path_a`".to_string())?;
+            let prot = rec
+                .path_b
+                .as_deref()
+                .ok_or_else(|| "`project_orthogonal` requires `protect` / `path_b`".to_string())?;
+            let w = rec.weight.or(rec.scale).unwrap_or(1.0);
+            let gran = match rec.granularity.as_deref().unwrap_or("head") {
+                "head" => OrthogonalGranularity::Head,
+                "tensor" => OrthogonalGranularity::Tensor,
+                "row" => OrthogonalGranularity::Row,
+                other => {
+                    return Err(format!(
+                        "invalid `project_orthogonal` granularity `{other}` (expected head, tensor, or row)"
+                    ));
+                }
+            };
+            let only_dest = rec.only_destructive.unwrap_or(false);
+            let add_prot = rec.add_protected.unwrap_or(true);
+            let summary = session
+                .project_orthogonal(cand, prot, w, gran, only_dest, add_prot)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
+        }
+        "graft_overlay" => {
+            let base = rec
+                .path_a
+                .as_deref()
+                .ok_or_else(|| "`graft_overlay` requires `base` / `path_a`".to_string())?;
+            let donor = rec
+                .path_b
+                .as_deref()
+                .ok_or_else(|| "`graft_overlay` requires `donor` / `path_b`".to_string())?;
+            let targets = extract_overlay_targets(rec)?;
+            let scale = rec.scale.or(rec.weight).unwrap_or(1.0);
+            let summary = session
+                .graft_overlay(base, donor, &targets, scale)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
         }
         "export_overlay_safetensors" | "export_safetensors" => {
             let output = rec

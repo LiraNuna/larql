@@ -50,6 +50,8 @@ mod journal;
 pub mod live_weights;
 pub mod overlay;
 pub mod overlay_blend;
+pub mod overlay_interference;
+pub mod overlay_merge;
 pub mod overlay_ops;
 pub mod overlay_stats;
 pub mod postings;
@@ -65,6 +67,12 @@ pub use external_overlay::{
 pub use live_weights::{ExecutionBinding, LiveTensor, LiveWeightRefusal, LiveWeightView};
 pub use overlay::KnowledgeOverlay;
 pub use overlay_blend::blend_external_overlays;
+pub use overlay_interference::{
+    analyze_overlay_interference, HeadInterference, OverlayInterferenceReport, TensorInterference,
+};
+pub use overlay_merge::{
+    graft_external_overlays, project_orthogonal_overlays, OrthogonalGranularity,
+};
 pub use overlay_ops::{OverlayMutationResult, SliceAxis, TensorSliceEdit};
 pub use overlay_stats::OverlayIntegrityStats;
 pub use postings::{FeatureAddress, PostingIndex, PostingLookup};

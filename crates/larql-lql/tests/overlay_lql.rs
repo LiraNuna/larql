@@ -707,3 +707,150 @@ fn export_overlay_safetensors_roundtrips_mutated_overlay_bit_for_bit() {
         edited_ld.logit_diff.to_bits()
     );
 }
+
+#[test]
+fn overlay_interference_project_orthogonal_and_graft_work_in_ram() {
+    use larql_lql::operations::{OrthogonalGranularity, OverlayTargetSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_ckpt = dir.path().join("base");
+    let ckpt_a = dir.path().join("ckpt_a");
+    let ckpt_b = dir.path().join("ckpt_b");
+    let ckpt_expected_graft = dir.path().join("ckpt_expected_graft");
+    for d in [&base_ckpt, &ckpt_a, &ckpt_b, &ckpt_expected_graft] {
+        std::fs::create_dir_all(d).unwrap();
+        write_lfm3_config_and_tok(d);
+    }
+
+    let base_w = write_lfm3_shard(&base_ckpt, None, None);
+    let cols = Q_HEADS * HEAD_DIM;
+
+    // A modifies head 0 (+0.20) and head 1 (+0.10) of L1.o_proj.
+    // B modifies head 0 (-0.20 -> destructive cosine -1.0!) and head 2 (+0.25 -> orthogonal!).
+    let mut o_a = base_w.o_proj_l1.clone();
+    let mut o_b = base_w.o_proj_l1.clone();
+    let mut o_graft = base_w.o_proj_l1.clone();
+    for r in 0..HIDDEN {
+        for k in 0..HEAD_DIM {
+            // Head 0: opposite signs between A and B -> destructive collision!
+            o_a[r * cols + k] += 0.20;
+            o_b[r * cols + k] -= 0.20;
+            // Head 1: A only
+            o_a[r * cols + HEAD_DIM + k] += 0.10;
+            // Head 2: B only (orthogonal to A)
+            o_b[r * cols + 2 * HEAD_DIM + k] += 0.25;
+
+            // Expected graft of B's head 2 onto A: keeps A's heads 0 & 1 and adds B's head 2!
+            o_graft[r * cols + k] += 0.20;
+            o_graft[r * cols + HEAD_DIM + k] += 0.10;
+            o_graft[r * cols + 2 * HEAD_DIM + k] += 0.25;
+        }
+    }
+    write_lfm3_shard(&ckpt_a, None, Some(&o_a));
+    write_lfm3_shard(&ckpt_b, None, Some(&o_b));
+    write_lfm3_shard(&ckpt_expected_graft, None, Some(&o_graft));
+
+    let base_vindex = dir.path().join("base.vindex3");
+    encode_checkpoint(&base_ckpt, &base_vindex).unwrap();
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+
+    // 1. Interference analysis must flag L1.H0 as destructive (~ -1.0) and L1.H2 as non-colliding!
+    let rep = sess
+        .overlay_interference(
+            &ckpt_a.display().to_string(),
+            &ckpt_b.display().to_string(),
+            16,
+        )
+        .unwrap();
+    assert_eq!(rep.destructive_heads, 1);
+    let h0 = rep
+        .head_interference
+        .iter()
+        .find(|h| h.layer == 1 && h.head == 0 && h.matrix == "o_proj")
+        .expect("head 0 interference");
+    assert_eq!(h0.classification, "destructive");
+    assert!(
+        h0.cosine < -0.95,
+        "expected cosine ~ -1.0, got {}",
+        h0.cosine
+    );
+    assert!(
+        rep.non_colliding_b_heads
+            .get(&1)
+            .is_some_and(|hs| hs.contains(&2) && !hs.contains(&0)),
+        "head 2 should be safe to graft, head 0 should be excluded: {:?}",
+        rep.non_colliding_b_heads
+    );
+
+    // 2. Head-level orthogonal merge (B ⊥ A, add_protected = true) zeroes B's colliding head 0
+    //    component while preserving A's heads 0 & 1 AND B's orthogonal head 2!
+    let orth_sum = sess
+        .project_orthogonal(
+            &ckpt_b.display().to_string(),
+            &ckpt_a.display().to_string(),
+            1.0,
+            OrthogonalGranularity::Head,
+            false,
+            true,
+        )
+        .unwrap();
+    assert_eq!(orth_sum.overlaid_tensors, 1);
+    let orth_ld = sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    // 3. Explicit head graft of B's head 2 onto A must match expected_graft bit-for-bit
+    //    (and match the orthogonal merge because head 0 collision projected to exact 0)!
+    sess.graft_overlay(
+        &ckpt_a.display().to_string(),
+        &ckpt_b.display().to_string(),
+        &[OverlayTargetSpec {
+            layer: Some(1),
+            head: Some(2),
+            matrix: Some("o_proj".into()),
+            ..Default::default()
+        }],
+        1.0,
+    )
+    .unwrap();
+    let graft_ld = sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    sess.execute(
+        &parse(&format!(
+            r#"OVERLAY SAFETENSORS "{}";"#,
+            q(&ckpt_expected_graft)
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let expected_ld = sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        graft_ld.logit_diff.to_bits(),
+        expected_ld.logit_diff.to_bits()
+    );
+    assert!(
+        (orth_ld.logit_diff - expected_ld.logit_diff).abs() < 1e-4,
+        "head-orthogonal merge {} should match non-colliding graft {}",
+        orth_ld.logit_diff,
+        expected_ld.logit_diff
+    );
+}

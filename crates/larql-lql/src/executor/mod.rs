@@ -68,7 +68,10 @@ pub mod operations {
     pub use crate::ast::{
         CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,
     };
-    pub use larql_vindex::format::vindex3::knowledge::OverlayMutationResult;
+    pub use larql_vindex::format::vindex3::knowledge::{
+        HeadInterference, OrthogonalGranularity, OverlayInterferenceReport, OverlayMutationResult,
+        TensorInterference,
+    };
     pub use larql_vindex::format::vindex3::stored_tensor::{BareName, TensorListing};
     pub use larql_vindex::format::vindex3::weight_patch::structured::OperandBits;
     pub use larql_vindex::format::vindex3::weight_patch::LowRankColumnsOp;

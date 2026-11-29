@@ -36,6 +36,7 @@ mod low_rank;
 mod npy;
 mod npy_output;
 mod overlay;
+mod overlay_merge_ops;
 mod overlay_ops;
 mod overrides;
 mod patch_unit;
