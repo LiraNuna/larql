@@ -72,7 +72,7 @@ pub struct DiffLogitDiffReport {
     pub elapsed_ms: f64,
 }
 
-enum ContrastivePlan {
+pub(super) enum ContrastivePlan {
     Fixed {
         id_a: u32,
         label_a: String,
@@ -92,21 +92,21 @@ enum ContrastivePlan {
 }
 
 impl ContrastivePlan {
-    fn uses_max_other(&self) -> bool {
+    pub(super) fn uses_max_other(&self) -> bool {
         !matches!(self, Self::Fixed { .. })
     }
 }
 
-struct EvaluatedPair {
-    id_a: u32,
-    label_a: String,
-    logit_a: f32,
-    id_b: u32,
-    label_b: String,
-    logit_b: f32,
+pub(super) struct EvaluatedPair {
+    pub(super) id_a: u32,
+    pub(super) label_a: String,
+    pub(super) logit_a: f32,
+    pub(super) id_b: u32,
+    pub(super) label_b: String,
+    pub(super) logit_b: f32,
 }
 
-fn plan_contrastive_targets(
+pub(super) fn plan_contrastive_targets(
     tokenizer: &larql_vindex::tokenizers::Tokenizer,
     target_a: &DlaTarget,
     target_b: &DlaTarget,
@@ -157,7 +157,7 @@ fn plan_contrastive_targets(
     }
 }
 
-fn evaluate_contrastive_pair(
+pub(super) fn evaluate_contrastive_pair(
     runtime: &V3Runtime,
     tokenizer: &larql_vindex::tokenizers::Tokenizer,
     ops: &PreparedOperands,
@@ -565,7 +565,7 @@ pub(super) fn forward_final_hidden(
     )
 }
 
-fn forward_final_hidden_capturing(
+pub(super) fn forward_final_hidden_capturing(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
     prepared_cache: &PreparedCache,
@@ -705,7 +705,7 @@ fn forward_final_hidden_capturing(
     extract_final_hidden(out.exit)
 }
 
-fn forward_final_hidden_resumed(
+pub(super) fn forward_final_hidden_resumed(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
     prompt_ids: &[u32],

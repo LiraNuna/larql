@@ -517,3 +517,60 @@ fn logit_diff_and_diff_logit_diff_support_max_other_and_except() {
             < 1e-5
     );
 }
+
+#[test]
+fn multi_pair_and_multi_position_logit_diff_matches_individual_prefills_bit_for_bit() {
+    let (dir, vindex) = build_lfm3_fixture();
+    let ov_dir = dir.path().join("ov_l1");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 3131),
+    );
+    ov.write(&ov_dir);
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_dir))).unwrap())
+        .unwrap();
+
+    // Reference individual prefix prefills:
+    //   pos -2 of "alpha beta gamma" == last pos of "alpha beta"
+    //   pos -1 of "alpha beta gamma" == last pos of "alpha beta gamma"
+    let p_a = (
+        DlaTarget::Text("gamma".into()),
+        DlaTarget::Text("alpha".into()),
+    );
+    let p_b = (DlaTarget::Text("beta".into()), DlaTarget::Id(4));
+    let ref_pos0_a = sess
+        .diff_logit_diff("alpha beta", p_a.0.clone(), p_a.1.clone())
+        .unwrap();
+    let ref_pos0_b = sess
+        .diff_logit_diff("alpha beta", p_b.0.clone(), p_b.1.clone())
+        .unwrap();
+    let ref_pos1_a = sess
+        .diff_logit_diff("alpha beta gamma", p_a.0.clone(), p_a.1.clone())
+        .unwrap();
+    let ref_pos1_b = sess
+        .diff_logit_diff("alpha beta gamma", p_b.0.clone(), p_b.1.clone())
+        .unwrap();
+
+    // Single-prefill multi-position + multi-pair diff_logit_diff_multi!
+    let multi = sess
+        .diff_logit_diff_multi("alpha beta gamma", &[p_a, p_b], Some(&[-2, -1]))
+        .unwrap();
+    assert_eq!(multi.positions.len(), 2);
+    assert_eq!(multi.entries.len(), 4);
+    assert_eq!(multi.resume_layer, Some(1));
+
+    let expected = [ref_pos0_a, ref_pos0_b, ref_pos1_a, ref_pos1_b];
+    for (got, exp) in multi.entries.iter().zip(expected.iter()) {
+        assert!((got.base_logit_diff - exp.base_logit_diff).abs() < 1e-5);
+        assert!((got.candidate_logit_diff - exp.candidate_logit_diff).abs() < 1e-5);
+        assert!((got.delta_logit_diff - exp.delta_logit_diff).abs() < 1e-5);
+    }
+}

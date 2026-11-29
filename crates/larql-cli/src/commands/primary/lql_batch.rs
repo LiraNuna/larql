@@ -64,6 +64,10 @@ struct ProbeRecord {
     tensor: Option<String>,
     #[serde(default, alias = "overlays", alias = "components")]
     sources: Option<Vec<BlendComponent>>,
+    #[serde(default)]
+    pairs: Option<Vec<Value>>,
+    #[serde(default)]
+    positions: Option<Vec<isize>>,
 }
 
 pub fn run_prompts_jsonl(
@@ -292,18 +296,33 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                 .prompt
                 .as_deref()
                 .ok_or_else(|| format!("`{op}` requires `prompt`"))?;
-            let ta = parse_target(rec.for_target.as_ref(), "for")?;
-            let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
-            if op == "diff_logit_diff" {
-                let report = session
-                    .diff_logit_diff(prompt, ta, tb)
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(&report).map_err(|e| e.to_string())
+            if rec.pairs.is_some() || rec.positions.is_some() {
+                let pairs = parse_pairs(rec)?;
+                if op == "diff_logit_diff" {
+                    let report = session
+                        .diff_logit_diff_multi(prompt, &pairs, rec.positions.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                } else {
+                    let report = session
+                        .logit_diff_multi(prompt, &pairs, rec.positions.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                }
             } else {
-                let report = session
-                    .logit_diff(prompt, ta, tb)
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(&report).map_err(|e| e.to_string())
+                let ta = parse_target(rec.for_target.as_ref(), "for")?;
+                let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+                if op == "diff_logit_diff" {
+                    let report = session
+                        .diff_logit_diff(prompt, ta, tb)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                } else {
+                    let report = session
+                        .logit_diff(prompt, ta, tb)
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                }
             }
         }
         "dla" | "diff_dla" => {
@@ -485,6 +504,30 @@ fn format_progress_meta(data: &Value) -> String {
 fn parse_target(val: Option<&Value>, field: &str) -> Result<DlaTarget, String> {
     let v = val.ok_or_else(|| format!("missing required `{field}` target field"))?;
     parse_target_value(v, field, true)
+}
+
+fn parse_pairs(rec: &ProbeRecord) -> Result<Vec<(DlaTarget, DlaTarget)>, String> {
+    if let Some(ref raw_pairs) = rec.pairs {
+        if raw_pairs.is_empty() {
+            return Err("`pairs` array must not be empty".to_string());
+        }
+        let mut out = Vec::with_capacity(raw_pairs.len());
+        for (i, item) in raw_pairs.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| format!("`pairs[{i}]` must be an object with `for` and `vs`"))?;
+            let fa = obj.get("for").or_else(|| obj.get("target_a"));
+            let fb = obj.get("vs").or_else(|| obj.get("target_b"));
+            out.push((
+                parse_target(fa, &format!("pairs[{i}].for"))?,
+                parse_target(fb, &format!("pairs[{i}].vs"))?,
+            ));
+        }
+        return Ok(out);
+    }
+    let ta = parse_target(rec.for_target.as_ref(), "for")?;
+    let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+    Ok(vec![(ta, tb)])
 }
 
 fn parse_target_value(v: &Value, field: &str, allow_max_other: bool) -> Result<DlaTarget, String> {

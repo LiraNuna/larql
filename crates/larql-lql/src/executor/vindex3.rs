@@ -29,6 +29,7 @@ mod export_weight;
 mod generate;
 mod live;
 mod logit_diff;
+mod logit_diff_multi;
 mod low_rank;
 mod npy;
 mod npy_output;
@@ -49,6 +50,9 @@ pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta,
 pub use export_weight::WeightRead;
 pub(crate) use live::{live_weight_lines, nothing_in_effect_line};
 pub use logit_diff::{DiffLogitDiffReport, LogitDiffReport};
+pub use logit_diff_multi::{
+    MultiDiffLogitDiffEntry, MultiDiffLogitDiffReport, MultiLogitDiffEntry, MultiLogitDiffReport,
+};
 pub use low_rank::{operand_bits_from_values, operand_origin, OperandValues, StagedLowRank};
 pub use npy::{npy_file_bytes, NpyDescr};
 pub use overlay_ops::{BlendComponent, OverlayTargetSpec};

@@ -650,6 +650,15 @@ impl PreparedOperands {
         self.final_norm.as_ref()
     }
 
+    /// Apply the prepared final norm to a single residual row (or clone `row` if the component
+    /// declares no final norm). Used by multi-position logit-diff evaluation.
+    pub fn apply_final_norm<B: PlanBackend + ?Sized>(&self, backend: &B, row: &[f32]) -> Vec<f32> {
+        match &self.final_norm {
+            Some(norm) => norm.apply(backend, row),
+            None => row.to_vec(),
+        }
+    }
+
     pub(in super::super) fn output(&self) -> Option<&(OutputOp, LoadedWeight)> {
         self.output.as_deref()
     }
