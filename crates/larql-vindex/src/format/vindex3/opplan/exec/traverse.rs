@@ -337,6 +337,13 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
         if index < start_layer {
             continue;
         }
+        if let Some((req, out)) = taps.as_mut() {
+            if req.layer_inputs.contains(&index) {
+                if let Plane::Rows(rows) = &h {
+                    out.layer_inputs.insert(index, rows.clone());
+                }
+            }
+        }
         let capture = kv.as_mut().map(|state| (&mut **state, index));
         let trace = execute_layer(
             &plan.layers[index],
@@ -354,6 +361,14 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
             taps.as_mut().map(|(req, out)| (*req, &mut **out)),
         )?;
         sink(PlaneEvent::Layer { index, trace })?;
+    }
+    let end_layer = first + ops.layers().len();
+    if let Some((req, out)) = taps.as_mut() {
+        if req.layer_inputs.contains(&end_layer) {
+            if let Plane::Rows(rows) = &h {
+                out.layer_inputs.insert(end_layer, rows.clone());
+            }
+        }
     }
 
     // ── The exit ──

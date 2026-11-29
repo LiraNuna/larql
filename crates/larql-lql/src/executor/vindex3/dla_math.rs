@@ -1,15 +1,222 @@
 //! Exact linear-algebra and token-resolution helpers for Direct Logit Attribution (`DLA`).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use larql_inference::vindex3::PlaneEvent;
 use larql_models::config::NormType;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
-use larql_vindex::format::vindex3::opplan::exec::Plane;
+use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
+use larql_vindex::format::vindex3::opplan::exec::{
+    execute_prepared_position_exits_with_taps, execute_prepared_prefill_position_exits_resumed,
+    execute_prepared_prefill_position_exits_with_taps, prefill_prepared_embeds,
+    requires_continuation, BatchTapOutput, BatchTapRequest, ObservedPrefill, Plane, ResumePoint,
+};
 use larql_vindex::format::vindex3::opplan::{LayerAttention, NormOp, OperandRef};
 use larql_vindex::VindexError;
 
+use super::{
+    prefix_cache, v3_continuation, BaseLayerCheckpoint, PrefixCacheKey, PreparedCache,
+    PreparedCacheKey, SoftPromptState, V3Runtime,
+};
 use crate::ast::{CaptureLayers, DlaTarget};
 use crate::error::LqlError;
+
+/// Optional frozen-prefix residual checkpointing instructions for [`super::dla::compute_dla_on`].
+#[derive(Default)]
+pub(super) struct DlaCheckpointOpts {
+    /// When running unpatched Base, tap and cache `h[layer]` in `prepared_cache`.
+    pub capture_layer: Option<usize>,
+    /// When running a sparse Candidate whose layers `0..layer` match Base, resume at `layer`.
+    pub resume_from: Option<(usize, Arc<BaseLayerCheckpoint>)>,
+}
+
+/// Captured residual vectors and tap planes from a single DLA traversal.
+pub(super) struct DlaTraversalResult {
+    pub observed: ObservedPrefill,
+    pub tap_out: BatchTapOutput,
+    pub h_emb: Option<Vec<f32>>,
+    pub post_attn: Vec<Option<Vec<f32>>>,
+    pub post_layer: Vec<Option<Vec<f32>>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_dla_traversal(
+    runtime: &V3Runtime,
+    prepared_cache: &PreparedCache,
+    ops: &PreparedOperands,
+    cache_key: Option<PreparedCacheKey>,
+    soft_prompt: Option<&SoftPromptState>,
+    prompt_ids: &[u32],
+    taps: &mut BatchTapRequest,
+    ckpt_opts: &DlaCheckpointOpts,
+) -> Result<DlaTraversalResult, LqlError> {
+    let plan = runtime.plan();
+    let last = prompt_ids.len() - 1;
+    let capture_layer = ckpt_opts.capture_layer.filter(|&l| {
+        l > 0
+            && l <= plan.layers.len()
+            && soft_prompt.is_none()
+            && ckpt_opts.resume_from.is_none()
+            && prepared_cache.get_base_layer_exact(prompt_ids, l).is_none()
+    });
+    if let Some(l) = capture_layer {
+        taps.layer_inputs.insert(l);
+    }
+
+    let mut h_emb: Option<Vec<f32>> = None;
+    let mut post_attn: Vec<Option<Vec<f32>>> = vec![None; plan.layers.len()];
+    let mut post_layer: Vec<Option<Vec<f32>>> = vec![None; plan.layers.len()];
+
+    if let Some((rl, ref ckpt)) = ckpt_opts.resume_from {
+        h_emb = ckpt.emb_last.clone();
+        if ckpt.post_attn_last.len() == rl && ckpt.post_layer_last.len() == rl {
+            for idx in 0..rl {
+                post_attn[idx] = Some(ckpt.post_attn_last[idx].clone());
+                post_layer[idx] = Some(ckpt.post_layer_last[idx].clone());
+            }
+        }
+        let mut sink = |event: PlaneEvent| {
+            if let PlaneEvent::Layer { index, trace } = event {
+                post_attn[index] = plane_rows(&trace.post_attention, "post_attention")?
+                    .last()
+                    .cloned();
+                post_layer[index] = plane_rows(&trace.post_layer, "post_layer")?.last().cloned();
+            }
+            Ok(())
+        };
+        let mut kv = v3_continuation(runtime)?.build();
+        let resume = ResumePoint {
+            next_layer: rl,
+            hidden: Plane::Rows(ckpt.rows.clone()),
+        };
+        let (observed, tap_out) = execute_prepared_prefill_position_exits_resumed(
+            plan,
+            ops,
+            prompt_ids,
+            runtime.backend(),
+            &mut *kv,
+            Some(resume),
+            &[last],
+            taps,
+            &mut sink,
+        )
+        .map_err(|e| LqlError::exec("DLA resumed forward pass failed", e))?;
+        return Ok(DlaTraversalResult {
+            observed,
+            tap_out,
+            h_emb,
+            post_attn,
+            post_layer,
+        });
+    }
+
+    let mut sink = |event: PlaneEvent| {
+        match event {
+            PlaneEvent::Embedded(plane) => {
+                h_emb = plane_rows(plane, "embedding")?.last().cloned();
+            }
+            PlaneEvent::Layer { index, trace } => {
+                post_attn[index] = plane_rows(&trace.post_attention, "post_attention")?
+                    .last()
+                    .cloned();
+                post_layer[index] = plane_rows(&trace.post_layer, "post_layer")?.last().cloned();
+            }
+            _ => {}
+        }
+        Ok(())
+    };
+
+    let can_prefix_cache = prefix_cache::plan_supports_prefix_cache(runtime);
+    let (observed, mut tap_out, prefix_len) =
+        if let Some(ref wkey) = cache_key.filter(|_| can_prefix_cache) {
+            let pkey = PrefixCacheKey {
+                weights: wkey.clone(),
+                soft_prompt_sha256: soft_prompt.map(|sp| sp.sha256.clone()),
+            };
+            let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state(
+                runtime,
+                ops,
+                prepared_cache.prefix(),
+                &pkey,
+                soft_prompt,
+                prompt_ids,
+                last,
+            )?;
+            let local_last = last - prefix_len;
+            let (obs, to) = execute_prepared_prefill_position_exits_with_taps(
+                plan,
+                ops,
+                &prompt_ids[prefix_len..],
+                runtime.backend(),
+                &mut kv,
+                &[local_last],
+                taps,
+                &mut sink,
+            )
+            .map_err(|e| LqlError::exec("DLA forward pass failed", e))?;
+            prepared_cache.prefix().record_snapshot(
+                &pkey,
+                prompt_ids.to_vec(),
+                kv,
+                obs.output.logits.clone(),
+            );
+            (obs, to, prefix_len)
+        } else if let Some(sp) = soft_prompt {
+            let mut kv = v3_continuation(runtime)?.build();
+            prefill_prepared_embeds(plan, ops, &sp.embeds, runtime.backend(), &mut *kv)
+                .map_err(|e| LqlError::exec("soft-prompt prefix prefill failed", e))?;
+            let (obs, to) = execute_prepared_prefill_position_exits_with_taps(
+                plan,
+                ops,
+                prompt_ids,
+                runtime.backend(),
+                &mut *kv,
+                &[last],
+                taps,
+                &mut sink,
+            )
+            .map_err(|e| LqlError::exec("DLA forward pass failed", e))?;
+            (obs, to, 0)
+        } else {
+            let continuation = v3_continuation(runtime)?;
+            let state = requires_continuation(plan).then(|| continuation.build());
+            let (obs, to) = execute_prepared_position_exits_with_taps(
+                plan,
+                ops,
+                prompt_ids,
+                runtime.backend(),
+                state,
+                &[last],
+                taps,
+                &mut sink,
+            )
+            .map_err(|e| LqlError::exec("DLA forward pass failed", e))?;
+            (obs, to, 0)
+        };
+
+    if let Some(l) = capture_layer {
+        if let Some(new_rows) = tap_out.layer_inputs.remove(&l) {
+            prepared_cache.record_base_layer_tap(
+                prompt_ids,
+                l,
+                prefix_len,
+                new_rows,
+                h_emb.clone(),
+                &post_attn,
+                &post_layer,
+            );
+        }
+    }
+
+    Ok(DlaTraversalResult {
+        observed,
+        tap_out,
+        h_emb,
+        post_attn,
+        post_layer,
+    })
+}
 
 pub(super) fn resolve_dla_layers(
     spec: Option<&CaptureLayers>,

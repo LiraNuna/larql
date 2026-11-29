@@ -5,14 +5,16 @@
 //! full 128K-row vocabulary projection — evaluating ONLY the 2 requested target rows via
 //! `PreparedOperands::head_over_normed_for_tokens` with bit-exact parity against `DLA` and `INFER`.
 
+use larql_inference::vindex3::PlaneEvent;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
-    prefill_prepared_embeds, prefill_prepared_hidden, FinalState,
+    prefill_prepared_embeds, prefill_prepared_hidden, prefill_prepared_hidden_resumed,
+    BatchTapOutput, BatchTapRequest, FinalState, Plane, ResumePoint,
 };
 use serde::Serialize;
 
-use super::dla_math::{dot_f64, load_two_rows, resolve_dla_target};
+use super::dla_math::{dot_f64, load_two_rows, plane_rows, resolve_dla_target};
 use super::{
     encode_raw_prompt, prefix_cache, prepared_operands_for_base, prepared_operands_for_session,
     v3_continuation, PrefixCacheKey, PreparedCache, PreparedCacheKey, SoftPromptState, V3Runtime,
@@ -63,6 +65,8 @@ pub struct DiffLogitDiffReport {
     pub candidate_has_weight_edits: bool,
     pub candidate_has_soft_prompt: bool,
     pub base_cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_layer: Option<usize>,
     pub elapsed_ms: f64,
 }
 
@@ -356,17 +360,37 @@ impl Session {
 
         let start = std::time::Instant::now();
         let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+        let (cand_ops, cand_overrides, cand_key) =
+            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+        let soft_prompt = prepared_cache.soft_prompt();
+        let candidate_has_weight_edits = cand_overrides.is_some();
+        let candidate_has_soft_prompt = soft_prompt.is_some();
+
+        let dirty_layer = (!candidate_has_soft_prompt)
+            .then(|| {
+                cand_overrides.as_ref().and_then(|ov| {
+                    cand_ops.first_dirty_layer_vs(
+                        runtime.plan(),
+                        &base_ops,
+                        OperandSource::overlaid(runtime.store(), ov),
+                    )
+                })
+            })
+            .flatten()
+            .filter(|&l| l > 0);
+
         let (base_hidden, base_cached) =
             if let Some(cached) = prepared_cache.get_base_hidden(&prompt_ids) {
                 (cached, true)
             } else {
-                let h = forward_final_hidden(
+                let h = forward_final_hidden_capturing(
                     runtime,
                     &base_ops,
                     prepared_cache,
                     Some(&base_key),
                     None,
                     &prompt_ids,
+                    dirty_layer,
                 )?;
                 prepared_cache.put_base_hidden(prompt_ids.clone(), h.clone());
                 (h, false)
@@ -381,12 +405,7 @@ impl Session {
         )?;
         let base_logit_diff = base_eval.logit_a - base_eval.logit_b;
 
-        let (cand_ops, cand_overrides, cand_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
-        let candidate_has_weight_edits = cand_overrides.is_some();
-        let candidate_has_soft_prompt = soft_prompt.is_some();
-
+        let mut resume_layer = None;
         let cand_eval = if !candidate_has_weight_edits && !candidate_has_soft_prompt {
             EvaluatedPair {
                 id_a: base_eval.id_a,
@@ -397,14 +416,21 @@ impl Session {
                 logit_b: base_eval.logit_b,
             }
         } else {
-            let cand_hidden = forward_final_hidden(
-                runtime,
-                &cand_ops,
-                prepared_cache,
-                cand_key.as_ref(),
-                soft_prompt.as_deref(),
-                &prompt_ids,
-            )?;
+            let cand_hidden = if let Some((rl, ckpt)) = dirty_layer
+                .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids, max_l))
+            {
+                resume_layer = Some(rl);
+                forward_final_hidden_resumed(runtime, &cand_ops, &prompt_ids, rl, &ckpt.rows)?
+            } else {
+                forward_final_hidden(
+                    runtime,
+                    &cand_ops,
+                    prepared_cache,
+                    cand_key.as_ref(),
+                    soft_prompt.as_deref(),
+                    &prompt_ids,
+                )?
+            };
             let cand_source = match &cand_overrides {
                 Some(ov) => OperandSource::overlaid(runtime.store(), ov),
                 None => runtime.operands(),
@@ -441,6 +467,7 @@ impl Session {
             candidate_has_weight_edits,
             candidate_has_soft_prompt,
             base_cached,
+            resume_layer,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -512,14 +539,91 @@ pub(super) fn forward_final_hidden(
     soft_prompt: Option<&SoftPromptState>,
     prompt_ids: &[u32],
 ) -> Result<Vec<f32>, LqlError> {
+    forward_final_hidden_capturing(
+        runtime,
+        ops,
+        prepared_cache,
+        weight_key,
+        soft_prompt,
+        prompt_ids,
+        None,
+    )
+}
+
+fn forward_final_hidden_capturing(
+    runtime: &V3Runtime,
+    ops: &PreparedOperands,
+    prepared_cache: &PreparedCache,
+    weight_key: Option<&PreparedCacheKey>,
+    soft_prompt: Option<&SoftPromptState>,
+    prompt_ids: &[u32],
+    capture_layer: Option<usize>,
+) -> Result<Vec<f32>, LqlError> {
     let plan = runtime.plan();
+    let want_layer = capture_layer.filter(|&l| {
+        l > 0
+            && l <= plan.layers.len()
+            && soft_prompt.is_none()
+            && prepared_cache.get_base_layer_exact(prompt_ids, l).is_none()
+    });
+    let mut tap_req = BatchTapRequest::default();
+    if let Some(l) = want_layer {
+        tap_req.layer_inputs.insert(l);
+    }
+    let mut tap_out = BatchTapOutput::default();
+    let mut emb_last: Option<Vec<f32>> = None;
+    let mut post_attn: Vec<Option<Vec<f32>>> = if let Some(l) = want_layer {
+        vec![None; l]
+    } else {
+        Vec::new()
+    };
+    let mut post_layer: Vec<Option<Vec<f32>>> = if let Some(l) = want_layer {
+        vec![None; l]
+    } else {
+        Vec::new()
+    };
+    let mut sink = |event: PlaneEvent| {
+        if let Some(limit) = want_layer {
+            match event {
+                PlaneEvent::Embedded(plane) => {
+                    emb_last = plane_rows(plane, "embedding")?.last().cloned();
+                }
+                PlaneEvent::Layer { index, trace } if index < limit => {
+                    post_attn[index] = plane_rows(&trace.post_attention, "post_attention")?
+                        .last()
+                        .cloned();
+                    post_layer[index] =
+                        plane_rows(&trace.post_layer, "post_layer")?.last().cloned();
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+
+    let record_checkpoint = |prefix_len: usize,
+                             tap_out: &mut BatchTapOutput,
+                             emb_last: Option<Vec<f32>>,
+                             post_attn: &[Option<Vec<f32>>],
+                             post_layer: &[Option<Vec<f32>>]| {
+        if let Some(l) = want_layer {
+            if let Some(new_rows) = tap_out.layer_inputs.remove(&l) {
+                prepared_cache.record_base_layer_tap(
+                    prompt_ids, l, prefix_len, new_rows, emb_last, post_attn, post_layer,
+                );
+            }
+        }
+    };
+
     if let Some(wkey) = weight_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime)) {
         let pkey = PrefixCacheKey {
             weights: wkey.clone(),
             soft_prompt_sha256: soft_prompt.map(|sp| sp.sha256.clone()),
         };
-        if let Some(hit) = prepared_cache.prefix().find_exact_hidden(&pkey, prompt_ids) {
-            return Ok(hit);
+        if want_layer.is_none() {
+            if let Some(hit) = prepared_cache.prefix().find_exact_hidden(&pkey, prompt_ids) {
+                return Ok(hit);
+            }
         }
         let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state(
             runtime,
@@ -530,15 +634,29 @@ pub(super) fn forward_final_hidden(
             prompt_ids,
             prompt_ids.len().saturating_sub(1),
         )?;
-        let out = prefill_prepared_hidden(
-            plan,
-            ops,
-            &prompt_ids[prefix_len..],
-            runtime.backend(),
-            &mut kv,
-        )
+        let out = if want_layer.is_some() {
+            prefill_prepared_hidden_resumed(
+                plan,
+                ops,
+                &prompt_ids[prefix_len..],
+                runtime.backend(),
+                &mut kv,
+                None,
+                &mut sink,
+                Some((&tap_req, &mut tap_out)),
+            )
+        } else {
+            prefill_prepared_hidden(
+                plan,
+                ops,
+                &prompt_ids[prefix_len..],
+                runtime.backend(),
+                &mut kv,
+            )
+        }
         .map_err(|e| LqlError::exec("LOGIT DIFF forward pass failed", e))?;
         let hidden = extract_final_hidden(out.exit)?;
+        record_checkpoint(prefix_len, &mut tap_out, emb_last, &post_attn, &post_layer);
         prepared_cache.prefix().record_snapshot_hidden(
             &pkey,
             prompt_ids.to_vec(),
@@ -553,8 +671,48 @@ pub(super) fn forward_final_hidden(
         prefill_prepared_embeds(plan, ops, &sp.embeds, runtime.backend(), &mut *kv)
             .map_err(|e| LqlError::exec("soft-prompt prefix prefill failed", e))?;
     }
-    let out = prefill_prepared_hidden(plan, ops, prompt_ids, runtime.backend(), &mut *kv)
-        .map_err(|e| LqlError::exec("LOGIT DIFF forward pass failed", e))?;
+    let out = if want_layer.is_some() {
+        prefill_prepared_hidden_resumed(
+            plan,
+            ops,
+            prompt_ids,
+            runtime.backend(),
+            &mut *kv,
+            None,
+            &mut sink,
+            Some((&tap_req, &mut tap_out)),
+        )
+    } else {
+        prefill_prepared_hidden(plan, ops, prompt_ids, runtime.backend(), &mut *kv)
+    }
+    .map_err(|e| LqlError::exec("LOGIT DIFF forward pass failed", e))?;
+    record_checkpoint(0, &mut tap_out, emb_last, &post_attn, &post_layer);
+    extract_final_hidden(out.exit)
+}
+
+fn forward_final_hidden_resumed(
+    runtime: &V3Runtime,
+    ops: &PreparedOperands,
+    prompt_ids: &[u32],
+    resume_layer: usize,
+    layer_rows: &[Vec<f32>],
+) -> Result<Vec<f32>, LqlError> {
+    let mut kv = v3_continuation(runtime)?.build();
+    let resume = ResumePoint {
+        next_layer: resume_layer,
+        hidden: Plane::Rows(layer_rows.to_vec()),
+    };
+    let out = prefill_prepared_hidden_resumed(
+        runtime.plan(),
+        ops,
+        prompt_ids,
+        runtime.backend(),
+        &mut *kv,
+        Some(resume),
+        &mut |_| Ok(()),
+        None,
+    )
+    .map_err(|e| LqlError::exec("LOGIT DIFF resumed forward pass failed", e))?;
     extract_final_hidden(out.exit)
 }
 

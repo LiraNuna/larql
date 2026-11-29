@@ -443,6 +443,56 @@ impl PreparedOperands {
         prepared.place(backend);
         Ok(prepared)
     }
+
+    /// Lowest layer index where `self` differs from `base` under `store` (`0` if the embedding
+    /// differs, `plan.layers.len()` if every layer matches and only exit operands differ, or
+    /// `None` if `self` and `base` are identical or the stack is not a single-stream full stack).
+    ///
+    /// Guarantees that resuming `self` from `ResumePoint { next_layer: L, hidden: base_h[L] }`
+    /// is bit-identical to running `self` from layer 0.
+    pub fn first_dirty_layer_vs(
+        &self,
+        plan: &ComponentOpPlan,
+        base: &PreparedOperands,
+        store: OperandSource<'_>,
+    ) -> Option<usize> {
+        if self.slice != ExecutionSlice::Full
+            || base.slice != ExecutionSlice::Full
+            || !plan.residual_topology.is_single_stream()
+            || self.carries_attention_residual()
+            || base.carries_attention_residual()
+        {
+            return None;
+        }
+        if let Some(embedding) = &plan.embedding {
+            if !op_untouched(&embedding.table, store) {
+                return Some(0);
+            }
+        }
+        for (index, layer) in plan.layers.iter().enumerate() {
+            if !layer_reusable(layer, index, &self.realizations, &base.realizations, store) {
+                return Some(index);
+            }
+        }
+        if let Some(norm) = &plan.final_norm {
+            if !op_untouched(&norm.weight, store) {
+                return Some(plan.layers.len());
+            }
+        }
+        if let Some(output) = &plan.output {
+            if !op_untouched(&output.projection, store)
+                || !same_pinned_realization(
+                    &self.realizations,
+                    &base.realizations,
+                    &output.projection,
+                    Operation::OutputHead,
+                )
+            {
+                return Some(plan.layers.len());
+            }
+        }
+        None
+    }
 }
 
 fn same_pinned_realization(

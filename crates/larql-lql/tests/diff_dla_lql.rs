@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use larql_lql::operations::{npy_file_bytes, DlaTarget, NpyDescr};
+use larql_lql::operations::{npy_file_bytes, CaptureLayers, DlaTarget, NpyDescr};
 use larql_lql::{parse, run_batch_json_in, Session, Statement};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
 use larql_vindex::format::vindex3::fixtures::{lcg_values, norm_values, ShardBuilder};
@@ -274,4 +274,150 @@ fn parses_diff_dla_and_computes_exact_deltas_against_base() {
     assert_eq!(data["head_deltas"].as_array().unwrap().len(), 4);
     assert_eq!(data["column_deltas"].as_array().unwrap().len(), 4);
     assert_eq!(data["channel_deltas"].as_array().unwrap().len(), 4);
+}
+
+#[test]
+fn frozen_prefix_checkpoint_resumes_at_first_dirty_layer_bit_for_bit() {
+    let (dir, vindex) = build_lfm3_fixture();
+
+    // Build an L1-only safetensors overlay (`first_dirty_layer == 1`, L0 untouched!).
+    let ov_l1_dir = dir.path().join("ov_l1");
+    std::fs::create_dir_all(&ov_l1_dir).unwrap();
+    let mut ov_l1 = ShardBuilder::new();
+    push_bf16(
+        &mut ov_l1,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 9001),
+    );
+    ov_l1.write(&ov_l1_dir);
+
+    // Reference full L0->L1 forward pass on the L1-overlaid model (no resume).
+    let mut ref_sess = Session::new();
+    ref_sess
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    ref_sess
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+    let ref_ld = ref_sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    let ref_dla_l1 = ref_sess
+        .dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            Some(&CaptureLayers::One(1)),
+            Some(24),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    let ref_dla_all = ref_sess
+        .dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Diff session: Base runs once and captures `h[1]`; Candidate resumes at `L1`!
+    let mut diff_sess = Session::new();
+    diff_sess
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    diff_sess
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+
+    let dld = diff_sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(!dld.base_cached);
+    assert_eq!(dld.resume_layer, Some(1));
+    assert_eq!(dld.candidate_logit_a.to_bits(), ref_ld.logit_a.to_bits());
+    assert_eq!(dld.candidate_logit_b.to_bits(), ref_ld.logit_b.to_bits());
+    assert_eq!(
+        dld.candidate_logit_diff.to_bits(),
+        ref_ld.logit_diff.to_bits()
+    );
+
+    // DIFF DLA AT LAYER 1 (with head & column taps) also resumes at L1 with exact parity!
+    let ddla_l1 = diff_sess
+        .diff_dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            Some(&CaptureLayers::One(1)),
+            Some(4),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    assert_eq!(ddla_l1.resume_layer, Some(1));
+    assert_eq!(
+        ddla_l1.candidate_logit_diff.to_bits(),
+        ref_dla_l1.exact_logit_diff.to_bits()
+    );
+    assert!(
+        (ddla_l1.layer_deltas[0].candidate_layer_dla - ref_dla_l1.layers[0].layer_dla).abs() < 1e-5
+    );
+    assert_eq!(ddla_l1.head_deltas.len(), 4);
+    assert_eq!(ddla_l1.column_deltas.len(), 4);
+
+    // Full-stack layer-only DIFF DLA (layers 0..2) ALSO resumes at L1 using saved prefix planes!
+    let ddla_all = diff_sess
+        .diff_dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(ddla_all.resume_layer, Some(1));
+    assert_eq!(ddla_all.layer_deltas.len(), 2);
+    for (row, ref_row) in ddla_all.layer_deltas.iter().zip(ref_dla_all.layers.iter()) {
+        assert!((row.candidate_operator_dla - ref_row.operator_dla).abs() < 1e-5);
+        assert!((row.candidate_ffn_dla - ref_row.ffn_dla).abs() < 1e-5);
+    }
+
+    // Now swap to an L0-dirty overlay (`first_dirty_layer == 0`) — must fail closed (no resume!).
+    let ov_l0_dir = dir.path().join("ov_l0");
+    std::fs::create_dir_all(&ov_l0_dir).unwrap();
+    let mut ov_l0 = ShardBuilder::new();
+    push_bf16(
+        &mut ov_l0,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &lcg_values(HIDDEN * INTERMEDIATE, 7777),
+    );
+    ov_l0.write(&ov_l0_dir);
+    diff_sess
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l0_dir))).unwrap())
+        .unwrap();
+    let dld_l0 = diff_sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(dld_l0.base_cached);
+    assert_eq!(dld_l0.resume_layer, None);
 }

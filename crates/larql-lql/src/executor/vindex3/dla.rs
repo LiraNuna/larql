@@ -8,20 +8,16 @@
 
 use std::collections::BTreeSet;
 
-use larql_inference::vindex3::PlaneEvent;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
-use larql_vindex::format::vindex3::opplan::exec::{
-    execute_prepared_position_exits_with_taps, execute_prepared_prefill_position_exits_with_taps,
-    requires_continuation, BatchTapRequest,
-};
+use larql_vindex::format::vindex3::opplan::exec::BatchTapRequest;
 use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
 use serde::Serialize;
 
 use super::dla_math::{
     dot_diff_f64, dot_f64, format_dla_report, linearize_norm, load_two_rows, mixer_label,
-    plane_rows, resolve_dla_layers, resolve_dla_target,
+    resolve_dla_layers, resolve_dla_target, run_dla_traversal, DlaCheckpointOpts,
 };
-use super::{encode_raw_prompt, prefix_cache, prepared_operands_for_session, v3_continuation};
+use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::ast::{CaptureLayers, DlaTarget};
 use crate::error::LqlError;
 use crate::executor::Session;
@@ -131,6 +127,7 @@ impl Session {
             top_heads,
             top_channels,
             true,
+            &DlaCheckpointOpts::default(),
             start,
         )
     }
@@ -157,6 +154,7 @@ pub(super) fn compute_dla_on(
     top_heads: Option<u32>,
     top_channels: Option<u32>,
     truncate_top: bool,
+    ckpt_opts: &DlaCheckpointOpts,
     start: std::time::Instant,
 ) -> Result<DlaReport, LqlError> {
     let plan = runtime.plan();
@@ -208,7 +206,6 @@ pub(super) fn compute_dla_on(
         None => runtime.operands(),
     };
 
-    let last = prompt_ids.len() - 1;
     let mut taps = BatchTapRequest::default();
     let mut dense_layers: Vec<usize> = Vec::new();
     let mut softmax_layers: Vec<usize> = Vec::new();
@@ -246,96 +243,20 @@ pub(super) fn compute_dla_on(
         }
     }
 
-    let mut h_emb: Option<Vec<f32>> = None;
-    let mut post_attn: Vec<Option<Vec<f32>>> = vec![None; plan.layers.len()];
-    let mut post_layer: Vec<Option<Vec<f32>>> = vec![None; plan.layers.len()];
-    let mut sink = |event: PlaneEvent| {
-        match event {
-            PlaneEvent::Embedded(plane) => {
-                let rows = plane_rows(plane, "embedding")?;
-                h_emb = rows.last().cloned();
-            }
-            PlaneEvent::Layer { index, trace } => {
-                let pa = plane_rows(&trace.post_attention, "post_attention")?;
-                let pl = plane_rows(&trace.post_layer, "post_layer")?;
-                post_attn[index] = pa.last().cloned();
-                post_layer[index] = pl.last().cloned();
-            }
-            _ => {}
-        }
-        Ok(())
-    };
-
-    let can_prefix_cache = prefix_cache::plan_supports_prefix_cache(runtime);
-    let (observed, tap_out) = if let Some(ref wkey) = cache_key.filter(|_| can_prefix_cache) {
-        let pkey = super::PrefixCacheKey {
-            weights: wkey.clone(),
-            soft_prompt_sha256: soft_prompt.map(|sp| sp.sha256.clone()),
-        };
-        let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state(
-            runtime,
-            ops,
-            prepared_cache.prefix(),
-            &pkey,
-            soft_prompt,
-            &prompt_ids,
-            last,
-        )?;
-        let local_last = last - prefix_len;
-        let (obs, to) = execute_prepared_prefill_position_exits_with_taps(
-            plan,
-            ops,
-            &prompt_ids[prefix_len..],
-            runtime.backend(),
-            &mut kv,
-            &[local_last],
-            &taps,
-            &mut sink,
-        )
-        .map_err(|e| LqlError::exec("DLA forward pass failed", e))?;
-        prepared_cache.prefix().record_snapshot(
-            &pkey,
-            prompt_ids.clone(),
-            kv,
-            obs.output.logits.clone(),
-        );
-        (obs, to)
-    } else if let Some(sp) = soft_prompt {
-        let mut kv = v3_continuation(runtime)?.build();
-        larql_vindex::format::vindex3::opplan::exec::prefill_prepared_embeds(
-            plan,
-            ops,
-            &sp.embeds,
-            runtime.backend(),
-            &mut *kv,
-        )
-        .map_err(|e| LqlError::exec("soft-prompt prefix prefill failed", e))?;
-        execute_prepared_prefill_position_exits_with_taps(
-            plan,
-            ops,
-            &prompt_ids,
-            runtime.backend(),
-            &mut *kv,
-            &[last],
-            &taps,
-            &mut sink,
-        )
-        .map_err(|e| LqlError::exec("DLA forward pass failed", e))?
-    } else {
-        let continuation = v3_continuation(runtime)?;
-        let state = requires_continuation(plan).then(|| continuation.build());
-        execute_prepared_position_exits_with_taps(
-            plan,
-            ops,
-            &prompt_ids,
-            runtime.backend(),
-            state,
-            &[last],
-            &taps,
-            &mut sink,
-        )
-        .map_err(|e| LqlError::exec("DLA forward pass failed", e))?
-    };
+    let trav = run_dla_traversal(
+        runtime,
+        prepared_cache,
+        ops,
+        cache_key,
+        soft_prompt,
+        &prompt_ids,
+        &mut taps,
+        ckpt_opts,
+    )?;
+    let observed = trav.observed;
+    let tap_out = trav.tap_out;
+    let post_attn = trav.post_attn;
+    let post_layer = trav.post_layer;
 
     let exit = observed
         .exits
@@ -345,14 +266,22 @@ pub(super) fn compute_dla_on(
     let logit_b = exit.logits[token_id_b as usize];
     let exact_logit_diff = logit_a - logit_b;
 
-    let h_emb =
-        h_emb.ok_or_else(|| LqlError::Execution("DLA: embedding state was not captured".into()))?;
+    let resume_last = ckpt_opts
+        .resume_from
+        .as_ref()
+        .and_then(|(_, ckpt)| ckpt.rows.last());
     let pre_final = if plan.layers.is_empty() {
-        h_emb.clone()
+        trav.h_emb
+            .clone()
+            .ok_or_else(|| LqlError::Execution("DLA: embedding state was not captured".into()))?
+    } else if let Some(pl) = post_layer[plan.layers.len() - 1].clone() {
+        pl
+    } else if let Some(last_row) = resume_last {
+        last_row.clone()
     } else {
-        post_layer[plan.layers.len() - 1].clone().ok_or_else(|| {
-            LqlError::Execution("DLA: final layer residual was not captured".into())
-        })?
+        return Err(LqlError::Execution(
+            "DLA: final layer residual was not captured".into(),
+        ));
     };
 
     // Read the two vocabulary rows from the resident prepared output head (matching the
@@ -409,13 +338,36 @@ pub(super) fn compute_dla_on(
         None => u_diff,
     };
 
-    let embedding_dla = dot_f64(&u_eff, &h_emb) as f32;
+    let embedding_dla = trav
+        .h_emb
+        .as_deref()
+        .map(|h| dot_f64(&u_eff, h) as f32)
+        .unwrap_or(0.0);
     let requested_set: BTreeSet<usize> = requested_layers.iter().copied().collect();
 
-    let mut cum = embedding_dla as f64;
+    let resume_layer = ckpt_opts.resume_from.as_ref().map(|(rl, _)| *rl);
+    let skip_prefix_layers = resume_layer.is_some_and(|rl| rl > 0 && post_attn[0].is_none());
+    let start_l = if skip_prefix_layers {
+        resume_layer.unwrap_or(0)
+    } else {
+        0
+    };
+    let mut prev: &[f32] = if start_l > 0 {
+        resume_last.map(Vec::as_slice).ok_or_else(|| {
+            LqlError::Execution("DLA: resume checkpoint has no last-position residual".into())
+        })?
+    } else {
+        trav.h_emb
+            .as_deref()
+            .ok_or_else(|| LqlError::Execution("DLA: embedding state was not captured".into()))?
+    };
+    let mut cum = if start_l > 0 {
+        dot_f64(&u_eff, prev)
+    } else {
+        embedding_dla as f64
+    };
     let mut all_layer_rows: Vec<DlaLayerRow> = Vec::with_capacity(requested_layers.len());
-    let mut prev = &h_emb;
-    for (l, layer_plan) in plan.layers.iter().enumerate() {
+    for (l, layer_plan) in plan.layers.iter().enumerate().skip(start_l) {
         let pa = post_attn[l]
             .as_ref()
             .ok_or_else(|| LqlError::Execution(format!("DLA: layer {l} post_attention missing")))?;

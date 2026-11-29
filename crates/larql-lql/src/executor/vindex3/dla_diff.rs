@@ -5,10 +5,12 @@
 
 use std::collections::BTreeMap;
 
+use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
+use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
 use serde::Serialize;
 
 use super::dla::compute_dla_on;
-use super::dla_math::{resolve_dla_layers, resolve_dla_target};
+use super::dla_math::{resolve_dla_layers, resolve_dla_target, DlaCheckpointOpts};
 use super::{
     encode_raw_prompt, prepared_operands_for_base, prepared_operands_for_session, BaseDlaCacheKey,
 };
@@ -79,6 +81,8 @@ pub struct DlaDiffReport {
     pub candidate_has_weight_edits: bool,
     pub candidate_has_soft_prompt: bool,
     pub base_cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_layer: Option<usize>,
     pub layer_deltas: Vec<DlaLayerDelta>,
     pub head_deltas: Vec<DlaHeadDelta>,
     pub column_deltas: Vec<DlaColumnDelta>,
@@ -118,21 +122,64 @@ impl Session {
         let (id_b, _) = resolve_dla_target(tokenizer, &target_b, "VS", vocab_size)?;
         let req_layers = resolve_dla_layers(layers, plan.layers.len())?;
         let base_dla_key = BaseDlaCacheKey {
-            prompt_ids: prompt_ids_for_key,
+            prompt_ids: prompt_ids_for_key.clone(),
             token_id_a: id_a,
             token_id_b: id_b,
-            layers: req_layers,
+            layers: req_layers.clone(),
             want_columns: top_columns.unwrap_or(0) > 0,
             want_heads: top_heads.unwrap_or(0) > 0,
             want_channels: top_channels.unwrap_or(0) > 0,
         };
+
+        // Prepare Base first (so `cache.base` is resident for incremental `load_reusing`), then
+        // Candidate so we know `first_dirty_layer` before running Base and can tap `h[L]` in the
+        // exact same Base forward pass.
+        let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+        let (cand_ops, cand_overrides, cand_key) =
+            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+        let soft_prompt = prepared_cache.soft_prompt();
+        let candidate_has_weight_edits = cand_overrides.is_some();
+        let candidate_has_soft_prompt = soft_prompt.is_some();
+
+        let dirty_layer = (!candidate_has_soft_prompt)
+            .then(|| {
+                cand_overrides.as_ref().and_then(|ov| {
+                    cand_ops.first_dirty_layer_vs(
+                        plan,
+                        &base_ops,
+                        OperandSource::overlaid(runtime.store(), ov),
+                    )
+                })
+            })
+            .flatten()
+            .filter(|&l| l > 0);
+        let min_tap_layer = req_layers
+            .iter()
+            .copied()
+            .filter(|&l| {
+                (base_dla_key.want_columns
+                    && plan.layers[l]
+                        .ffn
+                        .as_ref()
+                        .and_then(LayerFfn::dense)
+                        .is_some())
+                    || (base_dla_key.want_heads && plan.layers[l].attention.softmax().is_some())
+                    || (base_dla_key.want_channels
+                        && matches!(plan.layers[l].attention, LayerAttention::ShortConv(_)))
+            })
+            .min()
+            .unwrap_or(plan.layers.len());
+        let target_resume = dirty_layer.map(|d| d.min(min_tap_layer)).filter(|&l| l > 0);
 
         // 1. Run Base (untouched weights, no soft prompt) using resident `cache.base` + `base_dla_cache`.
         let (base_report, base_cached) =
             if let Some(cached) = prepared_cache.get_base_dla(&base_dla_key) {
                 (cached, true)
             } else {
-                let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+                let base_ckpt_opts = DlaCheckpointOpts {
+                    capture_layer: target_resume,
+                    resume_from: None,
+                };
                 let report = compute_dla_on(
                     runtime,
                     tokenizer,
@@ -150,18 +197,26 @@ impl Session {
                     top_heads,
                     top_channels,
                     false,
+                    &base_ckpt_opts,
                     start,
                 )?;
                 prepared_cache.put_base_dla(base_dla_key, report.clone());
                 (report, false)
             };
 
-        // 2. Run Candidate (active overlay/weight edits + active soft prompt).
-        let (cand_ops, cand_overrides, cand_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
-        let candidate_has_weight_edits = cand_overrides.is_some();
-        let candidate_has_soft_prompt = soft_prompt.is_some();
+        // 2. Run Candidate (active overlay/weight edits + active soft prompt), resuming from
+        // Base's frozen prefix checkpoint whenever available and covering all requested layers.
+        let resume_from = target_resume
+            .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids_for_key, max_l))
+            .filter(|(rl, ckpt)| {
+                req_layers.iter().all(|&l| l >= *rl)
+                    || (ckpt.post_attn_last.len() == *rl && ckpt.post_layer_last.len() == *rl)
+            });
+        let resume_layer = resume_from.as_ref().map(|(rl, _)| *rl);
+        let cand_ckpt_opts = DlaCheckpointOpts {
+            capture_layer: None,
+            resume_from,
+        };
         let cand_report = compute_dla_on(
             runtime,
             tokenizer,
@@ -179,6 +234,7 @@ impl Session {
             top_heads,
             top_channels,
             false,
+            &cand_ckpt_opts,
             start,
         )?;
 
@@ -300,6 +356,7 @@ impl Session {
             candidate_has_weight_edits,
             candidate_has_soft_prompt,
             base_cached,
+            resume_layer,
             layer_deltas,
             head_deltas,
             column_deltas,

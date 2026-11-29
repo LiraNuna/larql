@@ -48,10 +48,28 @@ pub(crate) struct BaseDlaCacheKey {
 
 const MAX_BASE_HIDDEN_ENTRIES: usize = 256;
 const MAX_BASE_DLA_ENTRIES: usize = 64;
+const MAX_BASE_LAYER_ENTRIES: usize = 24;
+
+/// Cached unpatched Base residual entering a layer boundary `L`, allowing sparse overlays
+/// whose `first_dirty_layer >= L` to resume directly at `L` with bit-exact parity.
+#[derive(Clone)]
+pub(crate) struct BaseLayerCheckpoint {
+    /// Full `[seq_len][hidden]` residual entering `plan.layers[L]`.
+    pub rows: Vec<Vec<f32>>,
+    /// Last-position embedding residual (`[hidden]`) for exact DLA telescoping.
+    pub emb_last: Option<Vec<f32>>,
+    /// Last-position `post_attention` residuals for layers `0..L`.
+    pub post_attn_last: Vec<Vec<f32>>,
+    /// Last-position `post_layer` residuals for layers `0..L`.
+    pub post_layer_last: Vec<Vec<f32>>,
+}
+
+type BaseLayerMap = std::collections::HashMap<(Vec<u32>, usize), Arc<BaseLayerCheckpoint>>;
 
 /// Session-resident cache of lowered `PreparedOperands`, active soft-prompt embeddings,
-/// persistent immutable Base hidden-state / DLA caches (surviving `OVERLAY` / `SOFT_PROMPT`
-/// swaps for fast multi-checkpoint screening), and shared-prefix continuation snapshots.
+/// persistent immutable Base hidden-state / DLA / layer-boundary caches (surviving `OVERLAY` /
+/// `SOFT_PROMPT` swaps for fast multi-checkpoint screening), and shared-prefix continuation
+/// snapshots.
 ///
 /// Keeps the unpatched `base` image resident across live weight edits so staging or changing
 /// a patch reuses every untouched layer, the embedding table, and the output head via
@@ -63,6 +81,7 @@ pub(crate) struct PreparedCache {
     soft_prompt: Mutex<Option<Arc<super::SoftPromptState>>>,
     base_hidden_cache: Mutex<std::collections::HashMap<Vec<u32>, Vec<f32>>>,
     base_dla_cache: Mutex<std::collections::HashMap<BaseDlaCacheKey, super::DlaReport>>,
+    base_layer_cache: Mutex<BaseLayerMap>,
     prefix: super::prefix_cache::PrefixStateCache,
 }
 
@@ -106,6 +125,99 @@ impl PreparedCache {
             }
             guard.insert(key, report);
         }
+    }
+
+    pub(crate) fn get_base_layer_exact(
+        &self,
+        prompt_ids: &[u32],
+        layer: usize,
+    ) -> Option<Arc<BaseLayerCheckpoint>> {
+        self.base_layer_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&(prompt_ids.to_vec(), layer)).cloned())
+    }
+
+    /// Highest cached Base layer-input checkpoint `0 < layer <= max_layer` for `prompt_ids`.
+    pub(crate) fn get_base_layer_at_most(
+        &self,
+        prompt_ids: &[u32],
+        max_layer: usize,
+    ) -> Option<(usize, Arc<BaseLayerCheckpoint>)> {
+        if max_layer == 0 {
+            return None;
+        }
+        let guard = self.base_layer_cache.lock().ok()?;
+        guard
+            .iter()
+            .filter(|((ids, l), _)| *l > 0 && *l <= max_layer && ids.as_slice() == prompt_ids)
+            .max_by_key(|((_, l), _)| *l)
+            .map(|((_, l), ckpt)| (*l, Arc::clone(ckpt)))
+    }
+
+    pub(crate) fn put_base_layer(
+        &self,
+        prompt_ids: Vec<u32>,
+        layer: usize,
+        ckpt: BaseLayerCheckpoint,
+    ) {
+        if layer == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.base_layer_cache.lock() {
+            let key = (prompt_ids, layer);
+            if guard.len() >= MAX_BASE_LAYER_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, Arc::new(ckpt));
+        }
+    }
+
+    /// Record a freshly tapped Base layer-input residual (`new_rows` covering `prompt_ids[prefix_len..]`),
+    /// extending a cached prefix checkpoint when `prefix_len > 0` so downstream candidates can resume at `layer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_base_layer_tap(
+        &self,
+        prompt_ids: &[u32],
+        layer: usize,
+        prefix_len: usize,
+        new_rows: Vec<Vec<f32>>,
+        emb_last: Option<Vec<f32>>,
+        post_attn: &[Option<Vec<f32>>],
+        post_layer: &[Option<Vec<f32>>],
+    ) {
+        let full_rows = if prefix_len == 0 && new_rows.len() == prompt_ids.len() {
+            Some(new_rows)
+        } else if prefix_len > 0 && new_rows.len() == prompt_ids.len() - prefix_len {
+            self.get_base_layer_exact(&prompt_ids[..prefix_len], layer)
+                .filter(|prev| prev.rows.len() == prefix_len)
+                .map(|prev| {
+                    let mut full = Vec::with_capacity(prompt_ids.len());
+                    full.extend(prev.rows.iter().cloned());
+                    full.extend(new_rows);
+                    full
+                })
+        } else {
+            None
+        };
+        let Some(rows) = full_rows else { return };
+        let pa: Vec<Vec<f32>> = post_attn.iter().take(layer).flatten().cloned().collect();
+        let pl: Vec<Vec<f32>> = post_layer.iter().take(layer).flatten().cloned().collect();
+        let (post_attn_last, post_layer_last) = if pa.len() == layer && pl.len() == layer {
+            (pa, pl)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.put_base_layer(
+            prompt_ids.to_vec(),
+            layer,
+            BaseLayerCheckpoint {
+                rows,
+                emb_last,
+                post_attn_last,
+                post_layer_last,
+            },
+        );
     }
 
     pub(crate) fn set_soft_prompt(&self, state: super::SoftPromptState) {

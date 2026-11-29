@@ -36,6 +36,9 @@ pub struct BatchTapRequest {
     pub attn_head_out: BTreeSet<usize>,
     /// Layers at which to capture softmax attention weights (`[T][num_q_heads * seq_len]`).
     pub attn_weights: BTreeSet<usize>,
+    /// Layer indices (`0..=plan.layers.len()`) at which to capture the input residual plane
+    /// (`[T][hidden]`) right before executing that layer (or pre-final-norm at `plan.layers.len()`).
+    pub layer_inputs: BTreeSet<usize>,
 }
 
 impl BatchTapRequest {
@@ -45,6 +48,7 @@ impl BatchTapRequest {
             && self.short_conv.is_empty()
             && self.attn_head_out.is_empty()
             && self.attn_weights.is_empty()
+            && self.layer_inputs.is_empty()
     }
 }
 
@@ -56,6 +60,7 @@ pub struct BatchTapOutput {
     pub short_conv: BTreeMap<usize, ShortConvBatchPlanes>,
     pub attn_head_out: BTreeMap<usize, Vec<Vec<f32>>>,
     pub attn_weights: BTreeMap<usize, Vec<Vec<f32>>>,
+    pub layer_inputs: BTreeMap<usize, Vec<Vec<f32>>>,
 }
 
 /// What the exit computed at one position.
@@ -203,9 +208,40 @@ pub fn execute_prepared_prefill_position_exits_with_taps<B: PlanBackend + ?Sized
     taps: &BatchTapRequest,
     sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
 ) -> Result<(ObservedPrefill, BatchTapOutput), VindexError> {
+    execute_prepared_prefill_position_exits_resumed(
+        plan,
+        ops,
+        tokens,
+        backend,
+        kv,
+        None,
+        local_positions,
+        taps,
+        sink,
+    )
+}
+
+/// [`execute_prepared_prefill_position_exits_with_taps`], optionally resuming mid-stack
+/// from a [`super::ResumePoint`] (skipping frozen prefix layers `0..resume.next_layer`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_prepared_prefill_position_exits_resumed<B: PlanBackend + ?Sized>(
+    plan: &ComponentOpPlan,
+    ops: &PreparedOperands,
+    tokens: &[u32],
+    backend: &B,
+    kv: &mut dyn KvState,
+    resume: Option<super::ResumePoint>,
+    local_positions: &[usize],
+    taps: &BatchTapRequest,
+    sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
+) -> Result<(ObservedPrefill, BatchTapOutput), VindexError> {
     validate_position_exits_request(plan, tokens, backend, local_positions, taps)?;
     let keep_exit_plane = !local_positions.is_empty();
-    let mut exit_plane: Option<Plane> = None;
+    let mut exit_plane: Option<Plane> = if keep_exit_plane {
+        resume.as_ref().map(|r| r.hidden.clone())
+    } else {
+        None
+    };
     let mut forward = |event: PlaneEvent| {
         if keep_exit_plane {
             if let PlaneEvent::Layer { trace, .. } = &event {
@@ -216,12 +252,13 @@ pub fn execute_prepared_prefill_position_exits_with_taps<B: PlanBackend + ?Sized
     };
     let mut tap_output = BatchTapOutput::default();
     let tap_arg = (!taps.is_empty()).then_some((taps, &mut tap_output));
-    let output = super::streaming::prefill_prepared_observed_with_taps(
+    let output = super::streaming::prefill_prepared_observed_resumed(
         plan,
         ops,
         tokens,
         backend,
         kv,
+        resume,
         &mut forward,
         tap_arg,
     )?;
@@ -330,6 +367,14 @@ fn validate_position_exits_request<B: PlanBackend + ?Sized>(
             return Err(VindexError::Parse(format!(
                 "attn.weights at layer {layer} needs a softmax attention layer: this layer's \
                  mixer is not softmax attention"
+            )));
+        }
+    }
+    for &layer in &taps.layer_inputs {
+        if layer > plan.layers.len() {
+            return Err(VindexError::Parse(format!(
+                "layer_inputs tap at layer {layer} is past the plan's {} layers",
+                plan.layers.len()
             )));
         }
     }

@@ -269,6 +269,22 @@ pub fn prefill_prepared_observed_with_taps<B: PlanBackend + ?Sized>(
     sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
     taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
 ) -> Result<FinalOutput, VindexError> {
+    prefill_prepared_observed_resumed(plan, ops, tokens, backend, kv, None, sink, taps)
+}
+
+/// [`prefill_prepared_observed_with_taps`], optionally resuming mid-stack from a
+/// [`ResumePoint`] (skipping frozen prefix layers `0..resume.next_layer`).
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_prepared_observed_resumed<B: PlanBackend + ?Sized>(
+    plan: &ComponentOpPlan,
+    ops: &PreparedOperands,
+    tokens: &[u32],
+    backend: &B,
+    kv: &mut dyn KvState,
+    resume: Option<ResumePoint>,
+    sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
+    taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
+) -> Result<FinalOutput, VindexError> {
     ops.ensure_stack_ready()?;
     if matches!(ops.slice(), prepared::ExecutionSlice::Endpoints) {
         return Err(VindexError::Parse(
@@ -287,7 +303,7 @@ pub fn prefill_prepared_observed_with_taps<B: PlanBackend + ?Sized>(
         ops,
         tokens,
         backend,
-        None,
+        resume,
         sink,
         Some(&mut *kv),
         Mutation::None,
@@ -347,6 +363,23 @@ pub fn prefill_prepared_hidden<B: PlanBackend + ?Sized>(
     backend: &B,
     kv: &mut dyn KvState,
 ) -> Result<FinalOutput, VindexError> {
+    prefill_prepared_hidden_resumed(plan, ops, tokens, backend, kv, None, &mut |_| Ok(()), None)
+}
+
+/// [`prefill_prepared_hidden`], optionally resuming mid-stack from a [`ResumePoint`],
+/// forwarding [`PlaneEvent`]s to `sink`, and collecting requested [`BatchTapRequest`] planes
+/// (such as `layer_inputs` for frozen-prefix residual checkpointing).
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_prepared_hidden_resumed<B: PlanBackend + ?Sized>(
+    plan: &ComponentOpPlan,
+    ops: &PreparedOperands,
+    tokens: &[u32],
+    backend: &B,
+    kv: &mut dyn KvState,
+    resume: Option<ResumePoint>,
+    sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
+    taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
+) -> Result<FinalOutput, VindexError> {
     ops.ensure_stack_ready()?;
     if matches!(ops.slice(), prepared::ExecutionSlice::Endpoints) {
         return Err(VindexError::Parse(
@@ -363,11 +396,11 @@ pub fn prefill_prepared_hidden<B: PlanBackend + ?Sized>(
         tokens,
         None,
         backend,
-        None,
-        &mut |_| Ok(()),
+        resume,
+        sink,
         Some(&mut *kv),
         Mutation::None,
-        None,
+        taps,
         false,
     )?;
     kv.set_position(base + tokens.len());
