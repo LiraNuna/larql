@@ -90,15 +90,28 @@ impl DenseProjector for FusedBf16 {
         CpuParallelism::ExternalPool
     }
 
+    fn is_weight_stationary(&self, _weight: WeightRows<'_>, _in_dim: usize, n: usize) -> bool {
+        n >= 4 && super::stationary::enabled()
+    }
+
     fn project_rows(&self, weight_rows: WeightRows<'_>, x: &[f32], out: &mut [f32]) {
         let WeightRows::Bf16(w) = weight_rows else {
             panic!("the fused bf16 kernel consumes bf16 weights only");
         };
-        let in_dim = x.len();
-        for (o, slot) in out.iter_mut().enumerate() {
-            let row = &w[o * in_dim..(o + 1) * in_dim];
-            *slot = bf16_dot(row, x);
-        }
+        super::tiled_gemm::bf16_project_rows(w, x, out);
+    }
+
+    fn project_rows_many(
+        &self,
+        weight_rows: WeightRows<'_>,
+        xs: &[&[f32]],
+        out: &mut [f32],
+        n: usize,
+    ) {
+        let WeightRows::Bf16(w) = weight_rows else {
+            panic!("the fused bf16 kernel consumes bf16 weights only");
+        };
+        super::tiled_gemm::bf16_project_rows_many(w, xs, out, n);
     }
 }
 
@@ -130,6 +143,10 @@ impl DenseProjector for FusedQ8 {
         CpuParallelism::ExternalPool
     }
 
+    fn is_weight_stationary(&self, _weight: WeightRows<'_>, _in_dim: usize, n: usize) -> bool {
+        n >= 4 && super::stationary::enabled()
+    }
+
     fn project_rows(&self, weight_rows: WeightRows<'_>, x: &[f32], out: &mut [f32]) {
         let WeightRows::Q8 {
             codes,
@@ -140,13 +157,26 @@ impl DenseProjector for FusedQ8 {
         else {
             panic!("the fused q8 kernel consumes q8 weights only");
         };
-        let in_dim = x.len();
-        let per_row = in_dim.div_ceil(block);
-        for (o, slot) in out.iter_mut().enumerate() {
-            let row = &codes[o * in_dim..(o + 1) * in_dim];
-            let row_scales = &scales[o * per_row..(o + 1) * per_row];
-            *slot = q8_dot(row, row_scales, block, x);
-        }
+        super::tiled_gemm::q8_project_rows(codes, scales, block, x, out);
+    }
+
+    fn project_rows_many(
+        &self,
+        weight_rows: WeightRows<'_>,
+        xs: &[&[f32]],
+        out: &mut [f32],
+        n: usize,
+    ) {
+        let WeightRows::Q8 {
+            codes,
+            scales,
+            block,
+            ..
+        } = weight_rows
+        else {
+            panic!("the fused q8 kernel consumes q8 weights only");
+        };
+        super::tiled_gemm::q8_project_rows_many(codes, scales, block, xs, out, n);
     }
 }
 

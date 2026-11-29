@@ -86,6 +86,7 @@ impl ProductionBackend {
     }
 
     /// Aggregation plus this backend's own gate and output matmuls.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn attend_position<'k>(
         call: &AttentionCall<'_>,
@@ -111,7 +112,7 @@ impl ProductionBackend {
         )
     }
 
-    /// [`Self::attend_position`], optionally capturing the pre-`o_proj` gated per-head
+    /// [`Self::attend_position_tapped`], optionally capturing the pre-`o_proj` gated per-head
     /// concatenation `[num_q_heads * head_dim]` and/or per-head softmax attention weights
     /// `[num_q_heads * seq_len]` (causal and sliding-window zero-padded).
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]

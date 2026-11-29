@@ -254,10 +254,10 @@ pub(super) fn supports_with(
         && in_dim.is_multiple_of(SDOT_LANES * PER_WEIGHT_B16)
 }
 
-/// No stationary sweep exists off `aarch64`, so no geometry admits one.
+/// No aarch64 SDOT stationary sweep exists off `aarch64`.
 ///
-/// `false` rather than a panic: the caller's contract is to ASK, and the
-/// looping default it falls back to is correct arithmetic everywhere.
+/// `false` rather than a panic: the caller's contract is to ASK, and
+/// `x86_64` routes through `tiled_gemm` directly in `Q8xQ8::project_rows_many`.
 #[cfg(not(target_arch = "aarch64"))]
 pub(super) fn supports_with(
     _weight: WeightRows<'_>,

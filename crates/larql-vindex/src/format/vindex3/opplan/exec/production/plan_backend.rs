@@ -96,55 +96,8 @@ impl PlanBackend for ProductionBackend {
     }
 
     fn attention(&self, call: AttentionCall<'_>) -> Result<AttentionOut, VindexError> {
-        // Positions are independent, so projection runs in parallel with
-        // each position's arithmetic untouched — bit-identical to the
-        // serial order.
-        let projected: Vec<ProjectedAttention> = call
-            .inputs
-            .par_iter()
-            .enumerate()
-            .map(|(position, pre)| Self::project_position(&call, position, pre))
-            .collect::<Result<_, VindexError>>()?;
-        let mut queries = Vec::with_capacity(projected.len());
-        let mut keys = Vec::with_capacity(projected.len());
-        let mut values = Vec::with_capacity(projected.len());
-        // The gate halves travel with their positions: the batched path
-        // shares the projection exactly as the step path does, so the two
-        // do not differ in how many times they read `w_q`.
-        let mut gates: Vec<Option<Vec<f32>>> = Vec::with_capacity(projected.len());
-        for ProjectedAttention {
-            qkv: (q, k, v),
-            gate,
-        } in projected
-        {
-            queries.push(q);
-            keys.push(k);
-            values.push(v);
-            gates.push(gate);
-        }
-
-        // Each query position reads every position's K/V but writes only
-        // its own output row — parallel over queries, arithmetic intact.
-        let outputs: Vec<Vec<f32>> = queries
-            .par_iter()
-            .enumerate()
-            .map(|(position, query)| {
-                Self::attend_position(
-                    &call,
-                    position,
-                    query,
-                    |p| keys[p].as_slice(),
-                    |p| values[p].as_slice(),
-                    &call.inputs[position],
-                    gates[position].as_deref(),
-                )
-            })
-            .collect::<Result<_, VindexError>>()?;
-        Ok(AttentionOut {
-            outputs,
-            keys,
-            values,
-        })
+        let (out, _, _) = Self::attention_batched(&call, false, false)?;
+        Ok(out)
     }
 
     fn serves_attn_head_out(&self) -> bool {
@@ -161,65 +114,7 @@ impl PlanBackend for ProductionBackend {
         want_head_out: bool,
         want_weights: bool,
     ) -> Result<(AttentionOut, Option<Vec<Vec<f32>>>, Option<Vec<Vec<f32>>>), VindexError> {
-        let projected: Vec<ProjectedAttention> = call
-            .inputs
-            .par_iter()
-            .enumerate()
-            .map(|(position, pre)| Self::project_position(&call, position, pre))
-            .collect::<Result<_, VindexError>>()?;
-        let mut queries = Vec::with_capacity(projected.len());
-        let mut keys = Vec::with_capacity(projected.len());
-        let mut values = Vec::with_capacity(projected.len());
-        let mut gates: Vec<Option<Vec<f32>>> = Vec::with_capacity(projected.len());
-        for ProjectedAttention {
-            qkv: (q, k, v),
-            gate,
-        } in projected
-        {
-            queries.push(q);
-            keys.push(k);
-            values.push(v);
-            gates.push(gate);
-        }
-
-        let triples: Vec<_> = queries
-            .par_iter()
-            .enumerate()
-            .map(|(position, query)| {
-                Self::attend_position_observed(
-                    &call,
-                    position,
-                    query,
-                    |p| keys[p].as_slice(),
-                    |p| values[p].as_slice(),
-                    &call.inputs[position],
-                    gates[position].as_deref(),
-                    want_head_out,
-                    want_weights,
-                )
-            })
-            .collect::<Result<_, VindexError>>()?;
-        let mut outputs = Vec::with_capacity(triples.len());
-        let mut head_outs = want_head_out.then(|| Vec::with_capacity(triples.len()));
-        let mut weights = want_weights.then(|| Vec::with_capacity(triples.len()));
-        for (out, ho, w) in triples {
-            outputs.push(out);
-            if let (Some(dst), Some(v)) = (head_outs.as_mut(), ho) {
-                dst.push(v);
-            }
-            if let (Some(dst), Some(v)) = (weights.as_mut(), w) {
-                dst.push(v);
-            }
-        }
-        Ok((
-            AttentionOut {
-                outputs,
-                keys,
-                values,
-            },
-            head_outs,
-            weights,
-        ))
+        Self::attention_batched(&call, want_head_out, want_weights)
     }
 
     fn attention_step(&self, step: AttentionStepCall<'_>) -> Result<AttentionStepOut, VindexError> {
@@ -583,5 +478,220 @@ impl ProductionBackend {
             }));
         }
         result
+    }
+
+    /// Batched softmax attention using weight-stationary `project_matrix_many` across all
+    /// `q_proj`, `k_proj`, `v_proj`, optional `gate_proj`, and `o_proj` projections when
+    /// `call.inputs.len() >= 2` (exact bit-for-bit parity with the single-token path).
+    #[allow(clippy::type_complexity)]
+    fn attention_batched(
+        call: &AttentionCall<'_>,
+        want_head_out: bool,
+        want_weights: bool,
+    ) -> Result<(AttentionOut, Option<Vec<Vec<f32>>>, Option<Vec<Vec<f32>>>), VindexError> {
+        let seq = call.inputs.len();
+        if seq <= 1 {
+            let projected: Vec<ProjectedAttention> = call
+                .inputs
+                .iter()
+                .enumerate()
+                .map(|(position, pre)| Self::project_position(call, position, pre))
+                .collect::<Result<_, VindexError>>()?;
+            let mut queries = Vec::with_capacity(seq);
+            let mut keys = Vec::with_capacity(seq);
+            let mut values = Vec::with_capacity(seq);
+            let mut gates: Vec<Option<Vec<f32>>> = Vec::with_capacity(seq);
+            for ProjectedAttention {
+                qkv: (q, k, v),
+                gate,
+            } in projected
+            {
+                queries.push(q);
+                keys.push(k);
+                values.push(v);
+                gates.push(gate);
+            }
+            let mut outputs = Vec::with_capacity(seq);
+            let mut head_outs = want_head_out.then(|| Vec::with_capacity(seq));
+            let mut weights = want_weights.then(|| Vec::with_capacity(seq));
+            for (position, query) in queries.iter().enumerate() {
+                let (out, ho, w) = Self::attend_position_observed(
+                    call,
+                    position,
+                    query,
+                    |p| keys[p].as_slice(),
+                    |p| values[p].as_slice(),
+                    &call.inputs[position],
+                    gates[position].as_deref(),
+                    want_head_out,
+                    want_weights,
+                )?;
+                outputs.push(out);
+                if let (Some(dst), Some(v)) = (head_outs.as_mut(), ho) {
+                    dst.push(v);
+                }
+                if let (Some(dst), Some(v)) = (weights.as_mut(), w) {
+                    dst.push(v);
+                }
+            }
+            return Ok((
+                AttentionOut {
+                    outputs,
+                    keys,
+                    values,
+                },
+                head_outs,
+                weights,
+            ));
+        }
+
+        use super::super::backend::GateCall;
+        use super::super::kernels::{gather_fused_half, FusedHalf};
+        use larql_models::config::{
+            GateActivation, GateCombine, GateGranularity, GatePlacement, GateSource,
+        };
+
+        let head_dim = call.head_dim;
+        let q_rows = call.num_q_heads * head_dim;
+        let kv_rows = call.num_kv_heads * head_dim;
+        let x_refs: Vec<&[f32]> = call.inputs.iter().map(Vec::as_slice).collect();
+        let fused_gate = matches!(
+            call.gate.as_ref().map(|g| g.spec.source),
+            Some(GateSource::FusedQueryProjection)
+        );
+
+        let (mut queries, mut gates): (Vec<Vec<f32>>, Vec<Option<Vec<f32>>>) = if fused_gate {
+            let fulls = project_matrix_many(&call.w_q, &x_refs, q_rows * 2, call.hidden)?;
+            let mut qs = Vec::with_capacity(seq);
+            let mut gs = Vec::with_capacity(seq);
+            for full in &fulls {
+                qs.push(gather_fused_half(
+                    full,
+                    call.num_q_heads,
+                    head_dim,
+                    FusedHalf::Query,
+                ));
+                gs.push(Some(gather_fused_half(
+                    full,
+                    call.num_q_heads,
+                    head_dim,
+                    FusedHalf::Gate,
+                )));
+            }
+            (qs, gs)
+        } else {
+            let qs = project_matrix_many(&call.w_q, &x_refs, q_rows, call.hidden)?;
+            (qs, vec![None; seq])
+        };
+        let mut keys = project_matrix_many(&call.w_k, &x_refs, kv_rows, call.hidden)?;
+        let mut values = project_matrix_many(&call.w_v, &x_refs, kv_rows, call.hidden)?;
+
+        // Batch independent gate projection when `GateSource::AttentionInput`.
+        let gate_granularity: Option<GateGranularity> =
+            if let Some(GateCall { spec, weight }) = &call.gate {
+                let GateActivation::Sigmoid = spec.activation;
+                let GateCombine::ElementwiseMultiply = spec.combine;
+                let GatePlacement::AfterAggregationBeforeOutputProjection = spec.placement;
+                if matches!(spec.source, GateSource::AttentionInput) {
+                    let gate_rows = match spec.granularity {
+                        GateGranularity::PerHead => call.num_q_heads,
+                        GateGranularity::PerElement => q_rows,
+                    };
+                    let gs = project_matrix_many(weight, &x_refs, gate_rows, call.hidden)?;
+                    for (dst, g) in gates.iter_mut().zip(gs) {
+                        *dst = Some(g);
+                    }
+                }
+                Some(spec.granularity)
+            } else {
+                None
+            };
+
+        // Condition Q/K/V per position in parallel (bias + QK-norm + RoPE).
+        queries
+            .par_iter_mut()
+            .zip(keys.par_iter_mut())
+            .zip(values.par_iter_mut())
+            .enumerate()
+            .try_for_each(|(position, ((q, k), v))| -> Result<(), VindexError> {
+                add_projection_biases(call, q, k, v);
+                condition_v_in_place(call, v);
+                condition_qk_in_place_keeping(call, position, q, k, None)?;
+                Ok(())
+            })?;
+
+        // Parallel causal SDPA + output gate across positions (no weight matrix traffic).
+        let pairs: Vec<(Vec<f32>, Option<Vec<f32>>)> = queries
+            .par_iter()
+            .enumerate()
+            .map(|(position, query)| {
+                let mut kept: Vec<Vec<f32>> = Vec::new();
+                let mut concat = aggregate_heads_keeping(
+                    call,
+                    position,
+                    query,
+                    |p| keys[p].as_slice(),
+                    |p| values[p].as_slice(),
+                    want_weights.then_some(&mut kept),
+                );
+                let weights_row = want_weights.then(|| {
+                    let seq_len = call.inputs.len().max(position + 1);
+                    let start = source_start(call, position);
+                    let active = position + 1 - start;
+                    let mut row = vec![0.0f32; call.num_q_heads * seq_len];
+                    for (h, dist) in kept.iter().enumerate() {
+                        let copy_len = active.min(dist.len());
+                        row[h * seq_len + start..h * seq_len + start + copy_len]
+                            .copy_from_slice(&dist[..copy_len]);
+                    }
+                    row
+                });
+                if let (Some(granularity), Some(gvals)) = (gate_granularity, &gates[position]) {
+                    let _t = timed(OpClass::OutputGate);
+                    match granularity {
+                        GateGranularity::PerHead => {
+                            for (head_slice, &g) in concat.chunks_exact_mut(head_dim).zip(gvals) {
+                                let factor = 1.0 / (1.0 + (-g).exp());
+                                for c in head_slice {
+                                    *c *= factor;
+                                }
+                            }
+                        }
+                        GateGranularity::PerElement => {
+                            for (c, g) in concat.iter_mut().zip(gvals) {
+                                *c *= 1.0 / (1.0 + (-g).exp());
+                            }
+                        }
+                    }
+                }
+                (concat, weights_row)
+            })
+            .collect();
+
+        let mut concats = Vec::with_capacity(seq);
+        let mut weights_out = want_weights.then(|| Vec::with_capacity(seq));
+        for (concat, w) in pairs {
+            concats.push(concat);
+            if let (Some(dst), Some(wr)) = (weights_out.as_mut(), w) {
+                dst.push(wr);
+            }
+        }
+        let head_outs = want_head_out.then(|| concats.clone());
+
+        // Single batched weight-stationary projection for `o_proj` across all positions!
+        let concat_refs: Vec<&[f32]> = concats.iter().map(Vec::as_slice).collect();
+        let mut outputs = project_matrix_many(&call.w_o, &concat_refs, call.hidden, q_rows)?;
+        for out in &mut outputs {
+            add_output_bias(call, out);
+        }
+        Ok((
+            AttentionOut {
+                outputs,
+                keys,
+                values,
+            },
+            head_outs,
+            weights_out,
+        ))
     }
 }

@@ -90,6 +90,13 @@ pub(in super::super) fn q8_row(
             }
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if super::super::tiled_gemm::has_avx2() {
+        // SAFETY: guarded by runtime AVX2 detection.
+        return unsafe {
+            super::super::tiled_gemm::q8_row_sym_avx2(codes, scales, qx, in_dim, block)
+        };
+    }
     q8_row_portable(codes, scales, qx, in_dim, block)
 }
 
@@ -138,9 +145,37 @@ impl DenseProjector for Q8xQ8 {
     ) {
         if super::super::stationary::supports(weight_rows, xs[0].len(), n) {
             super::super::stationary::project_rows_many(weight_rows, xs, out, n);
-        } else {
-            super::super::projector::project_rows_looped(self, weight_rows, xs, out, n);
+            return;
         }
+        #[cfg(target_arch = "x86_64")]
+        if n >= 2 && super::super::stationary::enabled() && super::super::tiled_gemm::has_avx2() {
+            if let (
+                WeightRows::Q8 {
+                    codes,
+                    scales,
+                    sums,
+                    block,
+                },
+                Some(geo),
+            ) = (weight_rows, super::super::stationary::geometry())
+            {
+                let in_dim = xs[0].len();
+                if sums.is_empty()
+                    && geo.ablock == 16
+                    && block.is_multiple_of(16)
+                    && in_dim.is_multiple_of(16)
+                {
+                    // SAFETY: guarded by runtime AVX2 check and 16-aligned block geometry.
+                    unsafe {
+                        super::super::tiled_gemm::q8xq8_project_rows_many_avx2(
+                            codes, scales, block, xs, out, n, geo,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        super::super::projector::project_rows_looped(self, weight_rows, xs, out, n);
     }
 
     fn project_rows(&self, weight_rows: WeightRows<'_>, x: &[f32], out: &mut [f32]) {

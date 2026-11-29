@@ -189,6 +189,15 @@ pub(in super::super) fn q8_row_asym(
             }
         };
     }
+    #[cfg(target_arch = "x86_64")]
+    if super::super::tiled_gemm::has_avx2() {
+        // SAFETY: guarded by runtime AVX2 detection.
+        return unsafe {
+            super::super::tiled_gemm::q8_row_asym_avx2(
+                codes, fold_scale, fold_mid, qx, in_dim, block,
+            )
+        };
+    }
     q8_row_asym_portable(codes, fold_scale, fold_mid, qx, in_dim, block)
 }
 
