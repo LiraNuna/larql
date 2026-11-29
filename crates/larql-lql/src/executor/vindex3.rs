@@ -29,6 +29,7 @@ mod dla_math;
 mod export_safetensors;
 mod export_weight;
 mod generate;
+mod head_mask;
 mod live;
 mod logit_diff;
 mod logit_diff_multi;
@@ -54,6 +55,7 @@ pub use diff_attn::{AttnPositionDiff, DiffAttnHeadReport, DiffAttnReport};
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
 pub use export_weight::WeightRead;
+pub use head_mask::{HeadMaskEntry, HeadMaskProbe, SuggestHeadMaskReport};
 pub(crate) use live::{live_weight_lines, nothing_in_effect_line};
 pub use logit_diff::{DiffLogitDiffReport, LogitDiffReport};
 pub use logit_diff_multi::{

@@ -15,8 +15,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::lql_batch_parse::{
-    extract_overlay_targets, format_progress_meta, parse_layers, parse_optional_layer_vec,
-    parse_pairs, parse_target,
+    extract_overlay_targets, format_progress_meta, parse_head_mask_probes, parse_layers,
+    parse_optional_layer_vec, parse_pairs, parse_target,
 };
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +103,18 @@ pub(super) struct ProbeRecord {
     pub(super) top_k: Option<usize>,
     #[serde(default)]
     pub(super) granularity: Option<String>,
+    #[serde(default)]
+    pub(super) target_probes: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) protected_probes: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) max_heads: Option<usize>,
+    #[serde(default)]
+    pub(super) collision_penalty: Option<f32>,
+    #[serde(default)]
+    pub(super) min_target_score: Option<f32>,
+    #[serde(default)]
+    pub(super) use_absolute: Option<bool>,
 }
 
 pub fn run_prompts_jsonl(
@@ -488,6 +500,32 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                 "top": top_rows,
                 "elapsed_ms": pred.elapsed_ms,
             }))
+        }
+        "suggest_head_mask" => {
+            let target_probes =
+                parse_head_mask_probes(rec.target_probes.as_deref(), "target_probes")?;
+            let protected_probes =
+                parse_head_mask_probes(rec.protected_probes.as_deref(), "protected_probes")?;
+            let layers = parse_layers(rec.layers.as_ref())?;
+            let max_heads = rec
+                .max_heads
+                .or(rec.top_k)
+                .or_else(|| rec.top_heads.map(|h| h as usize))
+                .unwrap_or(12);
+            let penalty = rec.collision_penalty.unwrap_or(1.0);
+            let min_target = rec.min_target_score.unwrap_or(0.05);
+            let report = session
+                .suggest_head_mask(
+                    &target_probes,
+                    &protected_probes,
+                    layers.as_ref(),
+                    max_heads,
+                    penalty,
+                    min_target,
+                    rec.use_absolute,
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "overlay_interference" => {
             let a = rec

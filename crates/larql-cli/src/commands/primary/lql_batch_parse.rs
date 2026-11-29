@@ -1,6 +1,6 @@
 //! Parsing and stderr progress-formatting helpers for `larql lql --prompts-jsonl`.
 
-use larql_lql::operations::{CaptureLayers, DlaTarget, OverlayTargetSpec};
+use larql_lql::operations::{CaptureLayers, DlaTarget, HeadMaskProbe, OverlayTargetSpec};
 use serde_json::Value;
 
 use super::lql_batch::ProbeRecord;
@@ -269,4 +269,40 @@ pub(super) fn parse_layers(val: Option<&Value>) -> Result<Option<CaptureLayers>,
         return Ok(Some(CaptureLayers::One(one)));
     }
     Err(format!("invalid `layers` specification: {v}"))
+}
+
+pub(super) fn parse_head_mask_probes(
+    val: Option<&[Value]>,
+    field: &str,
+) -> Result<Vec<HeadMaskProbe>, String> {
+    let Some(items) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`{field}[{i}]` must be an object"))?;
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`{field}[{i}]` missing string `prompt`"))?
+            .to_string();
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{field}_{i}"));
+        let fa = obj.get("for").or_else(|| obj.get("target_a"));
+        let fb = obj.get("vs").or_else(|| obj.get("target_b"));
+        let weight = obj.get("weight").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        out.push(HeadMaskProbe {
+            id,
+            prompt,
+            target_a: parse_target(fa, &format!("{field}[{i}].for"))?,
+            target_b: parse_target(fb, &format!("{field}[{i}].vs"))?,
+            weight,
+        });
+    }
+    Ok(out)
 }

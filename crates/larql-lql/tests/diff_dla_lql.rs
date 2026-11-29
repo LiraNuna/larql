@@ -1254,6 +1254,68 @@ fn stacked_soft_prompt_on_top_of_overlay_vs_ref_overlay_diffs_cleanly() {
     assert!(stacked_attn.heads[0].l1_shift > 1e-4);
 }
 
+#[test]
+fn suggest_head_mask_ranks_heads_and_emits_train_freeze_and_kv_groups() {
+    use larql_lql::operations::HeadMaskProbe;
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let ov_dir = dir.path().join("ov_mask");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 6161),
+    );
+    ov.write(&ov_dir);
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_dir))).unwrap())
+        .unwrap();
+
+    let target_probes = vec![HeadMaskProbe {
+        id: "TGT_1".into(),
+        prompt: "alpha beta gamma".into(),
+        target_a: DlaTarget::Text("gamma".into()),
+        target_b: DlaTarget::Text("alpha".into()),
+        weight: 1.0,
+    }];
+    let protected_probes = vec![HeadMaskProbe {
+        id: "PROT_1".into(),
+        prompt: "beta alpha".into(),
+        target_a: DlaTarget::Text("beta".into()),
+        target_b: DlaTarget::Text("gamma".into()),
+        weight: 1.0,
+    }];
+
+    let rep = sess
+        .suggest_head_mask(&target_probes, &protected_probes, None, 2, 0.8, 0.0, None)
+        .unwrap();
+    assert_eq!(rep.mode, "delta");
+    assert_eq!(rep.layers_scanned, vec![1]);
+    assert_eq!(rep.total_heads_scanned, Q_HEADS);
+    assert_eq!(rep.head_scores.len(), Q_HEADS);
+    // Train + freeze partition all Q_HEADS cleanly with zero overlap!
+    let tr = &rep.train_heads[&1];
+    let fr = &rep.freeze_heads[&1];
+    assert_eq!(tr.len() + fr.len(), Q_HEADS);
+    assert!(tr.len() <= 2);
+    for h in tr {
+        assert!(!fr.contains(h));
+    }
+    // KV groups touched must be non-empty whenever at least one head is selected.
+    if !tr.is_empty() {
+        assert!(!rep.train_kv_groups[&1].is_empty());
+    }
+    // Scores must be sorted by net_score descending.
+    for w in rep.head_scores.windows(2) {
+        assert!(w[0].net_score >= w[1].net_score);
+    }
+}
+
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
