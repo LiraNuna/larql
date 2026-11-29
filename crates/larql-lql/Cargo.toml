@@ -16,6 +16,7 @@ larql-kv = { path = "../larql-kv" }
 larql-models = { path = "../larql-models" }
 larql-vindex = { path = "../larql-vindex" }
 ndarray = "0.16"
+rayon = "1.10"
 reqwest = { workspace = true, features = ["blocking", "json"] }
 rustyline = "15"
 serde = { workspace = true, features = ["derive"] }

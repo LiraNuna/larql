@@ -376,6 +376,32 @@ impl PlanBackend for ProductionBackend {
         Ok(logits)
     }
 
+    fn output_head_many(
+        &self,
+        projection: super::super::backend::WeightSlice<'_>,
+        vocab: usize,
+        hidden: usize,
+        xs: &[&[f32]],
+        multiplier: Option<f64>,
+        softcapping: Option<f32>,
+    ) -> Result<Vec<Vec<f32>>, VindexError> {
+        let mut all = project_matrix_many(&projection, xs, vocab, hidden)?;
+        let _t = timed(OpClass::Logits);
+        if multiplier.is_some() || softcapping.is_some() {
+            all.par_iter_mut().for_each(|logits| {
+                for logit in logits {
+                    if let Some(m) = multiplier {
+                        *logit *= m as f32;
+                    }
+                    if let Some(cap) = softcapping {
+                        *logit = cap * (*logit / cap).tanh();
+                    }
+                }
+            });
+        }
+        Ok(all)
+    }
+
     fn residual_add(&self, acc: &mut [f32], delta: &[f32]) {
         let _t = timed(OpClass::Residual);
         for (a, b) in acc.iter_mut().zip(delta) {

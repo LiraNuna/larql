@@ -1316,6 +1316,93 @@ fn suggest_head_mask_ranks_heads_and_emits_train_freeze_and_kv_groups() {
     }
 }
 
+#[test]
+fn diff_seq_kl_profiles_full_sequence_kl_with_batched_lm_head_and_resume() {
+    use larql_lql::operations::SeqKlTeacher;
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let ov_dir = dir.path().join("ov_seq_kl");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 7373),
+    );
+    ov.write(&ov_dir);
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    // 1. Unmodified model must have exact 0.0 KL and 1.0 top-1 agreement across all positions!
+    let zero = sess
+        .diff_seq_kl(
+            "alpha beta gamma",
+            None,
+            None,
+            SeqKlTeacher::Candidate,
+            5,
+            3,
+            2,
+            true,
+        )
+        .unwrap();
+    assert_eq!(zero.positions_scored, zero.prompt_ids.len());
+    assert!(zero.mean_kl.abs() < 1e-6);
+    assert!(zero.max_kl.abs() < 1e-6);
+    assert!((zero.top1_agreement - 1.0).abs() < 1e-6);
+    assert_eq!(zero.per_token.len(), zero.positions_scored);
+    assert!(!zero.buckets.is_empty());
+
+    // 2. With L1 overlay mounted: resumes at L1, detects positive KL and valid JSD/competing tokens!
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_dir))).unwrap())
+        .unwrap();
+    let shifted = sess
+        .diff_seq_kl(
+            "alpha beta gamma",
+            None,
+            None,
+            SeqKlTeacher::Candidate,
+            3,
+            4,
+            2,
+            true,
+        )
+        .unwrap();
+    assert_eq!(shifted.resume_layer, Some(1));
+    assert!(
+        shifted.mean_kl > 1e-5,
+        "expected positive KL, got {}",
+        shifted.mean_kl
+    );
+    assert!(shifted.max_kl >= shifted.mean_kl);
+    assert!(shifted.mean_jsd > 0.0 && shifted.mean_jsd <= std::f32::consts::LN_2 + 1e-5);
+    assert_eq!(shifted.top_divergences.len(), 3);
+    assert!(shifted.top_divergences[0].kl >= shifted.top_divergences[1].kl);
+    assert!(!shifted.top_divergences[0].competing.is_empty());
+
+    // 3. Reversing teacher_side swaps kl and reverse_kl at every position!
+    let flipped = sess
+        .diff_seq_kl(
+            "alpha beta gamma",
+            None,
+            None,
+            SeqKlTeacher::Reference,
+            3,
+            4,
+            2,
+            true,
+        )
+        .unwrap();
+    for (a, b) in shifted.per_token.iter().zip(&flipped.per_token) {
+        assert!((a.kl - b.reverse_kl).abs() < 1e-5);
+        assert!((a.reverse_kl - b.kl).abs() < 1e-5);
+        assert!((a.jsd - b.jsd).abs() < 1e-5);
+    }
+}
+
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {

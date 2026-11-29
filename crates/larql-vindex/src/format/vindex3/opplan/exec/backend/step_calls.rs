@@ -360,6 +360,18 @@ impl<T: PlanBackend + Send + ?Sized> PlanBackend for std::sync::Arc<T> {
         (**self).output_head(projection, vocab, hidden, x, multiplier, softcapping)
     }
 
+    fn output_head_many(
+        &self,
+        projection: WeightSlice<'_>,
+        vocab: usize,
+        hidden: usize,
+        xs: &[&[f32]],
+        multiplier: Option<f64>,
+        softcapping: Option<f32>,
+    ) -> Result<Vec<Vec<f32>>, VindexError> {
+        (**self).output_head_many(projection, vocab, hidden, xs, multiplier, softcapping)
+    }
+
     fn residual_add(&self, acc: &mut [f32], delta: &[f32]) {
         (**self).residual_add(acc, delta)
     }

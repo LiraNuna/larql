@@ -8,7 +8,7 @@ use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
-    BlendComponent, CausalGranularity, OrthogonalGranularity, OverlayTargetSpec,
+    BlendComponent, CausalGranularity, OrthogonalGranularity, OverlayTargetSpec, SeqKlTeacher,
 };
 use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde::Deserialize;
@@ -115,6 +115,18 @@ pub(super) struct ProbeRecord {
     pub(super) min_target_score: Option<f32>,
     #[serde(default)]
     pub(super) use_absolute: Option<bool>,
+    #[serde(default)]
+    pub(super) start_pos: Option<isize>,
+    #[serde(default)]
+    pub(super) end_pos: Option<isize>,
+    #[serde(default, alias = "teacher_side")]
+    pub(super) teacher: Option<SeqKlTeacher>,
+    #[serde(default)]
+    pub(super) top_tokens: Option<usize>,
+    #[serde(default)]
+    pub(super) buckets: Option<usize>,
+    #[serde(default)]
+    pub(super) include_per_token: Option<bool>,
 }
 
 pub fn run_prompts_jsonl(
@@ -500,6 +512,30 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                 "top": top_rows,
                 "elapsed_ms": pred.elapsed_ms,
             }))
+        }
+        "diff_seq_kl" => {
+            let prompt = rec
+                .prompt
+                .as_deref()
+                .ok_or_else(|| "`diff_seq_kl` requires `prompt`".to_string())?;
+            let teacher = rec.teacher.unwrap_or(SeqKlTeacher::Candidate);
+            let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(15);
+            let top_tokens = rec.top_tokens.unwrap_or(5);
+            let buckets = rec.buckets.unwrap_or(8);
+            let include_per_token = rec.include_per_token.unwrap_or(true);
+            let report = session
+                .diff_seq_kl(
+                    prompt,
+                    rec.start_pos,
+                    rec.end_pos,
+                    teacher,
+                    top_k,
+                    top_tokens,
+                    buckets,
+                    include_per_token,
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "suggest_head_mask" => {
             let target_probes =

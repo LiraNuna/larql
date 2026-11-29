@@ -321,6 +321,34 @@ impl PreparedOperands {
         }
     }
 
+    /// Whether `self` and `other` share the exact same resident output-head allocation (`Arc::ptr_eq`).
+    pub fn shares_output_head(&self, other: &Self) -> bool {
+        match (&self.output, &other.output) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
+    /// Batched vocabulary projection for multiple normalized hidden rows using weight-stationary
+    /// `backend.output_head_many` (reading the output head matrix once per batch instead of once per token).
+    pub fn head_over_normed_many<B: PlanBackend + ?Sized>(
+        &self,
+        backend: &B,
+        final_hiddens: &[&[f32]],
+    ) -> Result<Option<Vec<Vec<f32>>>, VindexError> {
+        match self.output() {
+            Some((output, weight)) => Ok(Some(backend.output_head_many(
+                weight.slice(),
+                output.projection.shape[0],
+                self.hidden(),
+                final_hiddens,
+                output.multiplier,
+                output.softcapping,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
     /// Evaluate the output head on ONLY `token_ids` (e.g. 2 rows for `LOGIT DIFF` instead of
     /// all 128K vocabulary rows), through the exact same `backend.output_head` kernel,
     /// `multiplier`, and `softcapping` as [`Self::head_over_normed`].

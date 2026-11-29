@@ -57,14 +57,14 @@ pub mod operations {
     pub use super::vindex3::{
         npy_file_bytes, operand_bits_from_values, operand_origin, AttnPositionDiff, BlendComponent,
         CaptureGeometry, CaptureSpec, Captured, CausalGranularity, CausalSweepReport,
-        CausalSweepUnit, DiffAttnHeadReport, DiffAttnReport, DiffLogitDiffReport,
-        DiscardedWeightEdits, DlaChannelDelta, DlaChannelRow, DlaColumnDelta, DlaColumnRow,
-        DlaDiffReport, DlaHeadDelta, DlaHeadRow, DlaLayerDelta, DlaLayerRow, DlaReport,
-        EditedElement, Generated, HeadMaskEntry, HeadMaskProbe, LogitDiffReport,
+        CausalSweepUnit, CompetingToken, DiffAttnHeadReport, DiffAttnReport, DiffLogitDiffReport,
+        DiffSeqKlReport, DiscardedWeightEdits, DlaChannelDelta, DlaChannelRow, DlaColumnDelta,
+        DlaColumnRow, DlaDiffReport, DlaHeadDelta, DlaHeadRow, DlaLayerDelta, DlaLayerRow,
+        DlaReport, EditedElement, Generated, HeadMaskEntry, HeadMaskProbe, LogitDiffReport,
         MultiDiffLogitDiffEntry, MultiDiffLogitDiffReport, MultiLogitDiffEntry,
         MultiLogitDiffReport, NpyDescr, OperandValues, OverlayTargetSpec, Prediction, Predictions,
-        ProjectOutSummary, SoftPromptSummary, StagedLowRank, StagedWeightDelta,
-        SuggestHeadMaskReport, WeightRead,
+        ProjectOutSummary, SeqKlBucket, SeqKlPosition, SeqKlTeacher, SoftPromptSummary,
+        StagedLowRank, StagedWeightDelta, SuggestHeadMaskReport, WeightRead,
     };
     pub use crate::ast::{
         CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,

@@ -358,6 +358,25 @@ pub trait PlanBackend: Sync {
         softcapping: Option<f32>,
     ) -> Result<Vec<f32>, VindexError>;
 
+    /// Batched vocabulary projection for multiple normalized hidden rows sharing the same
+    /// `projection` matrix (defaulting to per-row `output_head`; overridden with weight-stationary
+    /// GEMM on the production CPU backend).
+    fn output_head_many(
+        &self,
+        projection: WeightSlice<'_>,
+        vocab: usize,
+        hidden: usize,
+        xs: &[&[f32]],
+        multiplier: Option<f64>,
+        softcapping: Option<f32>,
+    ) -> Result<Vec<Vec<f32>>, VindexError> {
+        let mut out = Vec::with_capacity(xs.len());
+        for &x in xs {
+            out.push(self.output_head(projection, vocab, hidden, x, multiplier, softcapping)?);
+        }
+        Ok(out)
+    }
+
     /// Add `delta` into `acc` elementwise — the residual write.
     ///
     /// A method rather than a loop in the interpreter because residual
