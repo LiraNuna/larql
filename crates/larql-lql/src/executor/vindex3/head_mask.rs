@@ -6,6 +6,7 @@
 //! `freeze_heads` / `train_kv_groups` mask for low-collision Tier-2 training.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -62,9 +63,48 @@ pub struct SuggestHeadMaskReport {
     pub freeze_heads: BTreeMap<usize, Vec<usize>>,
     /// GQA KV groups touched by `train_heads` per softmax layer.
     pub train_kv_groups: BTreeMap<usize, Vec<usize>>,
+    /// Direct PyTorch-ready binary float mask per softmax layer (`[num_q_heads]`: `1.0` train, `0.0` freeze).
+    pub head_weights: BTreeMap<usize, Vec<f32>>,
+    /// Direct PyTorch-ready continuous dampening weights per softmax layer (`[num_q_heads]` in `[0.0, 1.0]`).
+    pub head_weights_continuous: BTreeMap<usize, Vec<f32>>,
     /// All scanned heads ranked by `net_score` descending.
     pub head_scores: Vec<HeadMaskEntry>,
     pub elapsed_ms: f64,
+}
+
+impl SuggestHeadMaskReport {
+    /// Export a ready-to-load PyTorch JSON head-dampening mask (`{layer: [num_q_heads floats]}`)
+    /// to `path`, creating parent directories as needed.
+    pub fn write_pytorch_mask_json(&self, path: &Path, continuous: bool) -> Result<(), LqlError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    LqlError::exec(format!("create mask dir {}", parent.display()), e)
+                })?;
+            }
+        }
+        let weights = if continuous {
+            &self.head_weights_continuous
+        } else {
+            &self.head_weights
+        };
+        let doc = serde_json::json!({
+            "schema": "larql-head-mask/v1",
+            "mode": self.mode,
+            "ref_source": self.ref_source,
+            "weight_mode": if continuous { "continuous" } else { "binary" },
+            "weights": weights,
+            "binary": &self.head_weights,
+            "continuous": &self.head_weights_continuous,
+            "train_heads": &self.train_heads,
+            "freeze_heads": &self.freeze_heads,
+            "train_kv_groups": &self.train_kv_groups,
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| LqlError::exec("serialize head mask JSON", e))?;
+        std::fs::write(path, text)
+            .map_err(|e| LqlError::exec(format!("write head mask {}", path.display()), e))
+    }
 }
 
 impl Session {
@@ -265,17 +305,43 @@ impl Session {
         let mut train_heads: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut freeze_heads: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         let mut train_kv_groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut head_weights: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        let mut head_weights_continuous: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
         for &l in &softmax_layers {
+            let nq = head_geom[&l].0;
             train_heads.insert(l, Vec::new());
             freeze_heads.insert(l, Vec::new());
             train_kv_groups.insert(l, Vec::new());
+            head_weights.insert(l, vec![0.0f32; nq]);
+            head_weights_continuous.insert(l, vec![0.0f32; nq]);
         }
+        let max_pos_net = entries
+            .iter()
+            .filter(|e| e.recommendation == "train" && e.net_score > 0.0)
+            .map(|e| e.net_score)
+            .fold(0.0f32, f32::max);
         for e in &entries {
             if e.recommendation == "train" {
                 train_heads.entry(e.layer).or_default().push(e.head);
                 let kvg = train_kv_groups.entry(e.layer).or_default();
                 if !kvg.contains(&e.kv_group) {
                     kvg.push(e.kv_group);
+                }
+                if let Some(w) = head_weights
+                    .get_mut(&e.layer)
+                    .and_then(|v| v.get_mut(e.head))
+                {
+                    *w = 1.0;
+                }
+                if let Some(cw) = head_weights_continuous
+                    .get_mut(&e.layer)
+                    .and_then(|v| v.get_mut(e.head))
+                {
+                    *cw = if max_pos_net > 1e-8 {
+                        (e.net_score / max_pos_net).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                 }
             } else {
                 freeze_heads.entry(e.layer).or_default().push(e.head);
@@ -304,6 +370,8 @@ impl Session {
             train_heads,
             freeze_heads,
             train_kv_groups,
+            head_weights,
+            head_weights_continuous,
             head_scores: entries,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })

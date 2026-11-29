@@ -1314,6 +1314,23 @@ fn suggest_head_mask_ranks_heads_and_emits_train_freeze_and_kv_groups() {
     for w in rep.head_scores.windows(2) {
         assert!(w[0].net_score >= w[1].net_score);
     }
+    // PyTorch float masks must match Q_HEADS length and export cleanly to JSON.
+    assert_eq!(rep.head_weights[&1].len(), Q_HEADS);
+    assert_eq!(rep.head_weights_continuous[&1].len(), Q_HEADS);
+    for (h, &w) in rep.head_weights[&1].iter().enumerate() {
+        assert_eq!(w == 1.0, tr.contains(&h));
+        assert!(
+            (0.0..=1.0).contains(&rep.head_weights_continuous[&1][h]),
+            "continuous weight out of [0, 1]"
+        );
+    }
+    let mask_json_path = dir.path().join("exported_head_mask.json");
+    rep.write_pytorch_mask_json(&mask_json_path, true).unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mask_json_path).unwrap()).unwrap();
+    assert_eq!(parsed["schema"], "larql-head-mask/v1");
+    assert_eq!(parsed["weight_mode"], "continuous");
+    assert_eq!(parsed["weights"]["1"].as_array().unwrap().len(), Q_HEADS);
 }
 
 #[test]

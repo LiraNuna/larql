@@ -115,6 +115,10 @@ pub(super) struct ProbeRecord {
     pub(super) min_target_score: Option<f32>,
     #[serde(default)]
     pub(super) use_absolute: Option<bool>,
+    #[serde(default, alias = "mask_out")]
+    pub(super) head_mask_out: Option<String>,
+    #[serde(default)]
+    pub(super) continuous_weights: Option<bool>,
     #[serde(default)]
     pub(super) start_pos: Option<isize>,
     #[serde(default)]
@@ -133,6 +137,7 @@ pub fn run_prompts_jsonl(
     session: &mut Session,
     setup_statement: Option<&str>,
     prompts_path: &Path,
+    default_head_mask_out: Option<&Path>,
 ) -> i32 {
     let mut setup_results = Vec::new();
     if let Some(stmt) = setup_statement.map(str::trim).filter(|s| !s.is_empty()) {
@@ -218,7 +223,7 @@ pub fn run_prompts_jsonl(
             });
 
         let t0 = std::time::Instant::now();
-        match exec_probe(session, &op_name, &rec) {
+        match exec_probe(session, &op_name, &rec, default_head_mask_out) {
             Ok(data) => {
                 let elapsed_s = t0.elapsed().as_secs_f64();
                 let meta = format_progress_meta(&data);
@@ -258,7 +263,12 @@ pub fn run_prompts_jsonl(
     }
 }
 
-fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Value, String> {
+fn exec_probe(
+    session: &mut Session,
+    op: &str,
+    rec: &ProbeRecord,
+    default_head_mask_out: Option<&Path>,
+) -> Result<Value, String> {
     match op {
         "overlay_safetensors" => {
             let path = rec
@@ -561,7 +571,24 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                     rec.use_absolute,
                 )
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(&report).map_err(|e| e.to_string())
+            let out_path = rec
+                .head_mask_out
+                .as_deref()
+                .map(Path::new)
+                .or(default_head_mask_out);
+            if let Some(p) = out_path {
+                report
+                    .write_pytorch_mask_json(p, rec.continuous_weights.unwrap_or(false))
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            if let (Some(p), Some(obj)) = (out_path, val.as_object_mut()) {
+                obj.insert(
+                    "head_mask_out".to_string(),
+                    Value::String(p.display().to_string()),
+                );
+            }
+            Ok(val)
         }
         "overlay_interference" => {
             let a = rec

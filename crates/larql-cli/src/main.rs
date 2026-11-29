@@ -414,6 +414,11 @@ struct LqlArgs {
     /// and frozen-prefix layer checkpoints across separate `larql lql` invocations.
     #[arg(long, value_name = "DIR")]
     base_cache: Option<std::path::PathBuf>,
+
+    /// Optional JSON output path for exporting PyTorch-ready per-layer float head masks from
+    /// `suggest_head_mask` ops in `--prompts-jsonl` mode.
+    #[arg(long, value_name = "FILE")]
+    head_mask_out: Option<std::path::PathBuf>,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -581,6 +586,7 @@ fn real_main() -> i32 {
                     &mut session,
                     args.statement.as_deref(),
                     jsonl_path,
+                    args.head_mask_out.as_deref(),
                 );
             }
             let stmt = args.statement.as_deref().unwrap_or_default();
