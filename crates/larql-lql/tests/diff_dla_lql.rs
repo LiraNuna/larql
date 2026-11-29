@@ -569,3 +569,131 @@ fn disk_base_cache_persists_hidden_dla_and_layer_checkpoints_across_sessions() {
         "Auto rep source must not reuse Stored disk cache"
     );
 }
+
+#[test]
+fn in_memory_restore_from_base_scale_delta_and_reset_patches_work_with_exact_parity() {
+    use larql_lql::operations::OverlayTargetSpec;
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let ov_dir = dir.path().join("ov_both");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &lcg_values(HIDDEN * INTERMEDIATE, 8100),
+    );
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 8200),
+    );
+    ov.write(&ov_dir);
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_dir))).unwrap())
+        .unwrap();
+
+    // Baseline mounted overlay (both L0 and L1 dirty -> resume_layer == None).
+    let orig = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(orig.resume_layer, None);
+    assert!(orig.delta_logit_diff.abs() > 1e-4);
+
+    // 1. Restore L0 completely -> L0 tensor removed from overlay view!
+    let m0 = sess
+        .restore_from_base(&[OverlayTargetSpec {
+            layer: Some(0),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(m0.tensors_modified, 1);
+    assert_eq!(m0.tensors_restored_to_base, 1);
+    assert_eq!(m0.overlaid_tensors_remaining, 1);
+
+    let after_l0_restore = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(after_l0_restore.base_cached);
+    assert_ne!(
+        after_l0_restore.candidate_logit_diff.to_bits(),
+        orig.candidate_logit_diff.to_bits()
+    );
+
+    // 2. Scale L1 heads [0, 1] to 0.5 of overlay delta -> distinct intermediate logit diff!
+    let m_half = sess
+        .scale_delta(
+            &[OverlayTargetSpec {
+                layer: Some(1),
+                heads: Some(vec![0, 1]),
+                ..Default::default()
+            }],
+            0.5,
+        )
+        .unwrap();
+    assert_eq!(m_half.tensors_modified, 1);
+    assert_eq!(m_half.tensors_restored_to_base, 0);
+    let after_half = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_ne!(
+        after_half.candidate_logit_diff.to_bits(),
+        after_l0_restore.candidate_logit_diff.to_bits()
+    );
+
+    // 3. Restore ALL 4 heads of L1.o_proj -> overlay now byte-identical to Base (0 remaining)!
+    let m_all = sess
+        .restore_from_base(&[OverlayTargetSpec {
+            layer: Some(1),
+            heads: Some(vec![0, 1, 2, 3]),
+            ..Default::default()
+        }])
+        .unwrap();
+    assert_eq!(m_all.tensors_restored_to_base, 1);
+    assert_eq!(m_all.overlaid_tensors_remaining, 0);
+    let at_base = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(at_base.delta_logit_diff, 0.0);
+    assert_eq!(
+        at_base.candidate_logit_diff.to_bits(),
+        orig.base_logit_diff.to_bits()
+    );
+
+    // 4. reset_patches() restores exact mount-time overlay bit-for-bit!
+    assert!(sess.reset_patches().unwrap());
+    assert!(!sess.reset_patches().unwrap());
+    let after_reset = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(after_reset.base_cached);
+    assert_eq!(
+        after_reset.candidate_logit_diff.to_bits(),
+        orig.candidate_logit_diff.to_bits()
+    );
+}

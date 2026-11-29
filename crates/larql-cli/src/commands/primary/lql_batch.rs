@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::{CaptureLayers, DlaTarget};
+use larql_lql::operations::{CaptureLayers, DlaTarget, OverlayTargetSpec};
 use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -42,6 +42,26 @@ struct ProbeRecord {
     top: Option<u32>,
     #[serde(default)]
     max_tokens: Option<u32>,
+    #[serde(default)]
+    targets: Option<Vec<OverlayTargetSpec>>,
+    #[serde(default)]
+    layer: Option<usize>,
+    #[serde(default, alias = "neuron")]
+    column: Option<usize>,
+    #[serde(default, alias = "neurons")]
+    columns: Option<Vec<usize>>,
+    #[serde(default)]
+    head: Option<usize>,
+    #[serde(default)]
+    heads: Option<Vec<usize>>,
+    #[serde(default)]
+    matrix: Option<String>,
+    #[serde(default)]
+    channel: Option<usize>,
+    #[serde(default)]
+    channels: Option<Vec<usize>>,
+    #[serde(default)]
+    tensor: Option<String>,
 }
 
 pub fn run_prompts_jsonl(
@@ -204,6 +224,27 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
             let lines = session.execute(&stmt).map_err(|e| e.to_string())?;
             Ok(json!({ "lines": lines }))
         }
+        "restore_from_base" => {
+            let targets = extract_overlay_targets(rec)?;
+            let summary = session
+                .restore_from_base(&targets)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
+        }
+        "scale_delta" => {
+            let scale = rec
+                .scale
+                .ok_or_else(|| "`scale_delta` requires `scale`".to_string())?;
+            let targets = extract_overlay_targets(rec)?;
+            let summary = session
+                .scale_delta(&targets, scale)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
+        }
+        "reset_patches" => {
+            let reset = session.reset_patches().map_err(|e| e.to_string())?;
+            Ok(json!({ "reset": reset }))
+        }
         "lql" => {
             let stmt_str = rec
                 .statement
@@ -307,9 +348,55 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
             serde_json::to_value(&gen).map_err(|e| e.to_string())
         }
         other => Err(format!(
-            "unknown probe op `{other}` (expected logit_diff, diff_logit_diff, dla, diff_dla, infer, generate, overlay_safetensors, overlay_lora, overlay_clear, load_soft_prompt, clear_soft_prompt, discard_weight_edits, or lql)"
+            "unknown probe op `{other}` (expected logit_diff, diff_logit_diff, dla, diff_dla, infer, generate, overlay_safetensors, overlay_lora, overlay_clear, load_soft_prompt, clear_soft_prompt, discard_weight_edits, restore_from_base, scale_delta, reset_patches, or lql)"
         )),
     }
+}
+
+fn extract_overlay_targets(rec: &ProbeRecord) -> Result<Vec<OverlayTargetSpec>, String> {
+    if let Some(ref targets) = rec.targets {
+        if targets.is_empty() {
+            return Err("`targets` array must not be empty".to_string());
+        }
+        return Ok(targets.clone());
+    }
+    let layer_vec = match &rec.layers {
+        Some(Value::Array(arr)) => {
+            let mut ls = Vec::with_capacity(arr.len());
+            for item in arr {
+                let n = item
+                    .as_u64()
+                    .ok_or_else(|| "`layers` must be an array of layer indices".to_string())?;
+                ls.push(n as usize);
+            }
+            Some(ls)
+        }
+        Some(Value::Number(n)) => Some(vec![n
+            .as_u64()
+            .ok_or_else(|| "`layers` must be non-negative".to_string())?
+            as usize]),
+        Some(_) => return Err("`layers` must be an integer or array of integers".to_string()),
+        None => None,
+    };
+    let inline = OverlayTargetSpec {
+        layer: rec.layer,
+        layers: layer_vec,
+        column: rec.column,
+        columns: rec.columns.clone(),
+        head: rec.head,
+        heads: rec.heads.clone(),
+        matrix: rec.matrix.clone(),
+        channel: rec.channel,
+        channels: rec.channels.clone(),
+        tensor: rec.tensor.clone(),
+    };
+    if inline.is_empty() {
+        return Err(
+            "expected `targets: [...]` or inline target fields (`layer`/`layers`, `head`/`column`/`channel`/`tensor`)"
+                .to_string(),
+        );
+    }
+    Ok(vec![inline])
 }
 
 fn parse_target(val: Option<&Value>, field: &str) -> Result<DlaTarget, String> {

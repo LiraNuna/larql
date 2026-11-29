@@ -59,12 +59,13 @@ pub mod operations {
         Captured, DiffLogitDiffReport, DiscardedWeightEdits, DlaChannelDelta, DlaChannelRow,
         DlaColumnDelta, DlaColumnRow, DlaDiffReport, DlaHeadDelta, DlaHeadRow, DlaLayerDelta,
         DlaLayerRow, DlaReport, EditedElement, Generated, LogitDiffReport, NpyDescr, OperandValues,
-        Prediction, Predictions, ProjectOutSummary, SoftPromptSummary, StagedLowRank,
-        StagedWeightDelta, WeightRead,
+        OverlayTargetSpec, Prediction, Predictions, ProjectOutSummary, SoftPromptSummary,
+        StagedLowRank, StagedWeightDelta, WeightRead,
     };
     pub use crate::ast::{
         CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,
     };
+    pub use larql_vindex::format::vindex3::knowledge::OverlayMutationResult;
     pub use larql_vindex::format::vindex3::stored_tensor::{BareName, TensorListing};
     pub use larql_vindex::format::vindex3::weight_patch::structured::OperandBits;
     pub use larql_vindex::format::vindex3::weight_patch::LowRankColumnsOp;

@@ -48,6 +48,7 @@ pub mod install_snapshot;
 mod journal;
 pub mod live_weights;
 pub mod overlay;
+pub mod overlay_ops;
 pub mod postings;
 pub mod reconcile;
 mod top_token_search;
@@ -60,6 +61,7 @@ pub use external_overlay::{
 };
 pub use live_weights::{ExecutionBinding, LiveTensor, LiveWeightRefusal, LiveWeightView};
 pub use overlay::KnowledgeOverlay;
+pub use overlay_ops::{OverlayMutationResult, SliceAxis, TensorSliceEdit};
 pub use postings::{FeatureAddress, PostingIndex, PostingLookup};
 pub use reconcile::{
     DenseFfnAttribution, DenseFfnLayerView, FeatureContribution, ReconstructionProof,

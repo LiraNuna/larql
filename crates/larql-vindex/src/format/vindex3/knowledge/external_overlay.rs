@@ -51,6 +51,8 @@ pub struct ExternalWeightOverlay {
     pub lora_scale: Option<f64>,
     pub elapsed_ms: f64,
     pub(super) view: LiveWeightView,
+    pub(super) original_tensors: Vec<LiveTensor>,
+    pub(super) operand_refs: BTreeMap<(String, String), Vec<OperandRef>>,
 }
 
 impl ExternalWeightOverlay {
@@ -96,6 +98,14 @@ impl KnowledgeOverlay {
     /// The currently mounted external overlay, if any.
     pub fn external_overlay(&self) -> Option<&ExternalWeightOverlay> {
         self.external.as_ref()
+    }
+
+    /// Mutably borrow the currently mounted external overlay and invalidate any cached merged view.
+    pub fn external_overlay_mut(&mut self) -> Option<&mut ExternalWeightOverlay> {
+        if self.external.is_some() {
+            self.invalidate_live_weights();
+        }
+        self.external.as_mut()
     }
 }
 
@@ -436,6 +446,7 @@ pub fn load_safetensors_overlay(
 
     let mut open_segs: BTreeMap<PathBuf, File> = BTreeMap::new();
     let mut tensors: Vec<LiveTensor> = Vec::new();
+    let mut operand_refs: BTreeMap<(String, String), Vec<OperandRef>> = BTreeMap::new();
     let mut overrides = OperandOverrides::new();
     let mut seen_keys: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
@@ -490,6 +501,7 @@ pub fn load_safetensors_overlay(
             for operand in op_refs {
                 overrides.replace_bf16_overlay(operand, Arc::clone(&arc_bytes))?;
             }
+            operand_refs.insert(key, op_refs.clone());
             tensors.push(LiveTensor {
                 object: obj_id.clone(),
                 tensor: seg_tensor.clone(),
@@ -500,6 +512,7 @@ pub fn load_safetensors_overlay(
         }
     }
 
+    let original_tensors = tensors.clone();
     Ok(ExternalWeightOverlay {
         kind: "safetensors",
         source: source_path.display().to_string(),
@@ -508,6 +521,8 @@ pub fn load_safetensors_overlay(
         lora_scale: None,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         view: LiveWeightView::from_parts(tensors, overrides),
+        original_tensors,
+        operand_refs,
     })
 }
 
@@ -588,6 +603,7 @@ pub fn load_lora_overlay(
     let multiplier = scale_override.unwrap_or(1.0);
     let mut open_segs: BTreeMap<PathBuf, File> = BTreeMap::new();
     let mut tensors: Vec<LiveTensor> = Vec::new();
+    let mut operand_refs: BTreeMap<(String, String), Vec<OperandRef>> = BTreeMap::new();
     let mut overrides = OperandOverrides::new();
     let mut unchanged_skipped = 0usize;
 
@@ -694,6 +710,7 @@ pub fn load_lora_overlay(
         for operand in op_refs {
             overrides.replace_bf16_overlay(operand, Arc::clone(&arc_bytes))?;
         }
+        operand_refs.insert(key, op_refs.clone());
         tensors.push(LiveTensor {
             object: obj_id.clone(),
             tensor: seg_tensor.clone(),
@@ -703,6 +720,7 @@ pub fn load_lora_overlay(
         });
     }
 
+    let original_tensors = tensors.clone();
     Ok(ExternalWeightOverlay {
         kind: "lora",
         source: adapter_path.display().to_string(),
@@ -711,6 +729,8 @@ pub fn load_lora_overlay(
         lora_scale: Some(multiplier),
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         view: LiveWeightView::from_parts(tensors, overrides),
+        original_tensors,
+        operand_refs,
     })
 }
 
