@@ -426,6 +426,13 @@ fn format_progress_meta(data: &Value) -> String {
     if let Some(bc) = data.get("base_cached").and_then(Value::as_bool) {
         tags.push(format!("base_cached={bc}"));
     }
+    if data
+        .get("candidate_cached")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        tags.push("cand_cached=true".to_string());
+    }
     if let Some(rl) = data.get("resume_layer").and_then(Value::as_u64) {
         tags.push(format!("resume=L{rl}"));
     }

@@ -20,6 +20,12 @@ pub(crate) struct PreparedCacheKey {
     patched_tensors: Vec<(String, String)>,
 }
 
+impl PreparedCacheKey {
+    pub(crate) fn patched_tensors(&self) -> &[(String, String)] {
+        &self.patched_tensors
+    }
+}
+
 /// Cache key uniquely identifying a `PrefixStateCache` epoch: active weight digests plus any
 /// active continuous soft-prompt digest.
 #[derive(Clone, PartialEq, Eq)]
@@ -46,12 +52,12 @@ pub(crate) struct BaseDlaCacheKey {
     pub want_channels: bool,
 }
 
-const MAX_BASE_HIDDEN_ENTRIES: usize = 256;
-const MAX_BASE_DLA_ENTRIES: usize = 64;
-const MAX_BASE_LAYER_ENTRIES: usize = 24;
+const MAX_BASE_HIDDEN_ENTRIES: usize = 512;
+const MAX_BASE_DLA_ENTRIES: usize = 128;
+const MAX_BASE_LAYER_ENTRIES: usize = 48;
 
-/// Cached unpatched Base residual entering a layer boundary `L`, allowing sparse overlays
-/// whose `first_dirty_layer >= L` to resume directly at `L` with bit-exact parity.
+/// Cached residual entering a layer boundary `L` for Base (or a Reference overlay), allowing
+/// sparse overlays whose `first_dirty_layer >= L` to resume directly at `L` with bit-exact parity.
 #[derive(Clone)]
 pub(crate) struct BaseLayerCheckpoint {
     /// Full `[seq_len][hidden]` residual entering `plan.layers[L]`.
@@ -64,24 +70,21 @@ pub(crate) struct BaseLayerCheckpoint {
     pub post_layer_last: Vec<Vec<f32>>,
 }
 
-type BaseLayerMap = std::collections::HashMap<(Vec<u32>, usize), Arc<BaseLayerCheckpoint>>;
+type StateHiddenMap = std::collections::HashMap<(String, Vec<u32>), Vec<f32>>;
+type StateDlaMap = std::collections::HashMap<(String, BaseDlaCacheKey), super::DlaReport>;
+type StateLayerMap = std::collections::HashMap<(String, Vec<u32>, usize), Arc<BaseLayerCheckpoint>>;
 
 /// Session-resident cache of lowered `PreparedOperands`, active soft-prompt embeddings,
-/// persistent immutable Base hidden-state / DLA / layer-boundary caches (surviving `OVERLAY` /
-/// `SOFT_PROMPT` swaps for fast multi-checkpoint screening), and shared-prefix continuation
-/// snapshots.
-///
-/// Keeps the unpatched `base` image resident across live weight edits so staging or changing
-/// a patch reuses every untouched layer, the embedding table, and the output head via
-/// [`PreparedOperands::load_reusing`], and `DISCARD WEIGHT EDITS` returns to `base` in 0ms.
+/// persistent state-keyed (Base + any overlay/soft-prompt fingerprint) hidden-state / DLA /
+/// layer-boundary caches, and shared-prefix continuation snapshots.
 #[derive(Default)]
 pub(crate) struct PreparedCache {
     base: Mutex<Option<Arc<PreparedOperands>>>,
     patched: Mutex<Option<CachedPrepared>>,
     soft_prompt: Mutex<Option<Arc<super::SoftPromptState>>>,
-    base_hidden_cache: Mutex<std::collections::HashMap<Vec<u32>, Vec<f32>>>,
-    base_dla_cache: Mutex<std::collections::HashMap<BaseDlaCacheKey, super::DlaReport>>,
-    base_layer_cache: Mutex<BaseLayerMap>,
+    state_hidden_cache: Mutex<StateHiddenMap>,
+    state_dla_cache: Mutex<StateDlaMap>,
+    state_layer_cache: Mutex<StateLayerMap>,
     disk_cache: Mutex<Option<super::disk_cache::DiskBaseCache>>,
     prefix: super::prefix_cache::PrefixStateCache,
 }
@@ -110,48 +113,70 @@ impl PreparedCache {
     }
 
     pub(crate) fn get_base_hidden(&self, prompt_ids: &[u32]) -> Option<Vec<f32>> {
+        self.get_state_hidden("", prompt_ids)
+    }
+
+    pub(crate) fn put_base_hidden(&self, prompt_ids: Vec<u32>, hidden: Vec<f32>) {
+        self.put_state_hidden("", prompt_ids, hidden);
+    }
+
+    pub(crate) fn get_state_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
+        let key = (state_fp.to_string(), prompt_ids.to_vec());
         if let Some(hit) = self
-            .base_hidden_cache
+            .state_hidden_cache
             .lock()
             .ok()
-            .and_then(|g| g.get(prompt_ids).cloned())
+            .and_then(|g| g.get(&key).cloned())
         {
             return Some(hit);
         }
-        let disk_hit = self
-            .disk_cache
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(|dc| dc.get_hidden(prompt_ids)))?;
-        if let Ok(mut guard) = self.base_hidden_cache.lock() {
+        let disk_hit = self.disk_cache.lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|dc| dc.get_hidden(state_fp, prompt_ids))
+        })?;
+        if let Ok(mut guard) = self.state_hidden_cache.lock() {
             if guard.len() >= MAX_BASE_HIDDEN_ENTRIES {
                 guard.clear();
             }
-            guard.insert(prompt_ids.to_vec(), disk_hit.clone());
+            guard.insert(key, disk_hit.clone());
         }
         Some(disk_hit)
     }
 
-    pub(crate) fn put_base_hidden(&self, prompt_ids: Vec<u32>, hidden: Vec<f32>) {
+    pub(crate) fn put_state_hidden(&self, state_fp: &str, prompt_ids: Vec<u32>, hidden: Vec<f32>) {
         if let Ok(guard) = self.disk_cache.lock() {
             if let Some(dc) = guard.as_ref() {
-                dc.put_hidden(&prompt_ids, &hidden);
+                dc.put_hidden(state_fp, &prompt_ids, &hidden);
             }
         }
-        if let Ok(mut guard) = self.base_hidden_cache.lock() {
-            if guard.len() >= MAX_BASE_HIDDEN_ENTRIES && !guard.contains_key(&prompt_ids) {
+        if let Ok(mut guard) = self.state_hidden_cache.lock() {
+            let key = (state_fp.to_string(), prompt_ids);
+            if guard.len() >= MAX_BASE_HIDDEN_ENTRIES && !guard.contains_key(&key) {
                 guard.clear();
             }
-            guard.insert(prompt_ids, hidden);
+            guard.insert(key, hidden);
         }
     }
 
     pub(crate) fn get_base_dla(&self, key: &BaseDlaCacheKey) -> Option<super::DlaReport> {
+        self.get_state_dla("", key)
+    }
+
+    pub(crate) fn put_base_dla(&self, key: BaseDlaCacheKey, report: super::DlaReport) {
+        self.put_state_dla("", key, report);
+    }
+
+    pub(crate) fn get_state_dla(
+        &self,
+        state_fp: &str,
+        key: &BaseDlaCacheKey,
+    ) -> Option<super::DlaReport> {
+        let full_key = (state_fp.to_string(), key.clone());
         if let Some(hit) = self
-            .base_dla_cache
+            .state_dla_cache
             .lock()
             .ok()
-            .and_then(|g| g.get(key).cloned())
+            .and_then(|g| g.get(&full_key).cloned())
         {
             return Some(hit);
         }
@@ -159,27 +184,33 @@ impl PreparedCache {
             .disk_cache
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|dc| dc.get_dla(key)))?;
-        if let Ok(mut guard) = self.base_dla_cache.lock() {
+            .and_then(|g| g.as_ref().and_then(|dc| dc.get_dla(state_fp, key)))?;
+        if let Ok(mut guard) = self.state_dla_cache.lock() {
             if guard.len() >= MAX_BASE_DLA_ENTRIES {
                 guard.clear();
             }
-            guard.insert(key.clone(), disk_hit.clone());
+            guard.insert(full_key, disk_hit.clone());
         }
         Some(disk_hit)
     }
 
-    pub(crate) fn put_base_dla(&self, key: BaseDlaCacheKey, report: super::DlaReport) {
+    pub(crate) fn put_state_dla(
+        &self,
+        state_fp: &str,
+        key: BaseDlaCacheKey,
+        report: super::DlaReport,
+    ) {
         if let Ok(guard) = self.disk_cache.lock() {
             if let Some(dc) = guard.as_ref() {
-                dc.put_dla(&key, &report);
+                dc.put_dla(state_fp, &key, &report);
             }
         }
-        if let Ok(mut guard) = self.base_dla_cache.lock() {
-            if guard.len() >= MAX_BASE_DLA_ENTRIES && !guard.contains_key(&key) {
+        if let Ok(mut guard) = self.state_dla_cache.lock() {
+            let full_key = (state_fp.to_string(), key);
+            if guard.len() >= MAX_BASE_DLA_ENTRIES && !guard.contains_key(&full_key) {
                 guard.clear();
             }
-            guard.insert(key, report);
+            guard.insert(full_key, report);
         }
     }
 
@@ -188,60 +219,85 @@ impl PreparedCache {
         prompt_ids: &[u32],
         layer: usize,
     ) -> Option<Arc<BaseLayerCheckpoint>> {
+        self.get_state_layer_exact("", prompt_ids, layer)
+    }
+
+    pub(crate) fn get_state_layer_exact(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+    ) -> Option<Arc<BaseLayerCheckpoint>> {
+        let full_key = (state_fp.to_string(), prompt_ids.to_vec(), layer);
         if let Some(hit) = self
-            .base_layer_cache
+            .state_layer_cache
             .lock()
             .ok()
-            .and_then(|g| g.get(&(prompt_ids.to_vec(), layer)).cloned())
+            .and_then(|g| g.get(&full_key).cloned())
         {
             return Some(hit);
         }
         let disk_hit = self.disk_cache.lock().ok().and_then(|g| {
             g.as_ref()
-                .and_then(|dc| dc.get_layer_exact(prompt_ids, layer))
+                .and_then(|dc| dc.get_layer_exact(state_fp, prompt_ids, layer))
         })?;
         let arc = Arc::new(disk_hit);
-        if let Ok(mut guard) = self.base_layer_cache.lock() {
+        if let Ok(mut guard) = self.state_layer_cache.lock() {
             if guard.len() >= MAX_BASE_LAYER_ENTRIES {
                 guard.clear();
             }
-            guard.insert((prompt_ids.to_vec(), layer), Arc::clone(&arc));
+            guard.insert(full_key, Arc::clone(&arc));
         }
         Some(arc)
     }
 
-    /// Highest cached Base layer-input checkpoint `0 < layer <= max_layer` for `prompt_ids`.
+    /// Highest cached layer-input checkpoint `0 < layer <= max_layer` for Base (`state_fp == ""`).
     pub(crate) fn get_base_layer_at_most(
         &self,
+        prompt_ids: &[u32],
+        max_layer: usize,
+    ) -> Option<(usize, Arc<BaseLayerCheckpoint>)> {
+        self.get_state_layer_at_most("", prompt_ids, max_layer)
+    }
+
+    /// Highest cached layer-input checkpoint `0 < layer <= max_layer` for `state_fp` and `prompt_ids`.
+    pub(crate) fn get_state_layer_at_most(
+        &self,
+        state_fp: &str,
         prompt_ids: &[u32],
         max_layer: usize,
     ) -> Option<(usize, Arc<BaseLayerCheckpoint>)> {
         if max_layer == 0 {
             return None;
         }
-        let ram_best = self.base_layer_cache.lock().ok().and_then(|guard| {
+        let ram_best = self.state_layer_cache.lock().ok().and_then(|guard| {
             guard
                 .iter()
-                .filter(|((ids, l), _)| *l > 0 && *l <= max_layer && ids.as_slice() == prompt_ids)
-                .max_by_key(|((_, l), _)| *l)
-                .map(|((_, l), ckpt)| (*l, Arc::clone(ckpt)))
+                .filter(|((fp, ids, l), _)| {
+                    fp == state_fp && *l > 0 && *l <= max_layer && ids.as_slice() == prompt_ids
+                })
+                .max_by_key(|((_, _, l), _)| *l)
+                .map(|((_, _, l), ckpt)| (*l, Arc::clone(ckpt)))
         });
         if ram_best.as_ref().is_some_and(|(l, _)| *l == max_layer) {
             return ram_best;
         }
         let disk_best = self.disk_cache.lock().ok().and_then(|g| {
             g.as_ref()
-                .and_then(|dc| dc.get_layer_at_most(prompt_ids, max_layer))
+                .and_then(|dc| dc.get_layer_at_most(state_fp, prompt_ids, max_layer))
         });
         match (ram_best, disk_best) {
             (Some((rl, rckpt)), Some((dl, _))) if rl >= dl => Some((rl, rckpt)),
             (_, Some((dl, dckpt))) => {
                 let arc = Arc::new(dckpt);
-                if let Ok(mut guard) = self.base_layer_cache.lock() {
+                if let Ok(mut guard) = self.state_layer_cache.lock() {
                     if guard.len() >= MAX_BASE_LAYER_ENTRIES {
                         guard.clear();
                     }
-                    guard.insert((prompt_ids.to_vec(), dl), Arc::clone(&arc));
+                    guard.insert(
+                        (state_fp.to_string(), prompt_ids.to_vec(), dl),
+                        Arc::clone(&arc),
+                    );
                 }
                 Some((dl, arc))
             }
@@ -249,8 +305,9 @@ impl PreparedCache {
         }
     }
 
-    pub(crate) fn put_base_layer(
+    pub(crate) fn put_state_layer(
         &self,
+        state_fp: &str,
         prompt_ids: Vec<u32>,
         layer: usize,
         ckpt: BaseLayerCheckpoint,
@@ -260,11 +317,11 @@ impl PreparedCache {
         }
         if let Ok(guard) = self.disk_cache.lock() {
             if let Some(dc) = guard.as_ref() {
-                dc.put_layer(&prompt_ids, layer, &ckpt);
+                dc.put_layer(state_fp, &prompt_ids, layer, &ckpt);
             }
         }
-        if let Ok(mut guard) = self.base_layer_cache.lock() {
-            let key = (prompt_ids, layer);
+        if let Ok(mut guard) = self.state_layer_cache.lock() {
+            let key = (state_fp.to_string(), prompt_ids, layer);
             if guard.len() >= MAX_BASE_LAYER_ENTRIES && !guard.contains_key(&key) {
                 guard.clear();
             }
@@ -272,27 +329,28 @@ impl PreparedCache {
         }
     }
 
-    /// Look up causal prefix rows `0..prefix_ids.len()` at `layer` from any cached Base
-    /// checkpoint whose prompt starts with `prefix_ids` (exact match or longer sibling sharing
-    /// the same prefix, e.g. `BFCL_LEGIT` -> `BFCL_IRR` or `UNFIN_GAP` -> `CLOSURE_LOOP`).
-    pub(crate) fn get_base_layer_prefix(
+    /// Look up causal prefix rows `0..prefix_ids.len()` at `layer` from any cached checkpoint for
+    /// `state_fp` whose prompt starts with `prefix_ids`.
+    pub(crate) fn get_state_layer_prefix(
         &self,
+        state_fp: &str,
         prefix_ids: &[u32],
         layer: usize,
     ) -> Option<Vec<Vec<f32>>> {
         if prefix_ids.is_empty() || layer == 0 {
             return None;
         }
-        if let Some(exact) = self.get_base_layer_exact(prefix_ids, layer) {
+        if let Some(exact) = self.get_state_layer_exact(state_fp, prefix_ids, layer) {
             if exact.rows.len() == prefix_ids.len() {
                 return Some(exact.rows.clone());
             }
         }
-        let guard = self.base_layer_cache.lock().ok()?;
+        let guard = self.state_layer_cache.lock().ok()?;
         guard
             .iter()
-            .find(|((ids, l), ckpt)| {
-                *l == layer
+            .find(|((fp, ids, l), ckpt)| {
+                fp == state_fp
+                    && *l == layer
                     && ids.len() >= prefix_ids.len()
                     && ckpt.rows.len() >= prefix_ids.len()
                     && ids[..prefix_ids.len()] == *prefix_ids
@@ -314,10 +372,27 @@ impl PreparedCache {
         post_attn: &[Option<Vec<f32>>],
         post_layer: &[Option<Vec<f32>>],
     ) {
+        self.record_state_layer_tap(
+            "", prompt_ids, layer, prefix_len, new_rows, emb_last, post_attn, post_layer,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_state_layer_tap(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        prefix_len: usize,
+        new_rows: Vec<Vec<f32>>,
+        emb_last: Option<Vec<f32>>,
+        post_attn: &[Option<Vec<f32>>],
+        post_layer: &[Option<Vec<f32>>],
+    ) {
         let full_rows = if prefix_len == 0 && new_rows.len() == prompt_ids.len() {
             Some(new_rows)
         } else if prefix_len > 0 && new_rows.len() == prompt_ids.len() - prefix_len {
-            self.get_base_layer_prefix(&prompt_ids[..prefix_len], layer)
+            self.get_state_layer_prefix(state_fp, &prompt_ids[..prefix_len], layer)
                 .map(|mut full| {
                     full.reserve(new_rows.len());
                     full.extend(new_rows);
@@ -334,7 +409,8 @@ impl PreparedCache {
         } else {
             (Vec::new(), Vec::new())
         };
-        self.put_base_layer(
+        self.put_state_layer(
+            state_fp,
             prompt_ids.to_vec(),
             layer,
             BaseLayerCheckpoint {

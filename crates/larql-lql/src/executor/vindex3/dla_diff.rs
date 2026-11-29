@@ -99,6 +99,8 @@ pub struct DlaDiffReport {
     pub candidate_has_weight_edits: bool,
     pub candidate_has_soft_prompt: bool,
     pub base_cached: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub candidate_cached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
     pub layer_deltas: Vec<DlaLayerDelta>,
@@ -218,43 +220,57 @@ impl Session {
                     &base_ckpt_opts,
                     start,
                 )?;
-                prepared_cache.put_base_dla(base_dla_key, report.clone());
+                prepared_cache.put_base_dla(base_dla_key.clone(), report.clone());
                 (report, false)
             };
 
-        // 2. Run Candidate (active overlay/weight edits + active soft prompt), resuming from
-        // Base's frozen prefix checkpoint whenever available and covering all requested layers.
-        let resume_from = target_resume
-            .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids_for_key, max_l))
-            .filter(|(rl, ckpt)| {
-                req_layers.iter().all(|&l| l >= *rl)
-                    || (ckpt.post_attn_last.len() == *rl && ckpt.post_layer_last.len() == *rl)
-            });
-        let resume_layer = resume_from.as_ref().map(|(rl, _)| *rl);
-        let cand_ckpt_opts = DlaCheckpointOpts {
-            capture_layer: None,
-            resume_from,
+        // 2. Run Candidate (active overlay/weight edits + active soft prompt), checking overlay-keyed
+        // cache first (instant 0ms hit for --ref-overlay and previously screened checkpoints) and
+        // resuming from Base's frozen prefix checkpoint on cache miss.
+        let cand_fp =
+            super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
+        let (cand_report, candidate_cached, resume_layer) = if let Some(cached) = cand_fp
+            .as_deref()
+            .and_then(|fp| prepared_cache.get_state_dla(fp, &base_dla_key))
+        {
+            (cached, true, None)
+        } else {
+            let resume_from = target_resume
+                .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids_for_key, max_l))
+                .filter(|(rl, ckpt)| {
+                    req_layers.iter().all(|&l| l >= *rl)
+                        || (ckpt.post_attn_last.len() == *rl && ckpt.post_layer_last.len() == *rl)
+                });
+            let rl = resume_from.as_ref().map(|(rl, _)| *rl);
+            let cand_ckpt_opts = DlaCheckpointOpts {
+                capture_layer: None,
+                resume_from,
+            };
+            let report = compute_dla_on(
+                runtime,
+                tokenizer,
+                bos_token,
+                prepared_cache,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key,
+                soft_prompt.as_deref(),
+                prompt,
+                &target_a,
+                &target_b,
+                layers,
+                top_columns,
+                top_heads,
+                top_channels,
+                false,
+                &cand_ckpt_opts,
+                start,
+            )?;
+            if let Some(fp) = cand_fp.as_deref() {
+                prepared_cache.put_state_dla(fp, base_dla_key, report.clone());
+            }
+            (report, false, rl)
         };
-        let cand_report = compute_dla_on(
-            runtime,
-            tokenizer,
-            bos_token,
-            prepared_cache,
-            &cand_ops,
-            cand_overrides.as_ref(),
-            cand_key,
-            soft_prompt.as_deref(),
-            prompt,
-            &target_a,
-            &target_b,
-            layers,
-            top_columns,
-            top_heads,
-            top_channels,
-            false,
-            &cand_ckpt_opts,
-            start,
-        )?;
 
         let layer_deltas: Vec<DlaLayerDelta> = base_report
             .layers
@@ -417,6 +433,7 @@ impl Session {
             candidate_has_weight_edits,
             candidate_has_soft_prompt,
             base_cached,
+            candidate_cached,
             resume_layer,
             layer_deltas,
             head_deltas,

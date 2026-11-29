@@ -500,7 +500,9 @@ fn disk_base_cache_persists_hidden_dla_and_layer_checkpoints_across_sessions() {
     assert!(!r1_dla.base_cached);
     assert_eq!(r1_dla.resume_layer, Some(1));
 
-    // Session 2 (fresh process/session): must hit disk cache for BOTH Base hidden/DLA and L1 resume!
+    // Session 2 (fresh process/session):
+    // - Same overlay `ov_l1` hits overlay-keyed disk cache for BOTH Base and Candidate (`candidate_cached == true`)!
+    // - A second unseen L1 overlay `ov_l1_b` hits Base disk cache AND resumes from Base L1 checkpoint!
     let mut s2 = Session::new();
     s2.set_base_cache_dir(Some(cache_dir.clone()));
     s2.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
@@ -515,7 +517,10 @@ fn disk_base_cache_persists_hidden_dla_and_layer_checkpoints_across_sessions() {
         )
         .unwrap();
     assert!(r2_ld.base_cached, "expected disk base_hidden hit");
-    assert_eq!(r2_ld.resume_layer, Some(1), "expected disk L1 resume hit");
+    assert!(
+        r2_ld.candidate_cached,
+        "expected overlay-keyed candidate_cached hit"
+    );
     assert_eq!(
         r2_ld.base_logit_diff.to_bits(),
         r1_ld.base_logit_diff.to_bits()
@@ -537,7 +542,10 @@ fn disk_base_cache_persists_hidden_dla_and_layer_checkpoints_across_sessions() {
         )
         .unwrap();
     assert!(r2_dla.base_cached, "expected disk base_dla hit");
-    assert_eq!(r2_dla.resume_layer, Some(1));
+    assert!(
+        r2_dla.candidate_cached,
+        "expected overlay-keyed candidate DLA hit"
+    );
     assert_eq!(
         r2_dla.base_logit_diff.to_bits(),
         r1_dla.base_logit_diff.to_bits()
@@ -548,6 +556,34 @@ fn disk_base_cache_persists_hidden_dla_and_layer_checkpoints_across_sessions() {
     );
     assert_eq!(r2_dla.head_deltas, r1_dla.head_deltas);
     assert_eq!(r2_dla.column_deltas, r1_dla.column_deltas);
+
+    // Unseen L1 overlay `ov_l1_b` in Session 2 misses candidate cache and resumes at L1 from disk!
+    let ov_l1_b_dir = dir.path().join("ov_l1_b");
+    std::fs::create_dir_all(&ov_l1_b_dir).unwrap();
+    let mut ov_l1_b = ShardBuilder::new();
+    push_bf16(
+        &mut ov_l1_b,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 4343),
+    );
+    ov_l1_b.write(&ov_l1_b_dir);
+    s2.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_b_dir))).unwrap())
+        .unwrap();
+    let r2_b = s2
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(r2_b.base_cached);
+    assert!(!r2_b.candidate_cached);
+    assert_eq!(
+        r2_b.resume_layer,
+        Some(1),
+        "expected disk L1 resume hit for new overlay"
+    );
 
     // Session 3 with a different RepresentationSource must NOT collide with Stored entries.
     let mut s3 = Session::new();
@@ -793,7 +829,10 @@ fn diff_dla_populates_base_hidden_and_sibling_prefix_prompts_persist_layer_check
         ld_from_dla.base_cached,
         "diff_dla must populate base_hidden so subsequent diff_logit_diff hits cache"
     );
-    assert_eq!(ld_from_dla.resume_layer, Some(1));
+    assert!(
+        ld_from_dla.candidate_cached,
+        "diff_dla must also populate overlay-keyed candidate hidden cache"
+    );
     assert!((ld_from_dla.base_logit_diff - dla_a.base_logit_diff).abs() < 1e-5);
 
     let sib_2 = s2
@@ -804,7 +843,7 @@ fn diff_dla_populates_base_hidden_and_sibling_prefix_prompts_persist_layer_check
         )
         .unwrap();
     assert!(sib_2.base_cached);
-    assert_eq!(sib_2.resume_layer, Some(1));
+    assert!(sib_2.candidate_cached);
     assert_eq!(
         sib_2.candidate_logit_diff.to_bits(),
         ref_sib.logit_diff.to_bits()

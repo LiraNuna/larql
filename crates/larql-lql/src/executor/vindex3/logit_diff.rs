@@ -65,6 +65,8 @@ pub struct DiffLogitDiffReport {
     pub candidate_has_weight_edits: bool,
     pub candidate_has_soft_prompt: bool,
     pub base_cached: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub candidate_cached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
     pub elapsed_ms: f64,
@@ -285,30 +287,26 @@ impl Session {
         let executes_patched = overrides.is_some();
         let has_soft_prompt = soft_prompt.is_some();
 
-        let final_hidden = if !executes_patched && !has_soft_prompt {
-            if let Some(cached) = prepared_cache.get_base_hidden(&prompt_ids) {
-                cached
-            } else {
-                let h = forward_final_hidden(
-                    runtime,
-                    &ops,
-                    prepared_cache,
-                    cache_key.as_ref(),
-                    None,
-                    &prompt_ids,
-                )?;
-                prepared_cache.put_base_hidden(prompt_ids.clone(), h.clone());
-                h
-            }
+        let state_fp =
+            super::disk_cache::state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref());
+        let final_hidden = if let Some(cached) = state_fp
+            .as_deref()
+            .and_then(|fp| prepared_cache.get_state_hidden(fp, &prompt_ids))
+        {
+            cached
         } else {
-            forward_final_hidden(
+            let h = forward_final_hidden(
                 runtime,
                 &ops,
                 prepared_cache,
                 cache_key.as_ref(),
                 soft_prompt.as_deref(),
                 &prompt_ids,
-            )?
+            )?;
+            if let Some(fp) = state_fp.as_deref() {
+                prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
+            }
+            h
         };
         let source = match &overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
@@ -406,7 +404,11 @@ impl Session {
         let base_logit_diff = base_eval.logit_a - base_eval.logit_b;
 
         let mut resume_layer = None;
+        let mut candidate_cached = false;
+        let cand_fp =
+            super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
         let cand_eval = if !candidate_has_weight_edits && !candidate_has_soft_prompt {
+            candidate_cached = base_cached;
             EvaluatedPair {
                 id_a: base_eval.id_a,
                 label_a: base_eval.label_a.clone(),
@@ -416,20 +418,32 @@ impl Session {
                 logit_b: base_eval.logit_b,
             }
         } else {
-            let cand_hidden = if let Some((rl, ckpt)) = dirty_layer
-                .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids, max_l))
+            let cand_hidden = if let Some(cached) = cand_fp
+                .as_deref()
+                .and_then(|fp| prepared_cache.get_state_hidden(fp, &prompt_ids))
             {
-                resume_layer = Some(rl);
-                forward_final_hidden_resumed(runtime, &cand_ops, &prompt_ids, rl, &ckpt.rows)?
+                candidate_cached = true;
+                cached
             } else {
-                forward_final_hidden(
-                    runtime,
-                    &cand_ops,
-                    prepared_cache,
-                    cand_key.as_ref(),
-                    soft_prompt.as_deref(),
-                    &prompt_ids,
-                )?
+                let h = if let Some((rl, ckpt)) = dirty_layer
+                    .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids, max_l))
+                {
+                    resume_layer = Some(rl);
+                    forward_final_hidden_resumed(runtime, &cand_ops, &prompt_ids, rl, &ckpt.rows)?
+                } else {
+                    forward_final_hidden(
+                        runtime,
+                        &cand_ops,
+                        prepared_cache,
+                        cand_key.as_ref(),
+                        soft_prompt.as_deref(),
+                        &prompt_ids,
+                    )?
+                };
+                if let Some(fp) = cand_fp.as_deref() {
+                    prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
+                }
+                h
             };
             let cand_source = match &cand_overrides {
                 Some(ov) => OperandSource::overlaid(runtime.store(), ov),
@@ -467,6 +481,7 @@ impl Session {
             candidate_has_weight_edits,
             candidate_has_soft_prompt,
             base_cached,
+            candidate_cached,
             resume_layer,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })

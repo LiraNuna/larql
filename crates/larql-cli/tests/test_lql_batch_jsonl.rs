@@ -423,7 +423,7 @@ fn lql_json_flag_and_prompts_jsonl_run_raw_probes_without_escaping() {
     let doc2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
     let p2 = doc2["probes"].as_array().unwrap();
     assert_eq!(p2[1]["data"]["base_cached"], serde_json::json!(true));
-    assert_eq!(p2[1]["data"]["resume_layer"], serde_json::json!(1));
+    assert_eq!(p2[1]["data"]["candidate_cached"], serde_json::json!(true));
     assert_eq!(
         p2[1]["data"]["candidate_logit_diff"],
         p1[1]["data"]["candidate_logit_diff"]

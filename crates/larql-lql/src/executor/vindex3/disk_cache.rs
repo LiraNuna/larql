@@ -19,12 +19,41 @@ use larql_vindex::format::vindex3::opplan::exec::operands::RepresentationSource;
 use sha2::{Digest, Sha256};
 
 use super::dla::DlaReport;
-use super::overrides::{BaseDlaCacheKey, BaseLayerCheckpoint};
+use super::overrides::{BaseDlaCacheKey, BaseLayerCheckpoint, PreparedCacheKey};
+use super::SoftPromptState;
 
 const HIDDEN_MAGIC: &[u8; 8] = b"LQHB0001";
 const LAYER_MAGIC: &[u8; 8] = b"LQLC0001";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Deterministic cache-namespace fingerprint for a session's active weight overlay + soft prompt.
+/// - Returns `Some("")` for untouched Base (zero patched tensors, no soft prompt), preserving exact
+///   legacy filenames (`hidden_<fp>_<ph>.bin`, `dla_<fp>_<kh>.json`, `layer_<fp>_<ph>_L<l>.bin`).
+/// - Returns `Some("<24hex>")` for any deterministic external overlay / weight edit / soft prompt.
+/// - Returns `None` when `weight_key` is `None` (uncacheable compose vector edits).
+pub(crate) fn state_fingerprint(
+    weight_key: Option<&PreparedCacheKey>,
+    soft_prompt: Option<&SoftPromptState>,
+) -> Option<String> {
+    let wkey = weight_key?;
+    if wkey.patched_tensors().is_empty() && soft_prompt.is_none() {
+        return Some(String::new());
+    }
+    let mut h = Sha256::new();
+    h.update((wkey.patched_tensors().len() as u64).to_le_bytes());
+    for (name, sha) in wkey.patched_tensors() {
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update((sha.len() as u64).to_le_bytes());
+        h.update(sha.as_bytes());
+    }
+    if let Some(sp) = soft_prompt {
+        h.update(b"sp:");
+        h.update(sp.sha256.as_bytes());
+    }
+    Some(hex_prefix(&h.finalize(), 12))
+}
 
 #[derive(serde::Deserialize)]
 struct DiskDlaEntry {
@@ -69,14 +98,14 @@ impl DiskBaseCache {
         Self { dir, fingerprint }
     }
 
-    pub(crate) fn get_hidden(&self, prompt_ids: &[u32]) -> Option<Vec<f32>> {
-        let path = self.hidden_path(prompt_ids);
+    pub(crate) fn get_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
+        let path = self.hidden_path(state_fp, prompt_ids);
         let bytes = fs::read(&path).ok()?;
         decode_hidden(&bytes)
     }
 
-    pub(crate) fn put_hidden(&self, prompt_ids: &[u32], hidden: &[f32]) {
-        let path = self.hidden_path(prompt_ids);
+    pub(crate) fn put_hidden(&self, state_fp: &str, prompt_ids: &[u32], hidden: &[f32]) {
+        let path = self.hidden_path(state_fp, prompt_ids);
         let mut buf = Vec::with_capacity(8 + 4 + hidden.len() * 4);
         buf.extend_from_slice(HIDDEN_MAGIC);
         buf.extend_from_slice(&(hidden.len() as u32).to_le_bytes());
@@ -86,8 +115,8 @@ impl DiskBaseCache {
         let _ = write_atomic(&self.dir, &path, &buf);
     }
 
-    pub(crate) fn get_dla(&self, key: &BaseDlaCacheKey) -> Option<DlaReport> {
-        let path = self.dla_path(key);
+    pub(crate) fn get_dla(&self, state_fp: &str, key: &BaseDlaCacheKey) -> Option<DlaReport> {
+        let path = self.dla_path(state_fp, key);
         let raw = fs::read_to_string(&path).ok()?;
         if let Ok(mut entry) = serde_json::from_str::<DiskDlaEntry>(&raw) {
             if !entry.head_vecs.is_empty() {
@@ -108,8 +137,8 @@ impl DiskBaseCache {
         serde_json::from_str(&raw).ok()
     }
 
-    pub(crate) fn put_dla(&self, key: &BaseDlaCacheKey, report: &DlaReport) {
-        let path = self.dla_path(key);
+    pub(crate) fn put_dla(&self, state_fp: &str, key: &BaseDlaCacheKey, report: &DlaReport) {
+        let path = self.dla_path(state_fp, key);
         let head_vecs: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = report
             .top_heads
             .iter()
@@ -124,23 +153,30 @@ impl DiskBaseCache {
 
     pub(crate) fn get_layer_exact(
         &self,
+        state_fp: &str,
         prompt_ids: &[u32],
         layer: usize,
     ) -> Option<BaseLayerCheckpoint> {
-        let path = self.layer_path(prompt_ids, layer);
+        let path = self.layer_path(state_fp, prompt_ids, layer);
         let bytes = fs::read(&path).ok()?;
         decode_layer_checkpoint(&bytes)
     }
 
     pub(crate) fn get_layer_at_most(
         &self,
+        state_fp: &str,
         prompt_ids: &[u32],
         max_layer: usize,
     ) -> Option<(usize, BaseLayerCheckpoint)> {
         if max_layer == 0 {
             return None;
         }
-        let prefix = format!("layer_{}_{}_L", self.fingerprint, prompt_hash(prompt_ids));
+        let prefix = format!(
+            "layer_{}{}_{}_L",
+            self.fingerprint,
+            state_suffix(state_fp),
+            prompt_hash(prompt_ids)
+        );
         let mut best: Option<(usize, PathBuf)> = None;
         let entries = fs::read_dir(&self.dir).ok()?;
         for entry in entries.flatten() {
@@ -165,38 +201,55 @@ impl DiskBaseCache {
         Some((layer, ckpt))
     }
 
-    pub(crate) fn put_layer(&self, prompt_ids: &[u32], layer: usize, ckpt: &BaseLayerCheckpoint) {
+    pub(crate) fn put_layer(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        ckpt: &BaseLayerCheckpoint,
+    ) {
         if layer == 0 {
             return;
         }
-        let path = self.layer_path(prompt_ids, layer);
+        let path = self.layer_path(state_fp, prompt_ids, layer);
         let buf = encode_layer_checkpoint(ckpt);
         let _ = write_atomic(&self.dir, &path, &buf);
     }
 
-    fn hidden_path(&self, prompt_ids: &[u32]) -> PathBuf {
+    fn hidden_path(&self, state_fp: &str, prompt_ids: &[u32]) -> PathBuf {
         self.dir.join(format!(
-            "hidden_{}_{}.bin",
+            "hidden_{}{}_{}.bin",
             self.fingerprint,
+            state_suffix(state_fp),
             prompt_hash(prompt_ids)
         ))
     }
 
-    fn dla_path(&self, key: &BaseDlaCacheKey) -> PathBuf {
+    fn dla_path(&self, state_fp: &str, key: &BaseDlaCacheKey) -> PathBuf {
         self.dir.join(format!(
-            "dla_{}_{}.json",
+            "dla_{}{}_{}.json",
             self.fingerprint,
+            state_suffix(state_fp),
             dla_key_hash(key)
         ))
     }
 
-    fn layer_path(&self, prompt_ids: &[u32], layer: usize) -> PathBuf {
+    fn layer_path(&self, state_fp: &str, prompt_ids: &[u32], layer: usize) -> PathBuf {
         self.dir.join(format!(
-            "layer_{}_{}_L{}.bin",
+            "layer_{}{}_{}_L{}.bin",
             self.fingerprint,
+            state_suffix(state_fp),
             prompt_hash(prompt_ids),
             layer
         ))
+    }
+}
+
+fn state_suffix(state_fp: &str) -> String {
+    if state_fp.is_empty() {
+        String::new()
+    } else {
+        format!("_ov{state_fp}")
     }
 }
 

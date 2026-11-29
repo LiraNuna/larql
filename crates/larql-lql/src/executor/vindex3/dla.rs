@@ -254,7 +254,7 @@ pub(super) fn compute_dla_on(
         runtime,
         prepared_cache,
         ops,
-        cache_key,
+        cache_key.clone(),
         soft_prompt,
         &prompt_ids,
         &mut taps,
@@ -269,8 +269,8 @@ pub(super) fn compute_dla_on(
         .exits
         .first()
         .ok_or_else(|| LqlError::Execution("DLA: traversal returned no exit logits".into()))?;
-    if !executes_patched && soft_prompt.is_none() {
-        prepared_cache.put_base_hidden(prompt_ids.clone(), exit.hidden.clone());
+    if let Some(fp) = super::disk_cache::state_fingerprint(cache_key.as_ref(), soft_prompt) {
+        prepared_cache.put_state_hidden(&fp, prompt_ids.clone(), exit.hidden.clone());
     }
     let logit_a = exit.logits[token_id_a as usize];
     let logit_b = exit.logits[token_id_b as usize];
