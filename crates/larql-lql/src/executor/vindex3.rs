@@ -49,6 +49,7 @@ mod session;
 mod soft_prompt;
 mod solve_head_delta;
 mod solve_head_math;
+mod superposition_audit;
 mod tensors;
 mod weights;
 pub(crate) use capture::{AppliedPatchFile, CaptureMultiRequest, CaptureRequest};
@@ -77,6 +78,10 @@ pub use soft_prompt::{SoftPromptState, SoftPromptSummary};
 pub use solve_head_delta::{
     SolveHeadDeltaOptions, SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
     SolvedHeadDeltaStat, SolvedProbeOutcome,
+};
+pub use superposition_audit::{
+    AuditProbeSpec, AuditTraceSpec, AuditTraceSummary, MarginFlipEvent, SuperpositionAuditReport,
+    SuperpositionProbeRow,
 };
 pub use weights::{DiscardedWeightEdits, EditedElement, StagedWeightDelta};
 

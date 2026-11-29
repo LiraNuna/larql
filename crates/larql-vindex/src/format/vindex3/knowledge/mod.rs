@@ -68,7 +68,8 @@ pub use live_weights::{ExecutionBinding, LiveTensor, LiveWeightRefusal, LiveWeig
 pub use overlay::KnowledgeOverlay;
 pub use overlay_blend::blend_external_overlays;
 pub use overlay_interference::{
-    analyze_overlay_interference, HeadInterference, OverlayInterferenceReport, TensorInterference,
+    analyze_overlay_interference, compute_relative_weight_cosine, HeadInterference,
+    LayerWeightCosine, OverlayInterferenceReport, RelativeWeightCosine, TensorInterference,
 };
 pub use overlay_merge::{
     apply_dense_deltas_to_overlay, graft_external_overlays, project_orthogonal_overlays,

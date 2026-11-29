@@ -1,8 +1,8 @@
 //! Parsing and stderr progress-formatting helpers for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    CaptureLayers, DlaTarget, HeadMaskProbe, OverlayTargetSpec, SolveProtectedConstraint,
-    SolveTargetConstraint,
+    AuditProbeSpec, AuditTraceSpec, CaptureLayers, DlaTarget, HeadMaskProbe, OverlayTargetSpec,
+    SolveProtectedConstraint, SolveTargetConstraint,
 };
 use serde_json::Value;
 
@@ -135,6 +135,15 @@ pub(super) fn format_progress_meta(data: &Value) -> String {
         }
         if let Some(pd) = data.get("max_protected_drift").and_then(Value::as_f64) {
             tags.push(format!("prot_drift={pd:.3}"));
+        }
+    }
+    if let Some(ae) = data.get("max_additivity_error").and_then(Value::as_f64) {
+        tags.push(format!("max_ε_add={ae:.4}"));
+        if let Some(fl) = data.get("total_top1_flips").and_then(Value::as_u64) {
+            tags.push(format!("flips={fl}"));
+        }
+        if let Some(nf) = data.get("total_near_flips").and_then(Value::as_u64) {
+            tags.push(format!("near={nf}"));
         }
     }
     if let Some(d) = data.get("delta_logit_diff").and_then(Value::as_f64) {
@@ -485,6 +494,84 @@ pub(super) fn parse_solve_protected(
             prompt,
             target_a: parse_target(fa, &format!("protected_probes[{i}].for"))?,
             target_b: parse_target(fb, &format!("protected_probes[{i}].vs"))?,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_audit_probes(val: Option<&[Value]>) -> Result<Vec<AuditProbeSpec>, String> {
+    let Some(items) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`probes[{i}]` must be an object"))?;
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`probes[{i}]` missing string `prompt`"))?
+            .to_string();
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("probe_{i}"));
+        let fa = obj.get("for").or_else(|| obj.get("target_a"));
+        let fb = obj.get("vs").or_else(|| obj.get("target_b"));
+        out.push(AuditProbeSpec {
+            id,
+            prompt,
+            target_a: parse_target(fa, &format!("probes[{i}].for"))?,
+            target_b: parse_target(fb, &format!("probes[{i}].vs"))?,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_audit_traces(val: Option<&[Value]>) -> Result<Vec<AuditTraceSpec>, String> {
+    let Some(items) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if let Some(s) = item.as_str() {
+            out.push(AuditTraceSpec {
+                id: format!("trace_{i}"),
+                prompt: s.to_string(),
+                start_pos: None,
+                end_pos: None,
+            });
+            continue;
+        }
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`traces[{i}]` must be a string or object"))?;
+        let prompt = obj
+            .get("prompt")
+            .or_else(|| obj.get("text"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`traces[{i}]` missing string `prompt`"))?
+            .to_string();
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("trace_{i}"));
+        let start_pos = obj
+            .get("start_pos")
+            .and_then(Value::as_i64)
+            .map(|v| v as isize);
+        let end_pos = obj
+            .get("end_pos")
+            .and_then(Value::as_i64)
+            .map(|v| v as isize);
+        out.push(AuditTraceSpec {
+            id,
+            prompt,
+            start_pos,
+            end_pos,
         });
     }
     Ok(out)

@@ -16,9 +16,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::lql_batch_parse::{
-    extract_overlay_targets, format_progress_meta, parse_head_mask_probes, parse_layers,
-    parse_optional_layer_vec, parse_optional_usize_vec, parse_pairs, parse_solve_heads,
-    parse_solve_protected, parse_solve_targets, parse_target,
+    extract_overlay_targets, format_progress_meta, parse_audit_probes, parse_audit_traces,
+    parse_head_mask_probes, parse_layers, parse_optional_layer_vec, parse_optional_usize_vec,
+    parse_pairs, parse_solve_heads, parse_solve_protected, parse_solve_targets, parse_target,
 };
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +147,12 @@ pub(super) struct ProbeRecord {
     pub(super) zero_ballast: Option<bool>,
     #[serde(default)]
     pub(super) dry_run: Option<bool>,
+    #[serde(default)]
+    pub(super) probes: Option<Vec<Value>>,
+    #[serde(default, alias = "protected_traces")]
+    pub(super) traces: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) near_flip_threshold: Option<f32>,
 }
 
 pub fn run_prompts_jsonl(
@@ -539,6 +545,24 @@ fn exec_probe(
                 "top": top_rows,
                 "elapsed_ms": pred.elapsed_ms,
             }))
+        }
+        "superposition_audit" => {
+            let a = rec
+                .path_a
+                .as_deref()
+                .ok_or_else(|| "`superposition_audit` requires `overlay_a` / `path_a`".to_string())?;
+            let b = rec
+                .path_b
+                .as_deref()
+                .ok_or_else(|| "`superposition_audit` requires `overlay_b` / `path_b`".to_string())?;
+            let probes = parse_audit_probes(rec.probes.as_deref())?;
+            let traces = parse_audit_traces(rec.traces.as_deref())?;
+            let thresh = rec.near_flip_threshold.unwrap_or(0.25);
+            let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(20);
+            let rep = session
+                .superposition_audit(a, b, &probes, &traces, thresh, top_k)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&rep).map_err(|e| e.to_string())
         }
         "solve_head_delta" => {
             let heads = parse_solve_heads(rec.heads.as_ref())?;

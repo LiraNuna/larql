@@ -511,3 +511,137 @@ pub fn analyze_overlay_interference(
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }
+
+/// Per-layer weight cosine between `Δ_a = W_a - W_ref` and `Δ_b = W_b - W_ref`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerWeightCosine {
+    pub layer: usize,
+    pub norm_a: f64,
+    pub norm_b: f64,
+    pub cosine: f64,
+}
+
+/// Global + per-layer weight-space cosine between `Δ_a = W_a - W_ref` and `Δ_b = W_b - W_ref`
+/// (where `W_ref` is either a mounted Ref overlay or canonical Base when `ref_ov == None`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RelativeWeightCosine {
+    pub norm_a: f64,
+    pub norm_b: f64,
+    pub cosine: f64,
+    pub per_layer: BTreeMap<usize, LayerWeightCosine>,
+}
+
+/// Compute global and per-layer `cos_W(W_a - W_ref, W_b - W_ref)` over the sparse union of
+/// modified tensors in `ref_ov`, `ov_a`, and `ov_b`.
+pub fn compute_relative_weight_cosine(
+    container: &Path,
+    plan: &ComponentOpPlan,
+    ref_ov: Option<&ExternalWeightOverlay>,
+    ov_a: &ExternalWeightOverlay,
+    ov_b: &ExternalWeightOverlay,
+) -> Result<RelativeWeightCosine, VindexError> {
+    let catalog = build_catalog(container, plan)?;
+    let seg_mmaps = map_segments(&catalog.locations)?;
+    let (roles, _) = build_tensor_meta(plan);
+
+    let map_ref: BTreeMap<TensorKey, &LiveTensor> = ref_ov
+        .map(|ov| {
+            ov.tensors()
+                .iter()
+                .map(|t| ((t.object.clone(), t.tensor.clone()), t))
+                .collect()
+        })
+        .unwrap_or_default();
+    let map_a: BTreeMap<TensorKey, &LiveTensor> = ov_a
+        .tensors()
+        .iter()
+        .map(|t| ((t.object.clone(), t.tensor.clone()), t))
+        .collect();
+    let map_b: BTreeMap<TensorKey, &LiveTensor> = ov_b
+        .tensors()
+        .iter()
+        .map(|t| ((t.object.clone(), t.tensor.clone()), t))
+        .collect();
+    let all_keys: Vec<TensorKey> = map_ref
+        .keys()
+        .chain(map_a.keys())
+        .chain(map_b.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    type LayerDotTriplet = (Option<usize>, f64, f64, f64);
+    let per_tensor: Vec<Result<LayerDotTriplet, VindexError>> = all_keys
+        .into_par_iter()
+        .map(|key| {
+            let loc = catalog.locations.get(&key).ok_or_else(|| {
+                VindexError::Parse(format!("missing base tensor `{}/{}`", key.0, key.1))
+            })?;
+            let base = load_base_f32(loc, &seg_mmaps, &key.1)?;
+            let dr = delta_f64_vec(&base, map_ref.get(&key).map(|t| t.bytes.as_ref()));
+            let da_raw = delta_f64_vec(&base, map_a.get(&key).map(|t| t.bytes.as_ref()));
+            let db_raw = delta_f64_vec(&base, map_b.get(&key).map(|t| t.bytes.as_ref()));
+            let (mut dot, mut sq_a, mut sq_b) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..base.len() {
+                let a = da_raw[i] - dr[i];
+                let b = db_raw[i] - dr[i];
+                dot += a * b;
+                sq_a += a * a;
+                sq_b += b * b;
+            }
+            let layer = roles.get(&key).and_then(|(l, _)| *l);
+            Ok((layer, dot, sq_a, sq_b))
+        })
+        .collect();
+
+    let (mut g_dot, mut g_sqa, mut g_sqb) = (0.0f64, 0.0f64, 0.0f64);
+    let mut layer_acc: BTreeMap<usize, (f64, f64, f64)> = BTreeMap::new();
+    for res in per_tensor {
+        let (layer, dot, sq_a, sq_b) = res?;
+        g_dot += dot;
+        g_sqa += sq_a;
+        g_sqb += sq_b;
+        if let Some(l) = layer {
+            let e = layer_acc.entry(l).or_insert((0.0, 0.0, 0.0));
+            e.0 += dot;
+            e.1 += sq_a;
+            e.2 += sq_b;
+        }
+    }
+    let norm_a = g_sqa.sqrt();
+    let norm_b = g_sqb.sqrt();
+    let cosine = if norm_a > 1e-12 && norm_b > 1e-12 {
+        (g_dot / (norm_a * norm_b)).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut per_layer = BTreeMap::new();
+    for (l, (d, sa, sb)) in layer_acc {
+        let na = sa.sqrt();
+        let nb = sb.sqrt();
+        if na < 1e-9 && nb < 1e-9 {
+            continue;
+        }
+        let cos = if na > 1e-12 && nb > 1e-12 {
+            (d / (na * nb)).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        per_layer.insert(
+            l,
+            LayerWeightCosine {
+                layer: l,
+                norm_a: na,
+                norm_b: nb,
+                cosine: cos,
+            },
+        );
+    }
+    Ok(RelativeWeightCosine {
+        norm_a,
+        norm_b,
+        cosine,
+        per_layer,
+    })
+}

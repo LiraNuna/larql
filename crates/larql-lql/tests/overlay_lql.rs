@@ -854,3 +854,99 @@ fn overlay_interference_project_orthogonal_and_graft_work_in_ram() {
         expected_ld.logit_diff
     );
 }
+
+#[test]
+fn superposition_audit_certifies_weight_activation_additivity_and_flips() {
+    use larql_lql::operations::{AuditProbeSpec, AuditTraceSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_ckpt = dir.path().join("base");
+    let ckpt_a = dir.path().join("ckpt_a");
+    let ckpt_b = dir.path().join("ckpt_b");
+    let ckpt_sum = dir.path().join("ckpt_sum");
+    for d in [&base_ckpt, &ckpt_a, &ckpt_b, &ckpt_sum] {
+        std::fs::create_dir_all(d).unwrap();
+        write_lfm3_config_and_tok(d);
+    }
+
+    let base_w = write_lfm3_shard(&base_ckpt, None, None);
+    let cols = Q_HEADS * HEAD_DIM;
+
+    // Disjoint heads on L1.o_proj: A edits head 0, B edits head 2 -> exact weight cosine == 0.0!
+    let mut o_a = base_w.o_proj_l1.clone();
+    let mut o_b = base_w.o_proj_l1.clone();
+    let mut o_sum = base_w.o_proj_l1.clone();
+    for r in 0..HIDDEN {
+        for k in 0..HEAD_DIM {
+            o_a[r * cols + k] += 0.05;
+            o_b[r * cols + 2 * HEAD_DIM + k] -= 0.04;
+            o_sum[r * cols + k] += 0.05;
+            o_sum[r * cols + 2 * HEAD_DIM + k] -= 0.04;
+        }
+    }
+    write_lfm3_shard(&ckpt_a, None, Some(&o_a));
+    write_lfm3_shard(&ckpt_b, None, Some(&o_b));
+    write_lfm3_shard(&ckpt_sum, None, Some(&o_sum));
+
+    let base_vindex = dir.path().join("base.vindex3");
+    encode_checkpoint(&base_ckpt, &base_vindex).unwrap();
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+
+    let probes = vec![AuditProbeSpec {
+        id: "P1".into(),
+        prompt: "alpha beta gamma".into(),
+        target_a: DlaTarget::Text("gamma".into()),
+        target_b: DlaTarget::Text("alpha".into()),
+    }];
+    let traces = vec![AuditTraceSpec {
+        id: "T1".into(),
+        prompt: "alpha beta gamma".into(),
+        start_pos: None,
+        end_pos: None,
+    }];
+
+    let rep = sess
+        .superposition_audit(
+            &ckpt_a.display().to_string(),
+            &ckpt_b.display().to_string(),
+            &probes,
+            &traces,
+            0.25,
+            10,
+        )
+        .unwrap();
+
+    // Weight cosine on disjoint head slices must be exact 0.0!
+    assert!(
+        rep.weight_cosine.cosine.abs() < 1e-6,
+        "disjoint head edits should have 0 weight cosine, got {}",
+        rep.weight_cosine.cosine
+    );
+    assert_eq!(rep.resume_layer, Some(1));
+    assert_eq!(rep.probes.len(), 1);
+    assert_eq!(rep.traces.len(), 1);
+    assert!(rep.rel_perturbation_sum > 0.0);
+    assert!(rep.total_positions_checked >= 3);
+
+    // Cross-check `sum_logit_diff` matches explicit `ckpt_sum` overlay bit-for-bit!
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ckpt_sum))).unwrap())
+        .unwrap();
+    let explicit_sum = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(
+        (rep.probes[0].sum_logit_diff - explicit_sum.logit_diff).abs() < 1e-4,
+        "superposition sum {} should match explicit sum {}",
+        rep.probes[0].sum_logit_diff,
+        explicit_sum.logit_diff
+    );
+    let expected_err = (rep.probes[0].sum_logit_diff - rep.probes[0].predicted_sum).abs();
+    assert!((rep.probes[0].additivity_error - expected_err).abs() < 1e-6);
+}
