@@ -17,8 +17,9 @@ use serde_json::{json, Value};
 
 use super::lql_batch_parse::{
     extract_overlay_targets, format_progress_meta, parse_audit_probes, parse_audit_traces,
-    parse_head_mask_probes, parse_layers, parse_optional_layer_vec, parse_optional_usize_vec,
-    parse_pairs, parse_solve_heads, parse_solve_protected, parse_solve_targets, parse_target,
+    parse_head_mask_probes, parse_layers, parse_nullspace_options, parse_optional_layer_vec,
+    parse_optional_usize_vec, parse_pairs, parse_solve_heads, parse_solve_protected,
+    parse_solve_targets, parse_target,
 };
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +154,14 @@ pub(super) struct ProbeRecord {
     pub(super) traces: Option<Vec<Value>>,
     #[serde(default)]
     pub(super) near_flip_threshold: Option<f32>,
+    #[serde(default)]
+    pub(super) modules: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) rel_lam: Option<f64>,
+    #[serde(default)]
+    pub(super) apply_to_overlay: Option<bool>,
+    #[serde(default)]
+    pub(super) projector_out: Option<String>,
 }
 
 pub fn run_prompts_jsonl(
@@ -160,6 +169,7 @@ pub fn run_prompts_jsonl(
     setup_statement: Option<&str>,
     prompts_path: &Path,
     default_head_mask_out: Option<&Path>,
+    default_projector_out: Option<&Path>,
 ) -> i32 {
     let mut setup_results = Vec::new();
     if let Some(stmt) = setup_statement.map(str::trim).filter(|s| !s.is_empty()) {
@@ -245,7 +255,13 @@ pub fn run_prompts_jsonl(
             });
 
         let t0 = std::time::Instant::now();
-        match exec_probe(session, &op_name, &rec, default_head_mask_out) {
+        match exec_probe(
+            session,
+            &op_name,
+            &rec,
+            default_head_mask_out,
+            default_projector_out,
+        ) {
             Ok(data) => {
                 let elapsed_s = t0.elapsed().as_secs_f64();
                 let meta = format_progress_meta(&data);
@@ -290,6 +306,7 @@ fn exec_probe(
     op: &str,
     rec: &ProbeRecord,
     default_head_mask_out: Option<&Path>,
+    default_projector_out: Option<&Path>,
 ) -> Result<Value, String> {
     match op {
         "overlay_safetensors" => {
@@ -545,6 +562,13 @@ fn exec_probe(
                 "top": top_rows,
                 "elapsed_ms": pred.elapsed_ms,
             }))
+        }
+        "nullspace_project_overlay" => {
+            let opts = parse_nullspace_options(rec, default_projector_out)?;
+            let rep = session
+                .nullspace_project_overlay(&opts)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&rep).map_err(|e| e.to_string())
         }
         "superposition_audit" => {
             let a = rec

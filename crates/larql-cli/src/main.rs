@@ -419,6 +419,11 @@ struct LqlArgs {
     /// `suggest_head_mask` ops in `--prompts-jsonl` mode.
     #[arg(long, value_name = "FILE")]
     head_mask_out: Option<std::path::PathBuf>,
+
+    /// Optional `.safetensors` output path for exporting AlphaEdit nullspace projectors `P_⊥^(L)`
+    /// from `nullspace_project_overlay` ops in `--prompts-jsonl` mode.
+    #[arg(long, value_name = "FILE")]
+    projector_out: Option<std::path::PathBuf>,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -587,6 +592,7 @@ fn real_main() -> i32 {
                     args.statement.as_deref(),
                     jsonl_path,
                     args.head_mask_out.as_deref(),
+                    args.projector_out.as_deref(),
                 );
             }
             let stmt = args.statement.as_deref().unwrap_or_default();

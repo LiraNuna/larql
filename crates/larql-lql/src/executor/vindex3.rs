@@ -37,6 +37,8 @@ mod logit_diff_multi;
 mod low_rank;
 mod npy;
 mod npy_output;
+mod nullspace_math;
+mod nullspace_project;
 mod overlay;
 mod overlay_merge_ops;
 mod overlay_ops;
@@ -70,6 +72,9 @@ pub use logit_diff_multi::{
 };
 pub use low_rank::{operand_bits_from_values, operand_origin, OperandValues, StagedLowRank};
 pub use npy::{npy_file_bytes, NpyDescr};
+pub use nullspace_project::{
+    NullspaceModuleStat, NullspaceProjectOptions, NullspaceProjectReport, NullspaceSpaceStat,
+};
 pub use overlay_ops::{BlendComponent, OverlayTargetSpec};
 pub(crate) use overrides::*;
 pub use project_out::ProjectOutSummary;

@@ -1,8 +1,8 @@
 //! Parsing and stderr progress-formatting helpers for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    AuditProbeSpec, AuditTraceSpec, CaptureLayers, DlaTarget, HeadMaskProbe, OverlayTargetSpec,
-    SolveProtectedConstraint, SolveTargetConstraint,
+    AuditProbeSpec, AuditTraceSpec, CaptureLayers, DlaTarget, HeadMaskProbe,
+    NullspaceProjectOptions, OverlayTargetSpec, SolveProtectedConstraint, SolveTargetConstraint,
 };
 use serde_json::Value;
 
@@ -144,6 +144,12 @@ pub(super) fn format_progress_meta(data: &Value) -> String {
         }
         if let Some(nf) = data.get("total_near_flips").and_then(Value::as_u64) {
             tags.push(format!("near={nf}"));
+        }
+    }
+    if let Some(ret) = data.get("norm_retention_ratio").and_then(Value::as_f64) {
+        tags.push(format!("keep={:.1}%", ret * 100.0));
+        if let Some(toks) = data.get("tokens_collected").and_then(Value::as_u64) {
+            tags.push(format!("prot_toks={toks}"));
         }
     }
     if let Some(d) = data.get("delta_logit_diff").and_then(Value::as_f64) {
@@ -575,4 +581,45 @@ pub(super) fn parse_audit_traces(val: Option<&[Value]>) -> Result<Vec<AuditTrace
         });
     }
     Ok(out)
+}
+
+pub(super) fn parse_nullspace_options(
+    rec: &ProbeRecord,
+    default_projector_out: Option<&std::path::Path>,
+) -> Result<NullspaceProjectOptions, String> {
+    let raw_traces = rec
+        .traces
+        .as_deref()
+        .ok_or_else(|| "`nullspace_project_overlay` requires `protected_traces`".to_string())?;
+    let mut protected_traces = Vec::with_capacity(raw_traces.len());
+    for (i, item) in raw_traces.iter().enumerate() {
+        if let Some(s) = item.as_str() {
+            protected_traces.push(s.to_string());
+        } else if let Some(s) = item
+            .as_object()
+            .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
+            .and_then(Value::as_str)
+        {
+            protected_traces.push(s.to_string());
+        } else {
+            return Err(format!(
+                "`protected_traces[{i}]` must be a string or object with `prompt`"
+            ));
+        }
+    }
+    let layers = parse_optional_layer_vec(rec.layers.as_ref())?;
+    let modules = rec.modules.clone().unwrap_or_default();
+    let projector_out = rec
+        .projector_out
+        .clone()
+        .or_else(|| default_projector_out.map(|p| p.display().to_string()));
+    Ok(NullspaceProjectOptions {
+        protected_traces,
+        layers,
+        modules,
+        rel_lam: rec.rel_lam.unwrap_or(0.05),
+        zero_ballast: rec.zero_ballast.unwrap_or(true),
+        apply_to_overlay: rec.apply_to_overlay.unwrap_or(true),
+        projector_out,
+    })
 }

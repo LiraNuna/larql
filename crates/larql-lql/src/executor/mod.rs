@@ -63,6 +63,7 @@ pub mod operations {
         DlaHeadRow, DlaLayerDelta, DlaLayerRow, DlaReport, EditedElement, Generated, HeadMaskEntry,
         HeadMaskProbe, LogitDiffReport, MarginFlipEvent, MultiDiffLogitDiffEntry,
         MultiDiffLogitDiffReport, MultiLogitDiffEntry, MultiLogitDiffReport, NpyDescr,
+        NullspaceModuleStat, NullspaceProjectOptions, NullspaceProjectReport, NullspaceSpaceStat,
         OperandValues, OverlayTargetSpec, Prediction, Predictions, ProjectOutSummary, SeqKlBucket,
         SeqKlPosition, SeqKlTeacher, SoftPromptSummary, SolveHeadDeltaOptions,
         SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint, SolvedHeadDeltaStat,

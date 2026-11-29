@@ -351,6 +351,11 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
             planes.output
         }
         PreparedAttention::Softmax(ops) => {
+            if let Some((req, tap_out)) = taps.as_mut() {
+                if req.attn_input.contains(&index) {
+                    tap_out.attn_input.insert(index, inputs.clone());
+                }
+            }
             let attention_op = layer
                 .attention
                 .softmax()

@@ -950,3 +950,100 @@ fn superposition_audit_certifies_weight_activation_additivity_and_flips() {
     let expected_err = (rep.probes[0].sum_logit_diff - rep.probes[0].predicted_sum).abs();
     assert!((rep.probes[0].additivity_error - expected_err).abs() < 1e-6);
 }
+
+#[test]
+fn nullspace_project_overlay_suppresses_protected_output_and_exports_safetensors() {
+    use larql_lql::operations::NullspaceProjectOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_ckpt = dir.path().join("base");
+    let cand_ckpt = dir.path().join("cand");
+    let proj_file = dir.path().join("projectors.safetensors");
+    for d in [&base_ckpt, &cand_ckpt] {
+        std::fs::create_dir_all(d).unwrap();
+        write_lfm3_config_and_tok(d);
+    }
+
+    let base_w = write_lfm3_shard(&base_ckpt, None, None);
+    let mod_w2: Vec<f32> = base_w.w2_l1.iter().map(|&v| v + 0.12).collect();
+    let mod_o: Vec<f32> = base_w.o_proj_l1.iter().map(|&v| v - 0.15).collect();
+    write_lfm3_shard(&cand_ckpt, Some(&mod_w2), Some(&mod_o));
+
+    let base_vindex = dir.path().join("base.vindex3");
+    encode_checkpoint(&base_ckpt, &base_vindex).unwrap();
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&cand_ckpt))).unwrap())
+        .unwrap();
+
+    // Measure protected drift BEFORE nullspace projection.
+    let diff_before = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    // Project both `o_proj` and `w2` at L1 into the nullspace of the protected trace (small rel_lam)
+    // AND export the exact `[d, d]` F32 projectors to `.safetensors`!
+    let rep = sess
+        .nullspace_project_overlay(&NullspaceProjectOptions {
+            protected_traces: vec!["alpha beta gamma".into()],
+            layers: Some(vec![1]),
+            modules: vec!["o_proj".into(), "w2".into()],
+            rel_lam: 1e-3,
+            zero_ballast: true,
+            apply_to_overlay: true,
+            projector_out: Some(proj_file.display().to_string()),
+        })
+        .unwrap();
+
+    assert!(rep.applied);
+    assert_eq!(rep.max_ballast_drift, 0.0);
+    assert_eq!(rep.modules.len(), 2);
+    for m in &rep.modules {
+        assert!(
+            m.suppression_ratio < 0.05,
+            "expected >95% protected output suppression on {}, got ratio {}",
+            m.module,
+            m.suppression_ratio
+        );
+    }
+
+    // Verify protected logit-diff drift shrank dramatically!
+    let diff_after = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(
+        diff_after.delta_logit_diff.abs() < diff_before.delta_logit_diff.abs() * 0.15,
+        "expected sharp protected drift drop: before={}, after={}",
+        diff_before.delta_logit_diff,
+        diff_after.delta_logit_diff
+    );
+
+    // Verify exported `.safetensors` header contains exact `[d, d]` F32 projector tensors!
+    let raw = std::fs::read(&proj_file).unwrap();
+    assert!(raw.len() > 8);
+    let hlen = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+    let hdr: serde_json::Value = serde_json::from_slice(&raw[8..8 + hlen]).unwrap();
+    assert_eq!(
+        hdr["__metadata__"]["schema"],
+        "larql-nullspace-projector/v1"
+    );
+    assert_eq!(hdr["layers.1.o_proj.projector"]["dtype"], "F32");
+    assert_eq!(
+        hdr["layers.1.o_proj.projector"]["shape"],
+        serde_json::json!([Q_HEADS * HEAD_DIM, Q_HEADS * HEAD_DIM])
+    );
+    assert_eq!(
+        hdr["layers.1.w2.projector"]["shape"],
+        serde_json::json!([INTERMEDIATE, INTERMEDIATE])
+    );
+}

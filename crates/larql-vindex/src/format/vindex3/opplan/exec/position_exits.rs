@@ -32,6 +32,8 @@ pub struct BatchTapRequest {
     pub ffn_down_output: BTreeSet<usize>,
     /// Layers at which to capture `ShortConv` internal planes (`gate_b`, `gate_c`, `conv_out`, `gated_y`).
     pub short_conv: BTreeSet<usize>,
+    /// Layers at which to capture softmax attention pre-`q/k/v` normed inputs (`[T][hidden]`).
+    pub attn_input: BTreeSet<usize>,
     /// Layers at which to capture softmax attention pre-`o_proj` gated head outputs (`[T][num_q_heads * head_dim]`).
     pub attn_head_out: BTreeSet<usize>,
     /// Layers at which to capture softmax attention weights (`[T][num_q_heads * seq_len]`).
@@ -46,6 +48,7 @@ impl BatchTapRequest {
         self.ffn_down_input.is_empty()
             && self.ffn_down_output.is_empty()
             && self.short_conv.is_empty()
+            && self.attn_input.is_empty()
             && self.attn_head_out.is_empty()
             && self.attn_weights.is_empty()
             && self.layer_inputs.is_empty()
@@ -58,6 +61,7 @@ pub struct BatchTapOutput {
     pub ffn_down_input: BTreeMap<usize, Vec<Vec<f32>>>,
     pub ffn_down_output: BTreeMap<usize, Vec<Vec<f32>>>,
     pub short_conv: BTreeMap<usize, ShortConvBatchPlanes>,
+    pub attn_input: BTreeMap<usize, Vec<Vec<f32>>>,
     pub attn_head_out: BTreeMap<usize, Vec<Vec<f32>>>,
     pub attn_weights: BTreeMap<usize, Vec<Vec<f32>>>,
     pub layer_inputs: BTreeMap<usize, Vec<Vec<f32>>>,
