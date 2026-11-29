@@ -51,7 +51,7 @@ pub(crate) use live::{live_weight_lines, nothing_in_effect_line};
 pub use logit_diff::{DiffLogitDiffReport, LogitDiffReport};
 pub use low_rank::{operand_bits_from_values, operand_origin, OperandValues, StagedLowRank};
 pub use npy::{npy_file_bytes, NpyDescr};
-pub use overlay_ops::OverlayTargetSpec;
+pub use overlay_ops::{BlendComponent, OverlayTargetSpec};
 pub(crate) use overrides::*;
 pub use project_out::ProjectOutSummary;
 pub(crate) use session::*;

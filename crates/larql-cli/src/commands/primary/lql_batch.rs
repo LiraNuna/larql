@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::{CaptureLayers, DlaTarget, OverlayTargetSpec};
+use larql_lql::operations::{BlendComponent, CaptureLayers, DlaTarget, OverlayTargetSpec};
 use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -62,6 +62,8 @@ struct ProbeRecord {
     channels: Option<Vec<usize>>,
     #[serde(default)]
     tensor: Option<String>,
+    #[serde(default, alias = "overlays", alias = "components")]
+    sources: Option<Vec<BlendComponent>>,
 }
 
 pub fn run_prompts_jsonl(
@@ -263,6 +265,16 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
         "reset_patches" => {
             let reset = session.reset_patches().map_err(|e| e.to_string())?;
             Ok(json!({ "reset": reset }))
+        }
+        "blend_overlays" => {
+            let sources = rec.sources.as_deref().ok_or_else(|| {
+                "`blend_overlays` requires `sources: [{\"path\": ..., \"weight\": ...}, ...]`"
+                    .to_string()
+            })?;
+            let summary = session
+                .blend_overlays(sources)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
         }
         "lql" => {
             let stmt_str = rec

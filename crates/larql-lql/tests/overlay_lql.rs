@@ -524,3 +524,110 @@ fn overlay_lora_matches_explicitly_merged_checkpoint_bit_for_bit() {
         assert_eq!(a.probability.to_bits(), b.probability.to_bits());
     }
 }
+
+#[test]
+fn blend_overlays_matches_explicit_weighted_checkpoint_bit_for_bit() {
+    use larql_lql::operations::BlendComponent;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_ckpt = dir.path().join("base_ckpt");
+    let ckpt_a = dir.path().join("ckpt_a");
+    let ckpt_b = dir.path().join("ckpt_b");
+    let ckpt_mid = dir.path().join("ckpt_mid");
+    for d in [&base_ckpt, &ckpt_a, &ckpt_b, &ckpt_mid] {
+        std::fs::create_dir_all(d).unwrap();
+        write_lfm3_config_and_tok(d);
+    }
+
+    let base_w = write_lfm3_shard(&base_ckpt, None, None);
+    let round_bf16 = |vals: &[f32]| -> Vec<f32> {
+        let bytes = larql_models::quant::half::encode_bf16(vals);
+        bytes
+            .chunks_exact(2)
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
+            .collect()
+    };
+    let base_w2 = round_bf16(&base_w.w2_l1);
+    let base_o = round_bf16(&base_w.o_proj_l1);
+
+    // Checkpoint A modifies w2_l1 + o_proj_l1; Checkpoint B modifies ONLY o_proj_l1.
+    let a_w2 = round_bf16(&base_w2.iter().map(|&v| v + 0.20).collect::<Vec<_>>());
+    let a_o = round_bf16(&base_o.iter().map(|&v| v - 0.16).collect::<Vec<_>>());
+    let b_o = round_bf16(&base_o.iter().map(|&v| v + 0.12).collect::<Vec<_>>());
+    write_lfm3_shard(&ckpt_a, Some(&a_w2), Some(&a_o));
+    write_lfm3_shard(&ckpt_b, None, Some(&b_o));
+
+    // Explicit 0.5*A + 0.5*B checkpoint (where B keeps base_w2 on w2_l1!)
+    let mid_w2: Vec<f32> = base_w2
+        .iter()
+        .zip(&a_w2)
+        .map(|(&b, &a)| (0.5 * (a as f64) + 0.5 * (b as f64)) as f32)
+        .collect();
+    let mid_o: Vec<f32> = a_o
+        .iter()
+        .zip(&b_o)
+        .map(|(&a, &b)| (0.5 * (a as f64) + 0.5 * (b as f64)) as f32)
+        .collect();
+    write_lfm3_shard(&ckpt_mid, Some(&mid_w2), Some(&mid_o));
+
+    let base_vindex = dir.path().join("base.vindex3");
+    let mid_vindex = dir.path().join("mid.vindex3");
+    encode_checkpoint(&base_ckpt, &base_vindex).unwrap();
+    encode_checkpoint(&ckpt_mid, &mid_vindex).unwrap();
+
+    let mut ref_sess = Session::new();
+    ref_sess
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&mid_vindex))).unwrap())
+        .unwrap();
+    let ref_ld = ref_sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+
+    // 50/50 in-memory blend must match explicit 50/50 checkpoint bit-for-bit!
+    let s50 = sess
+        .blend_overlays(&[
+            BlendComponent {
+                path: ckpt_a.display().to_string(),
+                weight: 0.5,
+            },
+            BlendComponent {
+                path: ckpt_b.display().to_string(),
+                weight: 0.5,
+            },
+        ])
+        .unwrap();
+    assert_eq!(s50.kind, "blend");
+    assert_eq!(s50.overlaid_tensors, 2);
+    assert!(s50.delta_frobenius_norm > 0.0);
+    let blend_ld = sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(blend_ld.logit_diff.to_bits(), ref_ld.logit_diff.to_bits());
+
+    // Zero-weight blend restores exact Base (0 overlaid tensors) using cached RAM overlay bank!
+    let s0 = sess
+        .blend_overlays(&[
+            BlendComponent {
+                path: ckpt_a.display().to_string(),
+                weight: 0.0,
+            },
+            BlendComponent {
+                path: ckpt_b.display().to_string(),
+                weight: 0.0,
+            },
+        ])
+        .unwrap();
+    assert_eq!(s0.overlaid_tensors, 0);
+}

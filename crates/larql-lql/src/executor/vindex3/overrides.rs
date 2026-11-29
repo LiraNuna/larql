@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::LqlError;
 use larql_kv::{shipped_continuations, CanonicalFactory};
-use larql_vindex::format::vindex3::knowledge::KnowledgeOverlay;
+use larql_vindex::format::vindex3::knowledge::{ExternalWeightOverlay, KnowledgeOverlay};
 use larql_vindex::format::vindex3::opplan::exec::continuation_authority::ContinuationConfig;
 use larql_vindex::format::vindex3::opplan::exec::continuation_registry::{
     ContinuationFactory, SelectedContinuation,
@@ -73,10 +73,12 @@ pub(crate) struct BaseLayerCheckpoint {
 type StateHiddenMap = std::collections::HashMap<(String, Vec<u32>), Vec<f32>>;
 type StateDlaMap = std::collections::HashMap<(String, BaseDlaCacheKey), super::DlaReport>;
 type StateLayerMap = std::collections::HashMap<(String, Vec<u32>, usize), Arc<BaseLayerCheckpoint>>;
+type OverlayBankMap = std::collections::HashMap<String, Arc<ExternalWeightOverlay>>;
 
 /// Session-resident cache of lowered `PreparedOperands`, active soft-prompt embeddings,
 /// persistent state-keyed (Base + any overlay/soft-prompt fingerprint) hidden-state / DLA /
-/// layer-boundary caches, and shared-prefix continuation snapshots.
+/// layer-boundary caches, pre-loaded overlay bank for zero-I/O `blend_overlays`, and shared-prefix
+/// continuation snapshots.
 #[derive(Default)]
 pub(crate) struct PreparedCache {
     base: Mutex<Option<Arc<PreparedOperands>>>,
@@ -85,6 +87,7 @@ pub(crate) struct PreparedCache {
     state_hidden_cache: Mutex<StateHiddenMap>,
     state_dla_cache: Mutex<StateDlaMap>,
     state_layer_cache: Mutex<StateLayerMap>,
+    overlay_bank: Mutex<OverlayBankMap>,
     disk_cache: Mutex<Option<super::disk_cache::DiskBaseCache>>,
     prefix: super::prefix_cache::PrefixStateCache,
 }
@@ -455,6 +458,22 @@ impl PreparedCache {
 
     pub(crate) fn prefix(&self) -> &super::prefix_cache::PrefixStateCache {
         &self.prefix
+    }
+
+    pub(crate) fn get_banked_overlay(&self, key: &str) -> Option<Arc<ExternalWeightOverlay>> {
+        self.overlay_bank
+            .lock()
+            .ok()
+            .and_then(|g| g.get(key).cloned())
+    }
+
+    pub(crate) fn put_banked_overlay(&self, key: String, overlay: Arc<ExternalWeightOverlay>) {
+        if let Ok(mut g) = self.overlay_bank.lock() {
+            if g.len() >= 16 && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(key, overlay);
+        }
     }
 }
 

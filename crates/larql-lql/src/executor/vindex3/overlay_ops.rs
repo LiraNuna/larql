@@ -4,8 +4,12 @@
 //! `channel`/`channels`, `matrix`, or explicit `tensor`) against the bound [`ComponentOpPlan`]
 //! and mutates the active external overlay directly in RAM with zero disk writes.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use larql_vindex::format::vindex3::knowledge::{
-    LiveTensor, OverlayMutationResult, SliceAxis, TensorSliceEdit,
+    blend_external_overlays, load_safetensors_overlay, ExternalOverlaySummary, LiveTensor,
+    OverlayMutationResult, SliceAxis, TensorSliceEdit,
 };
 use larql_vindex::format::vindex3::opplan::{
     ComponentOpPlan, LayerAttention, LayerFfn, OperandRef,
@@ -14,6 +18,13 @@ use serde::Deserialize;
 
 use crate::error::LqlError;
 use crate::executor::{Backend, Session};
+
+/// One weighted overlay component for in-memory [`Session::blend_overlays`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct BlendComponent {
+    pub path: String,
+    pub weight: f64,
+}
 
 /// Structured target specification for `restore_from_base` and `scale_delta`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -134,6 +145,61 @@ impl Session {
         }
         prepared_cache.clear_patched();
         Ok(changed)
+    }
+
+    /// Blend one or more safetensors checkpoints directly in RAM (`W_base + sum w_i (W_i - W_base)`)
+    /// and mount the result as the active external overlay with zero disk writes.
+    /// Source overlays are cached in RAM by canonical path so multi-alpha sweeps (`0.0..1.0`)
+    /// perform zero disk I/O after the first load.
+    pub fn blend_overlays(
+        &mut self,
+        components: &[BlendComponent],
+    ) -> Result<ExternalOverlaySummary, LqlError> {
+        if components.is_empty() {
+            return Err(LqlError::Execution(
+                "blend_overlays requires at least one source component".into(),
+            ));
+        }
+        let Backend::Vindex3 {
+            path,
+            runtime,
+            overlay,
+            prepared_cache,
+            ..
+        } = &mut self.backend
+        else {
+            return Err(LqlError::Execution(
+                "blend_overlays requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let mut loaded = Vec::with_capacity(components.len());
+        for comp in components {
+            let src_path = Path::new(&comp.path);
+            let canon_key = std::fs::canonicalize(src_path)
+                .unwrap_or_else(|_| src_path.to_path_buf())
+                .display()
+                .to_string();
+            let arc_ov = if let Some(hit) = prepared_cache.get_banked_overlay(&canon_key) {
+                hit
+            } else {
+                let ov = load_safetensors_overlay(path, runtime.plan(), src_path)
+                    .map_err(|e| LqlError::exec("blend_overlays load source failed", e))?;
+                let arc = Arc::new(ov);
+                prepared_cache.put_banked_overlay(canon_key, Arc::clone(&arc));
+                arc
+            };
+            loaded.push((arc_ov, comp.weight));
+        }
+        let refs: Vec<(
+            &larql_vindex::format::vindex3::knowledge::ExternalWeightOverlay,
+            f64,
+        )> = loaded.iter().map(|(ov, w)| (ov.as_ref(), *w)).collect();
+        let blended = blend_external_overlays(path, runtime.plan(), &refs)
+            .map_err(|e| LqlError::exec("blend_overlays failed", e))?;
+        let summary = blended.summary();
+        overlay.set_external_overlay(blended);
+        prepared_cache.clear_patched();
+        Ok(summary)
     }
 }
 
