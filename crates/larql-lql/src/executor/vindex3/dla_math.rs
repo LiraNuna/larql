@@ -25,9 +25,11 @@ use crate::error::LqlError;
 /// Optional frozen-prefix residual checkpointing instructions for [`super::dla::compute_dla_on`].
 #[derive(Default)]
 pub(super) struct DlaCheckpointOpts {
-    /// When running unpatched Base, tap and cache `h[layer]` in `prepared_cache`.
+    /// When running the reference pass (Base or Ref overlay), tap and cache `h[layer]`.
     pub capture_layer: Option<usize>,
-    /// When running a sparse Candidate whose layers `0..layer` match Base, resume at `layer`.
+    /// State fingerprint namespace (`""` for Base, or `ref_state.state_fp` for Ref overlay).
+    pub capture_state_fp: String,
+    /// When running a sparse Candidate whose layers `0..layer` match Ref, resume at `layer`.
     pub resume_from: Option<(usize, Arc<BaseLayerCheckpoint>)>,
 }
 
@@ -58,7 +60,9 @@ pub(super) fn run_dla_traversal(
             && l <= plan.layers.len()
             && soft_prompt.is_none()
             && ckpt_opts.resume_from.is_none()
-            && prepared_cache.get_base_layer_exact(prompt_ids, l).is_none()
+            && prepared_cache
+                .get_state_layer_exact(&ckpt_opts.capture_state_fp, prompt_ids, l)
+                .is_none()
     });
     if let Some(l) = capture_layer {
         taps.layer_inputs.insert(l);
@@ -197,7 +201,8 @@ pub(super) fn run_dla_traversal(
 
     if let Some(l) = capture_layer {
         if let Some(new_rows) = tap_out.layer_inputs.remove(&l) {
-            prepared_cache.record_base_layer_tap(
+            prepared_cache.record_state_layer_tap(
+                &ckpt_opts.capture_state_fp,
                 prompt_ids,
                 l,
                 prefix_len,

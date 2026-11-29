@@ -53,6 +53,11 @@ impl ExternalWeightOverlay {
         &self.original_tensors
     }
 
+    /// Build a fresh [`OperandOverrides`] view referencing this overlay's active `Arc<[u8]>` slices.
+    pub fn clone_overrides(&self) -> Result<OperandOverrides, VindexError> {
+        rebuild_overrides(self.view.tensors(), &self.operand_refs)
+    }
+
     /// Reset this mounted overlay back to its exact mount-time tensors in `<1ms` (zero copies).
     /// Returns `true` if any tensor differed from the original mount snapshot.
     pub fn reset_to_original(&mut self) -> Result<bool, VindexError> {

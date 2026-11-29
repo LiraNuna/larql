@@ -1,0 +1,281 @@
+//! Reference overlay slot (`set_ref_overlay` / `clear_ref_overlay`) enabling direct
+//! `Candidate vs Reference` `DIFF DLA`, `DIFF LOGIT DIFF`, and `diff_logit_diff_multi`
+//! with exact `weight_term`/`act_term` decomposition relative to `Ref` and frozen-prefix
+//! layer skipping between `Ref` and `Cand`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use larql_inference::vindex3::OperandOverrides;
+use larql_vindex::format::vindex3::knowledge::{
+    load_safetensors_overlay, ExternalOverlaySummary, ExternalWeightOverlay,
+};
+use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
+use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, PreparedOperands};
+use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, LayerAttention};
+
+use super::disk_cache::state_fingerprint;
+use super::{prepared_operands_for_base, PreparedCache, PreparedCacheKey, V3Runtime};
+use crate::error::LqlError;
+use crate::executor::{Backend, Session};
+
+/// Mounted reference overlay kept alongside Base so `diff_*` ops can compare `Cand` vs `Ref`.
+pub(crate) struct RefOverlaySlot {
+    pub source: String,
+    pub key: PreparedCacheKey,
+    pub state_fp: String,
+    pub operands: Arc<PreparedOperands>,
+    pub overlay: Arc<ExternalWeightOverlay>,
+}
+
+/// Resolved reference side for a `diff_*` call (either the mounted `Ref` overlay or untouched Base).
+pub(crate) struct DiffRefState {
+    pub ops: Arc<PreparedOperands>,
+    pub overrides: Option<OperandOverrides>,
+    pub key: PreparedCacheKey,
+    pub state_fp: String,
+    pub ref_source: Option<String>,
+}
+
+impl Session {
+    /// Mount a safetensors checkpoint as the reference (`Ref`) baseline for subsequent `diff_dla`,
+    /// `diff_logit_diff`, and `diff_logit_diff_multi` calls (isolating `Cand - Ref` deltas and
+    /// `weight_term`/`act_term` without modifying the active Candidate overlay).
+    pub fn set_ref_overlay(&mut self, ref_path: &str) -> Result<ExternalOverlaySummary, LqlError> {
+        let Backend::Vindex3 {
+            path,
+            runtime,
+            prepared_cache,
+            ..
+        } = &self.backend
+        else {
+            return Err(LqlError::Execution(
+                "set_ref_overlay requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let src_path = Path::new(ref_path);
+        let canon_key = std::fs::canonicalize(src_path)
+            .unwrap_or_else(|_| src_path.to_path_buf())
+            .display()
+            .to_string();
+        let arc_ov = if let Some(hit) = prepared_cache.get_banked_overlay(&canon_key) {
+            hit
+        } else {
+            let ov = load_safetensors_overlay(path, runtime.plan(), src_path)
+                .map_err(|e| LqlError::exec("set_ref_overlay failed", e))?;
+            let arc = Arc::new(ov);
+            prepared_cache.put_banked_overlay(canon_key, Arc::clone(&arc));
+            arc
+        };
+        let summary = arc_ov.summary();
+        let (base_ops, _) = prepared_operands_for_base(runtime, prepared_cache)?;
+        let overrides = arc_ov
+            .clone_overrides()
+            .map_err(|e| LqlError::exec("set_ref_overlay build overrides failed", e))?;
+        let source = OperandSource::overlaid(runtime.store(), &overrides);
+        let operands = Arc::new(
+            PreparedOperands::load_reusing(
+                runtime.plan(),
+                source,
+                runtime.backend(),
+                ExecutionSlice::Full,
+                &base_ops,
+            )
+            .map_err(|e| LqlError::exec("set_ref_overlay prepare operands failed", e))?,
+        );
+        let patched_tensors: Vec<(String, String)> = arc_ov
+            .tensors()
+            .iter()
+            .map(|t| (t.tensor.clone(), t.sha256.clone()))
+            .collect();
+        let key = PreparedCacheKey::from_patched(patched_tensors);
+        let state_fp = state_fingerprint(Some(&key), None).unwrap_or_default();
+        prepared_cache.set_ref_overlay(RefOverlaySlot {
+            source: ref_path.to_string(),
+            key,
+            state_fp,
+            operands,
+            overlay: arc_ov,
+        });
+        Ok(summary)
+    }
+
+    /// Clear any active reference overlay, returning `diff_*` ops to comparing against untouched Base.
+    pub fn clear_ref_overlay(&mut self) -> Result<bool, LqlError> {
+        let Backend::Vindex3 { prepared_cache, .. } = &self.backend else {
+            return Err(LqlError::Execution(
+                "clear_ref_overlay requires a bound VINDEX3 container".into(),
+            ));
+        };
+        Ok(prepared_cache.clear_ref_overlay())
+    }
+}
+
+/// Resolve the active reference side (`Ref` overlay if mounted, otherwise untouched Base).
+pub(crate) fn resolve_diff_ref(
+    runtime: &V3Runtime,
+    prepared_cache: &PreparedCache,
+) -> Result<DiffRefState, LqlError> {
+    if let Some(slot) = prepared_cache.ref_overlay() {
+        let overrides = slot
+            .overlay
+            .clone_overrides()
+            .map_err(|e| LqlError::exec("clone ref overlay overrides failed", e))?;
+        return Ok(DiffRefState {
+            ops: Arc::clone(&slot.operands),
+            overrides: Some(overrides),
+            key: slot.key.clone(),
+            state_fp: slot.state_fp.clone(),
+            ref_source: Some(slot.source.clone()),
+        });
+    }
+    let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+    Ok(DiffRefState {
+        ops: base_ops,
+        overrides: None,
+        key: base_key,
+        state_fp: String::new(),
+        ref_source: None,
+    })
+}
+
+/// Lowest layer index where `cand` differs from `ref_state` (returning `Some(L)` with `L > 0`
+/// only when layers `0..L` are provably bit-identical between `Ref` and `Cand`).
+pub(crate) fn first_dirty_layer_between(
+    runtime: &V3Runtime,
+    cand_ops: &PreparedOperands,
+    cand_overrides: Option<&OperandOverrides>,
+    cand_key: Option<&PreparedCacheKey>,
+    ref_state: &DiffRefState,
+) -> Option<usize> {
+    let plan = runtime.plan();
+    // Comparing against untouched Base: use exact PreparedOperands realization + override check.
+    if ref_state.overrides.is_none() {
+        return cand_overrides
+            .and_then(|ov| {
+                cand_ops.first_dirty_layer_vs(
+                    plan,
+                    &ref_state.ops,
+                    OperandSource::overlaid(runtime.store(), ov),
+                )
+            })
+            .filter(|&l| l > 0);
+    }
+
+    // Comparing `Cand` vs `Ref` overlay: requires deterministic keys and single-stream full stack.
+    let ckey = cand_key?;
+    if !plan.residual_topology.is_single_stream() {
+        return None;
+    }
+    let ref_map: BTreeMap<&str, &str> = ref_state
+        .key
+        .patched_tensors()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    let cand_map: BTreeMap<&str, &str> = ckey
+        .patched_tensors()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+
+    let mut diff_tensors: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (&name, &sha) in &cand_map {
+        if ref_map.get(name).copied() != Some(sha) {
+            diff_tensors.insert(name);
+        }
+    }
+    for (&name, &sha) in &ref_map {
+        if cand_map.get(name).copied() != Some(sha) {
+            diff_tensors.insert(name);
+        }
+    }
+    if diff_tensors.is_empty() {
+        return None;
+    }
+
+    lowest_layer_touching(plan, &diff_tensors).filter(|&l| l > 0)
+}
+
+fn lowest_layer_touching(
+    plan: &ComponentOpPlan,
+    diff_tensors: &std::collections::BTreeSet<&str>,
+) -> Option<usize> {
+    if let Some(emb) = &plan.embedding {
+        if diff_tensors.contains(emb.table.tensor.as_str()) {
+            return Some(0);
+        }
+    }
+    let mut tensor_layer: BTreeMap<String, usize> = BTreeMap::new();
+    for planned in plan.planned_operands() {
+        if let Some(l) = planned.layer {
+            tensor_layer
+                .entry(planned.operand.tensor)
+                .and_modify(|e| *e = (*e).min(l))
+                .or_insert(l);
+        }
+    }
+    for (l, lp) in plan.layers.iter().enumerate() {
+        for norm in [
+            &lp.pre_attention_norm,
+            &lp.post_attention_norm,
+            &lp.pre_ffn_norm,
+            &lp.post_ffn_norm,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            tensor_layer.insert(norm.weight.tensor.clone(), l);
+        }
+        if let Some(s) = &lp.layer_scale {
+            tensor_layer.insert(s.tensor.clone(), l);
+        }
+        match &lp.attention {
+            LayerAttention::Softmax(a) => {
+                if let Some(qk) = &a.qk_norm {
+                    tensor_layer.insert(qk.q.tensor.clone(), l);
+                    tensor_layer.insert(qk.k.tensor.clone(), l);
+                }
+                for b in [&a.q_bias, &a.k_bias, &a.v_bias, &a.o_bias]
+                    .into_iter()
+                    .flatten()
+                {
+                    tensor_layer.insert(b.tensor.clone(), l);
+                }
+            }
+            LayerAttention::ShortConv(sc) => {
+                tensor_layer.insert(sc.conv_weight.tensor.clone(), l);
+                for b in [&sc.in_proj_bias, &sc.conv_bias, &sc.out_proj_bias]
+                    .into_iter()
+                    .flatten()
+                {
+                    tensor_layer.insert(b.tensor.clone(), l);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut min_layer: Option<usize> = None;
+    for &t in diff_tensors {
+        if let Some(&l) = tensor_layer.get(t) {
+            min_layer = Some(min_layer.map_or(l, |cur| cur.min(l)));
+        } else if plan
+            .final_norm
+            .as_ref()
+            .is_some_and(|n| n.weight.tensor == t)
+            || plan
+                .output
+                .as_ref()
+                .is_some_and(|o| o.projection.tensor == t)
+        {
+            let exit_l = plan.layers.len();
+            min_layer = Some(min_layer.map_or(exit_l, |cur| cur.min(exit_l)));
+        } else {
+            // Unknown tensor outside mapped layers: fail closed at layer 0.
+            return Some(0);
+        }
+    }
+    min_layer
+}

@@ -39,6 +39,7 @@ mod overrides;
 mod patch_unit;
 mod prefix_cache;
 mod project_out;
+mod ref_overlay;
 mod session;
 mod soft_prompt;
 mod tensors;

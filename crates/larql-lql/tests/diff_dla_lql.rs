@@ -849,3 +849,115 @@ fn diff_dla_populates_base_hidden_and_sibling_prefix_prompts_persist_layer_check
         ref_sib.logit_diff.to_bits()
     );
 }
+
+#[test]
+fn set_ref_overlay_computes_exact_cand_vs_ref_diff_dla_and_resumes_from_ref_layer() {
+    let (dir, vindex) = build_lfm3_fixture();
+    // Both Ref and Cand share identical L0 modification, but differ ONLY on L1 o_proj!
+    let shared_l0_w2 = lcg_values(HIDDEN * INTERMEDIATE, 7100);
+
+    let ref_dir = dir.path().join("ref_ov");
+    let cand_dir = dir.path().join("cand_ov");
+    std::fs::create_dir_all(&ref_dir).unwrap();
+    std::fs::create_dir_all(&cand_dir).unwrap();
+
+    let mut ref_shard = ShardBuilder::new();
+    push_bf16(
+        &mut ref_shard,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &shared_l0_w2,
+    );
+    push_bf16(
+        &mut ref_shard,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 7200),
+    );
+    ref_shard.write(&ref_dir);
+
+    let mut cand_shard = ShardBuilder::new();
+    push_bf16(
+        &mut cand_shard,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &shared_l0_w2,
+    );
+    push_bf16(
+        &mut cand_shard,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 7300),
+    );
+    cand_shard.write(&cand_dir);
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    // Measure Ref directly for ground truth.
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ref_dir))).unwrap())
+        .unwrap();
+    let ref_only_ld = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    // Mount Ref as reference baseline and Cand as active candidate!
+    sess.set_ref_overlay(&q(&ref_dir)).unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&cand_dir))).unwrap())
+        .unwrap();
+
+    // DIFF DLA Cand vs Ref: L0 is identical between Ref and Cand, so resume_layer == Some(1)
+    // and L1 head act_term == 0.0 (only L1 o_proj differs between Ref and Cand)!
+    let ddla = sess
+        .diff_dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            Some(&CaptureLayers::One(1)),
+            Some(4),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    assert!(ddla.ref_source.is_some());
+    assert_eq!(ddla.resume_layer, Some(1));
+    assert!((ddla.base_logit_diff - ref_only_ld.logit_diff).abs() < 1e-4);
+    assert!(ddla.head_deltas.iter().any(|h| h.weight_term.abs() > 1e-4));
+    for h in &ddla.head_deltas {
+        assert!(
+            h.act_term.abs() < 1e-5,
+            "Cand vs Ref differs only in L1 o_proj so L1 head act_term must be ~0, got {h:?}"
+        );
+    }
+
+    // DIFF LOGIT DIFF Cand vs Ref must hit both Ref and Cand caches populated by DIFF DLA!
+    let dld = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(dld.ref_source.is_some());
+    assert!(dld.base_cached);
+    assert!(dld.candidate_cached);
+    assert!((dld.base_logit_diff - ref_only_ld.logit_diff).abs() < 1e-4);
+    assert!((dld.delta_logit_diff - ddla.delta_logit_diff).abs() < 1e-4);
+
+    // Clearing ref returns to Base comparisons.
+    assert!(sess.clear_ref_overlay().unwrap());
+    assert!(!sess.clear_ref_overlay().unwrap());
+    let dld_base = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(dld_base.ref_source.is_none());
+}

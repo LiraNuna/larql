@@ -280,6 +280,18 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&summary).map_err(|e| e.to_string())
         }
+        "set_ref_overlay" => {
+            let path = rec
+                .path
+                .as_deref()
+                .ok_or_else(|| "`set_ref_overlay` requires `path`".to_string())?;
+            let summary = session.set_ref_overlay(path).map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
+        }
+        "clear_ref_overlay" => {
+            let cleared = session.clear_ref_overlay().map_err(|e| e.to_string())?;
+            Ok(json!({ "cleared": cleared }))
+        }
         "lql" => {
             let stmt_str = rec
                 .statement

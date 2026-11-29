@@ -15,9 +15,10 @@ use super::logit_diff::{
     evaluate_contrastive_pair, forward_final_hidden, forward_final_hidden_capturing,
     forward_final_hidden_resumed, plan_contrastive_targets, ContrastivePlan,
 };
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
 use super::{
-    encode_raw_prompt, prepared_operands_for_base, prepared_operands_for_session, v3_continuation,
-    PreparedCache, PreparedCacheKey, SoftPromptState, V3Runtime,
+    encode_raw_prompt, prepared_operands_for_session, v3_continuation, PreparedCache,
+    PreparedCacheKey, SoftPromptState, V3Runtime,
 };
 use crate::ast::DlaTarget;
 use crate::error::LqlError;
@@ -85,6 +86,8 @@ pub struct MultiDiffLogitDiffReport {
     pub base_cached: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub candidate_cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
     pub elapsed_ms: f64,
@@ -212,7 +215,7 @@ impl Session {
             .collect::<Result<_, _>>()?;
 
         let start = std::time::Instant::now();
-        let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
         let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
@@ -221,57 +224,61 @@ impl Session {
 
         let dirty_layer = (!candidate_has_soft_prompt)
             .then(|| {
-                cand_overrides.as_ref().and_then(|ov| {
-                    cand_ops.first_dirty_layer_vs(
-                        runtime.plan(),
-                        &base_ops,
-                        OperandSource::overlaid(runtime.store(), ov),
-                    )
-                })
+                first_dirty_layer_between(
+                    runtime,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    &ref_state,
+                )
             })
-            .flatten()
-            .filter(|&l| l > 0);
+            .flatten();
 
         let (base_hiddens, base_cached) = forward_hiddens_at_positions(
             runtime,
-            &base_ops,
+            &ref_state.ops,
             prepared_cache,
-            Some(&base_key),
-            Some(""),
+            Some(&ref_state.key),
+            Some(ref_state.state_fp.as_str()),
             None,
             &prompt_ids,
             &resolved_pos,
-            dirty_layer,
+            dirty_layer.map(|l| (l, ref_state.state_fp.as_str())),
             None,
         )?;
 
         let mut resume_layer = None;
         let cand_fp =
             super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
-        let (cand_hiddens, candidate_cached) =
-            if !candidate_has_weight_edits && !candidate_has_soft_prompt {
-                (base_hiddens.clone(), base_cached)
-            } else {
-                let resume_ckpt = dirty_layer
-                    .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids, max_l));
-                let res = forward_hiddens_at_positions(
-                    runtime,
-                    &cand_ops,
-                    prepared_cache,
-                    cand_key.as_ref(),
-                    cand_fp.as_deref(),
-                    soft_prompt.as_deref(),
-                    &prompt_ids,
-                    &resolved_pos,
-                    None,
-                    resume_ckpt.as_ref().map(|(rl, c)| (*rl, c.rows.as_slice())),
-                )?;
-                if !res.1 {
-                    resume_layer = resume_ckpt.map(|(rl, _)| rl);
-                }
-                res
-            };
+        let same_as_ref = cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
+        let (cand_hiddens, candidate_cached) = if same_as_ref {
+            (base_hiddens.clone(), base_cached)
+        } else {
+            let resume_ckpt = dirty_layer.and_then(|max_l| {
+                prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, max_l)
+            });
+            let res = forward_hiddens_at_positions(
+                runtime,
+                &cand_ops,
+                prepared_cache,
+                cand_key.as_ref(),
+                cand_fp.as_deref(),
+                soft_prompt.as_deref(),
+                &prompt_ids,
+                &resolved_pos,
+                None,
+                resume_ckpt.as_ref().map(|(rl, c)| (*rl, c.rows.as_slice())),
+            )?;
+            if !res.1 {
+                resume_layer = resume_ckpt.map(|(rl, _)| rl);
+            }
+            res
+        };
 
+        let ref_source_op = match &ref_state.overrides {
+            Some(ov) => OperandSource::overlaid(runtime.store(), ov),
+            None => runtime.operands(),
+        };
         let cand_source = match &cand_overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),
@@ -284,12 +291,12 @@ impl Session {
                 let base_ev = evaluate_contrastive_pair(
                     runtime,
                     tokenizer,
-                    &base_ops,
-                    &runtime.operands(),
+                    &ref_state.ops,
+                    &ref_source_op,
                     bh,
                     plan,
                 )?;
-                let cand_ev = if !candidate_has_weight_edits && !candidate_has_soft_prompt {
+                let cand_ev = if same_as_ref {
                     super::logit_diff::EvaluatedPair {
                         id_a: base_ev.id_a,
                         label_a: base_ev.label_a.clone(),
@@ -341,6 +348,7 @@ impl Session {
             candidate_has_soft_prompt,
             base_cached,
             candidate_cached,
+            ref_source: ref_state.ref_source,
             resume_layer,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
@@ -392,7 +400,7 @@ fn forward_hiddens_at_positions(
     soft_prompt: Option<&SoftPromptState>,
     prompt_ids: &[u32],
     positions: &[usize],
-    capture_layer: Option<usize>,
+    capture_layer: Option<(usize, &str)>,
     resume_from: Option<(usize, &[Vec<f32>])>,
 ) -> Result<(Vec<Vec<f32>>, bool), LqlError> {
     let last = prompt_ids.len() - 1;
@@ -432,23 +440,27 @@ fn forward_hiddens_at_positions(
     // Multi-position path: run one fresh (or resumed) prefill capturing the exit plane rows.
     let plan = runtime.plan();
     let last_layer = plan.layers.len().saturating_sub(1);
-    let want_layer = capture_layer.filter(|&l| {
+    let want_layer = capture_layer.filter(|&(l, fp)| {
         l > 0
             && l <= plan.layers.len()
             && soft_prompt.is_none()
             && resume_from.is_none()
-            && prepared_cache.get_base_layer_exact(prompt_ids, l).is_none()
+            && prepared_cache
+                .get_state_layer_exact(fp, prompt_ids, l)
+                .is_none()
     });
     let mut tap_req = BatchTapRequest::default();
-    if let Some(l) = want_layer {
+    if let Some((l, _)) = want_layer {
         tap_req.layer_inputs.insert(l);
     }
     let mut tap_out = BatchTapOutput::default();
     let mut emb_last: Option<Vec<f32>> = None;
     let mut exit_rows_captured: Option<Vec<Vec<f32>>> =
         resume_from.and_then(|(rl, rows)| (rl == plan.layers.len()).then(|| rows.to_vec()));
-    let mut post_attn: Vec<Option<Vec<f32>>> = want_layer.map_or_else(Vec::new, |l| vec![None; l]);
-    let mut post_layer: Vec<Option<Vec<f32>>> = want_layer.map_or_else(Vec::new, |l| vec![None; l]);
+    let mut post_attn: Vec<Option<Vec<f32>>> =
+        want_layer.map_or_else(Vec::new, |(l, _)| vec![None; l]);
+    let mut post_layer: Vec<Option<Vec<f32>>> =
+        want_layer.map_or_else(Vec::new, |(l, _)| vec![None; l]);
 
     let mut sink = |event: PlaneEvent| {
         match event {
@@ -462,7 +474,7 @@ fn forward_hiddens_at_positions(
                 }
             }
             PlaneEvent::Layer { index, trace } => {
-                if let Some(limit) = want_layer {
+                if let Some((limit, _)) = want_layer {
                     if index < limit {
                         post_attn[index] = plane_rows(&trace.post_attention, "post_attention")?
                             .last()
@@ -503,9 +515,10 @@ fn forward_hiddens_at_positions(
     )
     .map_err(|e| LqlError::exec("multi-position LOGIT DIFF forward pass failed", e))?;
 
-    if let Some(l) = want_layer {
+    if let Some((l, fp)) = want_layer {
         if let Some(new_rows) = tap_out.layer_inputs.remove(&l) {
-            prepared_cache.record_base_layer_tap(
+            prepared_cache.record_state_layer_tap(
+                fp,
                 prompt_ids,
                 l,
                 0,

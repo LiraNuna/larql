@@ -21,6 +21,10 @@ pub(crate) struct PreparedCacheKey {
 }
 
 impl PreparedCacheKey {
+    pub(crate) fn from_patched(patched_tensors: Vec<(String, String)>) -> Self {
+        Self { patched_tensors }
+    }
+
     pub(crate) fn patched_tensors(&self) -> &[(String, String)] {
         &self.patched_tensors
     }
@@ -88,6 +92,7 @@ pub(crate) struct PreparedCache {
     state_dla_cache: Mutex<StateDlaMap>,
     state_layer_cache: Mutex<StateLayerMap>,
     overlay_bank: Mutex<OverlayBankMap>,
+    ref_overlay: Mutex<Option<Arc<super::ref_overlay::RefOverlaySlot>>>,
     disk_cache: Mutex<Option<super::disk_cache::DiskBaseCache>>,
     prefix: super::prefix_cache::PrefixStateCache,
 }
@@ -113,14 +118,6 @@ impl PreparedCache {
             *guard = None;
         }
         self.prefix.clear();
-    }
-
-    pub(crate) fn get_base_hidden(&self, prompt_ids: &[u32]) -> Option<Vec<f32>> {
-        self.get_state_hidden("", prompt_ids)
-    }
-
-    pub(crate) fn put_base_hidden(&self, prompt_ids: Vec<u32>, hidden: Vec<f32>) {
-        self.put_state_hidden("", prompt_ids, hidden);
     }
 
     pub(crate) fn get_state_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
@@ -159,14 +156,6 @@ impl PreparedCache {
             }
             guard.insert(key, hidden);
         }
-    }
-
-    pub(crate) fn get_base_dla(&self, key: &BaseDlaCacheKey) -> Option<super::DlaReport> {
-        self.get_state_dla("", key)
-    }
-
-    pub(crate) fn put_base_dla(&self, key: BaseDlaCacheKey, report: super::DlaReport) {
-        self.put_state_dla("", key, report);
     }
 
     pub(crate) fn get_state_dla(
@@ -217,14 +206,6 @@ impl PreparedCache {
         }
     }
 
-    pub(crate) fn get_base_layer_exact(
-        &self,
-        prompt_ids: &[u32],
-        layer: usize,
-    ) -> Option<Arc<BaseLayerCheckpoint>> {
-        self.get_state_layer_exact("", prompt_ids, layer)
-    }
-
     pub(crate) fn get_state_layer_exact(
         &self,
         state_fp: &str,
@@ -252,15 +233,6 @@ impl PreparedCache {
             guard.insert(full_key, Arc::clone(&arc));
         }
         Some(arc)
-    }
-
-    /// Highest cached layer-input checkpoint `0 < layer <= max_layer` for Base (`state_fp == ""`).
-    pub(crate) fn get_base_layer_at_most(
-        &self,
-        prompt_ids: &[u32],
-        max_layer: usize,
-    ) -> Option<(usize, Arc<BaseLayerCheckpoint>)> {
-        self.get_state_layer_at_most("", prompt_ids, max_layer)
     }
 
     /// Highest cached layer-input checkpoint `0 < layer <= max_layer` for `state_fp` and `prompt_ids`.
@@ -361,25 +333,6 @@ impl PreparedCache {
             .map(|(_, ckpt)| ckpt.rows[..prefix_ids.len()].to_vec())
     }
 
-    /// Record a freshly tapped Base layer-input residual (`new_rows` covering `prompt_ids[prefix_len..]`),
-    /// extending a cached prefix checkpoint (exact or shared-prefix sibling) when `prefix_len > 0`
-    /// so downstream candidates can resume at `layer`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_base_layer_tap(
-        &self,
-        prompt_ids: &[u32],
-        layer: usize,
-        prefix_len: usize,
-        new_rows: Vec<Vec<f32>>,
-        emb_last: Option<Vec<f32>>,
-        post_attn: &[Option<Vec<f32>>],
-        post_layer: &[Option<Vec<f32>>],
-    ) {
-        self.record_state_layer_tap(
-            "", prompt_ids, layer, prefix_len, new_rows, emb_last, post_attn, post_layer,
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_state_layer_tap(
         &self,
@@ -474,6 +427,23 @@ impl PreparedCache {
             }
             g.insert(key, overlay);
         }
+    }
+
+    pub(crate) fn set_ref_overlay(&self, slot: super::ref_overlay::RefOverlaySlot) {
+        if let Ok(mut g) = self.ref_overlay.lock() {
+            *g = Some(Arc::new(slot));
+        }
+    }
+
+    pub(crate) fn clear_ref_overlay(&self) -> bool {
+        self.ref_overlay
+            .lock()
+            .map(|mut g| g.take().is_some())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn ref_overlay(&self) -> Option<Arc<super::ref_overlay::RefOverlaySlot>> {
+        self.ref_overlay.lock().ok().and_then(|g| g.clone())
     }
 }
 

@@ -15,9 +15,10 @@ use larql_vindex::format::vindex3::opplan::exec::{
 use serde::Serialize;
 
 use super::dla_math::{dot_f64, load_two_rows, plane_rows, resolve_dla_target};
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
 use super::{
-    encode_raw_prompt, prefix_cache, prepared_operands_for_base, prepared_operands_for_session,
-    v3_continuation, PrefixCacheKey, PreparedCache, PreparedCacheKey, SoftPromptState, V3Runtime,
+    encode_raw_prompt, prefix_cache, prepared_operands_for_session, v3_continuation,
+    PrefixCacheKey, PreparedCache, PreparedCacheKey, SoftPromptState, V3Runtime,
 };
 use crate::ast::DlaTarget;
 use crate::error::LqlError;
@@ -67,6 +68,8 @@ pub struct DiffLogitDiffReport {
     pub base_cached: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub candidate_cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ref_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
     pub elapsed_ms: f64,
@@ -357,7 +360,7 @@ impl Session {
         let plan = plan_contrastive_targets(tokenizer, &target_a, &target_b, vocab_size)?;
 
         let start = std::time::Instant::now();
-        let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
         let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
@@ -366,38 +369,42 @@ impl Session {
 
         let dirty_layer = (!candidate_has_soft_prompt)
             .then(|| {
-                cand_overrides.as_ref().and_then(|ov| {
-                    cand_ops.first_dirty_layer_vs(
-                        runtime.plan(),
-                        &base_ops,
-                        OperandSource::overlaid(runtime.store(), ov),
-                    )
-                })
-            })
-            .flatten()
-            .filter(|&l| l > 0);
-
-        let (base_hidden, base_cached) =
-            if let Some(cached) = prepared_cache.get_base_hidden(&prompt_ids) {
-                (cached, true)
-            } else {
-                let h = forward_final_hidden_capturing(
+                first_dirty_layer_between(
                     runtime,
-                    &base_ops,
-                    prepared_cache,
-                    Some(&base_key),
-                    None,
-                    &prompt_ids,
-                    dirty_layer,
-                )?;
-                prepared_cache.put_base_hidden(prompt_ids.clone(), h.clone());
-                (h, false)
-            };
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    &ref_state,
+                )
+            })
+            .flatten();
+
+        let (base_hidden, base_cached) = if let Some(cached) =
+            prepared_cache.get_state_hidden(&ref_state.state_fp, &prompt_ids)
+        {
+            (cached, true)
+        } else {
+            let h = forward_final_hidden_capturing(
+                runtime,
+                &ref_state.ops,
+                prepared_cache,
+                Some(&ref_state.key),
+                None,
+                &prompt_ids,
+                dirty_layer.map(|l| (l, ref_state.state_fp.as_str())),
+            )?;
+            prepared_cache.put_state_hidden(&ref_state.state_fp, prompt_ids.clone(), h.clone());
+            (h, false)
+        };
+        let ref_source_op = match &ref_state.overrides {
+            Some(ov) => OperandSource::overlaid(runtime.store(), ov),
+            None => runtime.operands(),
+        };
         let base_eval = evaluate_contrastive_pair(
             runtime,
             tokenizer,
-            &base_ops,
-            &runtime.operands(),
+            &ref_state.ops,
+            &ref_source_op,
             &base_hidden,
             &plan,
         )?;
@@ -407,7 +414,8 @@ impl Session {
         let mut candidate_cached = false;
         let cand_fp =
             super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
-        let cand_eval = if !candidate_has_weight_edits && !candidate_has_soft_prompt {
+        let same_as_ref = cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
+        let cand_eval = if same_as_ref {
             candidate_cached = base_cached;
             EvaluatedPair {
                 id_a: base_eval.id_a,
@@ -425,9 +433,9 @@ impl Session {
                 candidate_cached = true;
                 cached
             } else {
-                let h = if let Some((rl, ckpt)) = dirty_layer
-                    .and_then(|max_l| prepared_cache.get_base_layer_at_most(&prompt_ids, max_l))
-                {
+                let h = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
+                    prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, max_l)
+                }) {
                     resume_layer = Some(rl);
                     forward_final_hidden_resumed(runtime, &cand_ops, &prompt_ids, rl, &ckpt.rows)?
                 } else {
@@ -482,6 +490,7 @@ impl Session {
             candidate_has_soft_prompt,
             base_cached,
             candidate_cached,
+            ref_source: ref_state.ref_source,
             resume_layer,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
@@ -572,33 +581,35 @@ pub(super) fn forward_final_hidden_capturing(
     weight_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&SoftPromptState>,
     prompt_ids: &[u32],
-    capture_layer: Option<usize>,
+    capture_layer: Option<(usize, &str)>,
 ) -> Result<Vec<f32>, LqlError> {
     let plan = runtime.plan();
-    let want_layer = capture_layer.filter(|&l| {
+    let want_layer = capture_layer.filter(|&(l, fp)| {
         l > 0
             && l <= plan.layers.len()
             && soft_prompt.is_none()
-            && prepared_cache.get_base_layer_exact(prompt_ids, l).is_none()
+            && prepared_cache
+                .get_state_layer_exact(fp, prompt_ids, l)
+                .is_none()
     });
     let mut tap_req = BatchTapRequest::default();
-    if let Some(l) = want_layer {
+    if let Some((l, _)) = want_layer {
         tap_req.layer_inputs.insert(l);
     }
     let mut tap_out = BatchTapOutput::default();
     let mut emb_last: Option<Vec<f32>> = None;
-    let mut post_attn: Vec<Option<Vec<f32>>> = if let Some(l) = want_layer {
+    let mut post_attn: Vec<Option<Vec<f32>>> = if let Some((l, _)) = want_layer {
         vec![None; l]
     } else {
         Vec::new()
     };
-    let mut post_layer: Vec<Option<Vec<f32>>> = if let Some(l) = want_layer {
+    let mut post_layer: Vec<Option<Vec<f32>>> = if let Some((l, _)) = want_layer {
         vec![None; l]
     } else {
         Vec::new()
     };
     let mut sink = |event: PlaneEvent| {
-        if let Some(limit) = want_layer {
+        if let Some((limit, _)) = want_layer {
             match event {
                 PlaneEvent::Embedded(plane) => {
                     emb_last = plane_rows(plane, "embedding")?.last().cloned();
@@ -621,10 +632,10 @@ pub(super) fn forward_final_hidden_capturing(
                              emb_last: Option<Vec<f32>>,
                              post_attn: &[Option<Vec<f32>>],
                              post_layer: &[Option<Vec<f32>>]| {
-        if let Some(l) = want_layer {
+        if let Some((l, fp)) = want_layer {
             if let Some(new_rows) = tap_out.layer_inputs.remove(&l) {
-                prepared_cache.record_base_layer_tap(
-                    prompt_ids, l, prefix_len, new_rows, emb_last, post_attn, post_layer,
+                prepared_cache.record_state_layer_tap(
+                    fp, prompt_ids, l, prefix_len, new_rows, emb_last, post_attn, post_layer,
                 );
             }
         }
