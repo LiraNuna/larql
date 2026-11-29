@@ -274,6 +274,18 @@ fn parses_diff_dla_and_computes_exact_deltas_against_base() {
     assert_eq!(data["head_deltas"].as_array().unwrap().len(), 4);
     assert_eq!(data["column_deltas"].as_array().unwrap().len(), 4);
     assert_eq!(data["channel_deltas"].as_array().unwrap().len(), 4);
+    // Exact additive decomposition: weight_term + act_term == delta on every head, column, channel.
+    for key in ["head_deltas", "column_deltas", "channel_deltas"] {
+        for item in data[key].as_array().unwrap() {
+            let d = item["delta"].as_f64().unwrap();
+            let wt = item["weight_term"].as_f64().unwrap();
+            let at = item["act_term"].as_f64().unwrap();
+            assert!(
+                ((wt + at) - d).abs() < 1e-4,
+                "{key} decomposition mismatch: wt={wt} at={at} d={d}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -377,6 +389,26 @@ fn frozen_prefix_checkpoint_resumes_at_first_dirty_layer_bit_for_bit() {
     );
     assert_eq!(ddla_l1.head_deltas.len(), 4);
     assert_eq!(ddla_l1.column_deltas.len(), 4);
+    // Only L1 `o_proj` was edited: L1 attention `head_out` is bit-identical to Base, so 100% of
+    // every L1 head delta must appear in `weight_term` with `act_term == 0`!
+    assert!(
+        ddla_l1
+            .head_deltas
+            .iter()
+            .any(|h| h.weight_term.abs() > 1e-4),
+        "o_proj edit should produce non-zero head weight_term"
+    );
+    for h in &ddla_l1.head_deltas {
+        assert!(
+            h.act_term.abs() < 1e-5,
+            "L1 o_proj-only edit must have zero head act_term, got {:?}",
+            h
+        );
+        assert!(((h.weight_term + h.act_term) - h.delta).abs() < 1e-5);
+    }
+    for c in &ddla_l1.column_deltas {
+        assert!(((c.weight_term + c.act_term) - c.delta).abs() < 1e-5);
+    }
 
     // Full-stack layer-only DIFF DLA (layers 0..2) ALSO resumes at L1 using saved prefix planes!
     let ddla_all = diff_sess

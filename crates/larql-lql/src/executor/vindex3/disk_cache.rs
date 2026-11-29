@@ -26,6 +26,19 @@ const LAYER_MAGIC: &[u8; 8] = b"LQLC0001";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(serde::Deserialize)]
+struct DiskDlaEntry {
+    report: DlaReport,
+    #[serde(default)]
+    head_vecs: Vec<(usize, usize, Vec<f32>, Vec<f32>)>,
+}
+
+#[derive(serde::Serialize)]
+struct DiskDlaEntryRef<'a> {
+    report: &'a DlaReport,
+    head_vecs: Vec<(usize, usize, Vec<f32>, Vec<f32>)>,
+}
+
 pub(crate) struct DiskBaseCache {
     dir: PathBuf,
     fingerprint: String,
@@ -76,12 +89,35 @@ impl DiskBaseCache {
     pub(crate) fn get_dla(&self, key: &BaseDlaCacheKey) -> Option<DlaReport> {
         let path = self.dla_path(key);
         let raw = fs::read_to_string(&path).ok()?;
+        if let Ok(mut entry) = serde_json::from_str::<DiskDlaEntry>(&raw) {
+            if !entry.head_vecs.is_empty() {
+                let map: std::collections::HashMap<(usize, usize), (Vec<f32>, Vec<f32>)> = entry
+                    .head_vecs
+                    .into_iter()
+                    .map(|(l, h, ho, hp)| ((l, h), (ho, hp)))
+                    .collect();
+                for row in &mut entry.report.top_heads {
+                    if let Some((ho, hp)) = map.get(&(row.layer, row.head)) {
+                        row.head_out = ho.clone();
+                        row.head_proj = hp.clone();
+                    }
+                }
+            }
+            return Some(entry.report);
+        }
         serde_json::from_str(&raw).ok()
     }
 
     pub(crate) fn put_dla(&self, key: &BaseDlaCacheKey, report: &DlaReport) {
         let path = self.dla_path(key);
-        if let Ok(bytes) = serde_json::to_vec(report) {
+        let head_vecs: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = report
+            .top_heads
+            .iter()
+            .filter(|r| !r.head_out.is_empty() && !r.head_proj.is_empty())
+            .map(|r| (r.layer, r.head, r.head_out.clone(), r.head_proj.clone()))
+            .collect();
+        let entry = DiskDlaEntryRef { report, head_vecs };
+        if let Ok(bytes) = serde_json::to_vec(&entry) {
             let _ = write_atomic(&self.dir, &path, &bytes);
         }
     }

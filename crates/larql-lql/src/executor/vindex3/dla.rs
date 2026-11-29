@@ -50,6 +50,13 @@ pub struct DlaHeadRow {
     pub head: usize,
     pub head_norm: f32,
     pub contribution: f32,
+    /// Pre-`o_proj` gated head output vector (`[head_dim]`) at the last position.
+    /// Kept internal (skipped in public JSON) to compute exact `weight_term` / `act_term` in `DIFF DLA`.
+    #[serde(default, skip_serializing)]
+    pub(crate) head_out: Vec<f32>,
+    /// Effective projection vector `u_attn^T W_o[:, head_slice]` (`[head_dim]`).
+    #[serde(default, skip_serializing)]
+    pub(crate) head_proj: Vec<f32>,
 }
 
 /// One `ShortConv` channel's direct logit attribution (`gated_y[c] * (u_conv · W_out[:, c])`).
@@ -558,6 +565,8 @@ pub(super) fn compute_dla_on(
                 head: h,
                 head_norm: norm as f32,
                 contribution: contrib as f32,
+                head_out: ho.to_vec(),
+                head_proj: pr.iter().map(|&p| p as f32).collect(),
             });
         }
     }

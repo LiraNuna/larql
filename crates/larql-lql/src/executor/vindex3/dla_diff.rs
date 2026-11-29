@@ -10,7 +10,7 @@ use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
 use serde::Serialize;
 
 use super::dla::compute_dla_on;
-use super::dla_math::{resolve_dla_layers, resolve_dla_target, DlaCheckpointOpts};
+use super::dla_math::{dot_f64, resolve_dla_layers, resolve_dla_target, DlaCheckpointOpts};
 use super::{
     encode_raw_prompt, prepared_operands_for_base, prepared_operands_for_session, BaseDlaCacheKey,
 };
@@ -34,7 +34,11 @@ pub struct DlaLayerDelta {
     pub delta_layer_dla: f32,
 }
 
-/// Per-head attention attribution delta (`candidate - base`).
+/// Per-head attention attribution delta (`candidate - base`), decomposed additively into:
+/// - `weight_term`: `dot(base_head_out, cand_head_proj - base_head_proj)` (direct `o_proj` / downstream norm effect)
+/// - `act_term`: `dot(cand_head_out - base_head_out, cand_head_proj)` (upstream routing / QKV / gate effect)
+///
+/// Satisfies `weight_term + act_term == delta`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DlaHeadDelta {
     pub layer: usize,
@@ -42,9 +46,15 @@ pub struct DlaHeadDelta {
     pub base: f32,
     pub candidate: f32,
     pub delta: f32,
+    pub weight_term: f32,
+    pub act_term: f32,
 }
 
-/// Per-column/neuron FFN attribution delta (`candidate - base`).
+/// Per-column/neuron FFN attribution delta (`candidate - base`), decomposed additively into:
+/// - `weight_term`: `base_act * (cand_proj - base_proj)` (direct `w2` column / downstream norm effect)
+/// - `act_term`: `(cand_act - base_act) * cand_proj` (upstream `w1`/`w3` gate activation effect)
+///
+/// Satisfies `weight_term + act_term == delta`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DlaColumnDelta {
     pub layer: usize,
@@ -52,9 +62,15 @@ pub struct DlaColumnDelta {
     pub base: f32,
     pub candidate: f32,
     pub delta: f32,
+    pub weight_term: f32,
+    pub act_term: f32,
 }
 
-/// Per-channel ShortConv attribution delta (`candidate - base`).
+/// Per-channel ShortConv attribution delta (`candidate - base`), decomposed additively into:
+/// - `weight_term`: `base_act * (cand_proj - base_proj)` (direct `out_proj` / downstream norm effect)
+/// - `act_term`: `(cand_act - base_act) * cand_proj` (upstream `in_proj`/`conv` gating effect)
+///
+/// Satisfies `weight_term + act_term == delta`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DlaChannelDelta {
     pub layer: usize,
@@ -62,6 +78,8 @@ pub struct DlaChannelDelta {
     pub base: f32,
     pub candidate: f32,
     pub delta: f32,
+    pub weight_term: f32,
+    pub act_term: f32,
 }
 
 /// Structured result of `DIFF DLA "<prompt>" FOR ... VS ...;`.
@@ -260,19 +278,34 @@ impl Session {
         let top_h = top_heads.unwrap_or(0) as usize;
         let mut head_deltas = Vec::new();
         if top_h > 0 {
-            let base_map: BTreeMap<(usize, usize), f32> = base_report
+            let base_map: BTreeMap<(usize, usize), &super::DlaHeadRow> = base_report
                 .top_heads
                 .iter()
-                .map(|r| ((r.layer, r.head), r.contribution))
+                .map(|r| ((r.layer, r.head), r))
                 .collect();
             for c in &cand_report.top_heads {
-                let b_val = base_map.get(&(c.layer, c.head)).copied().unwrap_or(0.0);
+                let (b_val, weight_term, act_term) = match base_map.get(&(c.layer, c.head)) {
+                    Some(b) => {
+                        let cross =
+                            if !b.head_out.is_empty() && b.head_out.len() == c.head_proj.len() {
+                                dot_f64(&b.head_out, &c.head_proj)
+                            } else {
+                                b.contribution as f64
+                            };
+                        let wt = (cross - (b.contribution as f64)) as f32;
+                        let at = ((c.contribution as f64) - cross) as f32;
+                        (b.contribution, wt, at)
+                    }
+                    None => (0.0, 0.0, c.contribution),
+                };
                 head_deltas.push(DlaHeadDelta {
                     layer: c.layer,
                     head: c.head,
                     base: b_val,
                     candidate: c.contribution,
                     delta: c.contribution - b_val,
+                    weight_term,
+                    act_term,
                 });
             }
             head_deltas.sort_by(|a, b| {
@@ -288,19 +321,33 @@ impl Session {
         let top_k = top_columns.unwrap_or(0) as usize;
         let mut column_deltas = Vec::new();
         if top_k > 0 {
-            let base_map: BTreeMap<(usize, usize), f32> = base_report
+            let base_map: BTreeMap<(usize, usize), (f32, f32, f32)> = base_report
                 .top_columns
                 .iter()
-                .map(|r| ((r.layer, r.column), r.contribution))
+                .map(|r| {
+                    (
+                        (r.layer, r.column),
+                        (r.contribution, r.activation, r.projection),
+                    )
+                })
                 .collect();
             for c in &cand_report.top_columns {
-                let b_val = base_map.get(&(c.layer, c.column)).copied().unwrap_or(0.0);
+                let (b_val, b_act, b_proj) = base_map
+                    .get(&(c.layer, c.column))
+                    .copied()
+                    .unwrap_or((0.0, 0.0, 0.0));
+                let weight_term =
+                    ((b_act as f64) * ((c.projection as f64) - (b_proj as f64))) as f32;
+                let act_term =
+                    (((c.activation as f64) - (b_act as f64)) * (c.projection as f64)) as f32;
                 column_deltas.push(DlaColumnDelta {
                     layer: c.layer,
                     column: c.column,
                     base: b_val,
                     candidate: c.contribution,
                     delta: c.contribution - b_val,
+                    weight_term,
+                    act_term,
                 });
             }
             column_deltas.sort_by(|a, b| {
@@ -316,19 +363,33 @@ impl Session {
         let top_c = top_channels.unwrap_or(0) as usize;
         let mut channel_deltas = Vec::new();
         if top_c > 0 {
-            let base_map: BTreeMap<(usize, usize), f32> = base_report
+            let base_map: BTreeMap<(usize, usize), (f32, f32, f32)> = base_report
                 .top_channels
                 .iter()
-                .map(|r| ((r.layer, r.channel), r.contribution))
+                .map(|r| {
+                    (
+                        (r.layer, r.channel),
+                        (r.contribution, r.activation, r.projection),
+                    )
+                })
                 .collect();
             for c in &cand_report.top_channels {
-                let b_val = base_map.get(&(c.layer, c.channel)).copied().unwrap_or(0.0);
+                let (b_val, b_act, b_proj) = base_map
+                    .get(&(c.layer, c.channel))
+                    .copied()
+                    .unwrap_or((0.0, 0.0, 0.0));
+                let weight_term =
+                    ((b_act as f64) * ((c.projection as f64) - (b_proj as f64))) as f32;
+                let act_term =
+                    (((c.activation as f64) - (b_act as f64)) * (c.projection as f64)) as f32;
                 channel_deltas.push(DlaChannelDelta {
                     layer: c.layer,
                     channel: c.channel,
                     base: b_val,
                     candidate: c.contribution,
                     delta: c.contribution - b_val,
+                    weight_term,
+                    act_term,
                 });
             }
             channel_deltas.sort_by(|a, b| {
@@ -425,13 +486,15 @@ impl Session {
             ));
             for (i, h) in r.head_deltas.iter().enumerate() {
                 out.push(format!(
-                    "  {:>2}. L{:02}.H{:02}  base {:>+8.4} -> cand {:>+8.4}  (delta {:>+8.4})",
+                    "  {:>2}. L{:02}.H{:02}  base {:>+8.4} -> cand {:>+8.4}  (delta {:>+8.4}  w {:>+7.3}  a {:>+7.3})",
                     i + 1,
                     h.layer,
                     h.head,
                     h.base,
                     h.candidate,
-                    h.delta
+                    h.delta,
+                    h.weight_term,
+                    h.act_term
                 ));
             }
         }
@@ -443,13 +506,15 @@ impl Session {
             ));
             for (i, c) in r.column_deltas.iter().enumerate() {
                 out.push(format!(
-                    "  {:>2}. L{:02}:{:<5} base {:>+8.4} -> cand {:>+8.4}  (delta {:>+8.4})",
+                    "  {:>2}. L{:02}:{:<5} base {:>+8.4} -> cand {:>+8.4}  (delta {:>+8.4}  w {:>+7.3}  a {:>+7.3})",
                     i + 1,
                     c.layer,
                     c.column,
                     c.base,
                     c.candidate,
-                    c.delta
+                    c.delta,
+                    c.weight_term,
+                    c.act_term
                 ));
             }
         }
@@ -461,13 +526,15 @@ impl Session {
             ));
             for (i, ch) in r.channel_deltas.iter().enumerate() {
                 out.push(format!(
-                    "  {:>2}. L{:02}:ch{:<4} base {:>+8.4} -> cand {:>+8.4}  (delta {:>+8.4})",
+                    "  {:>2}. L{:02}:ch{:<4} base {:>+8.4} -> cand {:>+8.4}  (delta {:>+8.4}  w {:>+7.3}  a {:>+7.3})",
                     i + 1,
                     ch.layer,
                     ch.channel,
                     ch.base,
                     ch.candidate,
-                    ch.delta
+                    ch.delta,
+                    ch.weight_term,
+                    ch.act_term
                 ));
             }
         }
