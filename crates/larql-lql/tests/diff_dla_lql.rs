@@ -1132,3 +1132,132 @@ fn diff_attn_reports_per_head_position_shifts_and_resumes_from_dirty_layer() {
         }
     }
 }
+
+#[test]
+fn stacked_soft_prompt_on_top_of_overlay_vs_ref_overlay_diffs_cleanly() {
+    let (dir, vindex) = build_lfm3_fixture();
+    let champ_dir = dir.path().join("champion_ov");
+    std::fs::create_dir_all(&champ_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 7711),
+    );
+    ov.write(&champ_dir);
+
+    // Create a 2-token F32 .npy soft prompt matching HIDDEN.
+    let sp_path = dir.path().join("sp2.npy");
+    let sp_vals: Vec<f32> = lcg_values(2 * HIDDEN, 8822)
+        .into_iter()
+        .map(|v| v * 3.0)
+        .collect();
+    let raw_sp = bytemuck_f32_le(&sp_vals);
+    let npy_bytes = larql_lql::operations::npy_file_bytes(
+        larql_lql::operations::NpyDescr::F4,
+        &[2, HIDDEN],
+        &raw_sp,
+    )
+    .unwrap();
+    std::fs::write(&sp_path, npy_bytes).unwrap();
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&champ_dir))).unwrap())
+        .unwrap();
+
+    // Baseline Champion-only logit diff.
+    let champ_only = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    // Now set Champion as Ref overlay AND stack soft prompt ON TOP of Champion!
+    sess.set_ref_overlay(&champ_dir.display().to_string())
+        .unwrap();
+    sess.load_soft_prompt(&sp_path.display().to_string())
+        .unwrap();
+
+    let stacked_ld = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(stacked_ld.candidate_has_weight_edits);
+    assert!(stacked_ld.candidate_has_soft_prompt);
+    assert!(stacked_ld.ref_source.is_some());
+    assert_eq!(
+        stacked_ld.base_logit_diff.to_bits(),
+        champ_only.logit_diff.to_bits()
+    );
+    assert!(
+        stacked_ld.delta_logit_diff.abs() > 1e-4,
+        "soft prompt stacked on champion must shift logit diff"
+    );
+
+    // Second call must hit candidate_cached without colliding with Champion-only cache!
+    let stacked_ld2 = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(stacked_ld2.base_cached);
+    assert!(stacked_ld2.candidate_cached);
+    assert_eq!(
+        stacked_ld2.candidate_logit_diff.to_bits(),
+        stacked_ld.candidate_logit_diff.to_bits()
+    );
+
+    // DIFF DLA on (Champion + SoftPrompt) vs Champion: weights are identical so weight_term == 0.0!
+    let stacked_dla = sess
+        .diff_dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            Some(&CaptureLayers::One(1)),
+            Some(4),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    assert!(stacked_dla.candidate_has_weight_edits);
+    assert!(stacked_dla.candidate_has_soft_prompt);
+    assert!(stacked_dla.ref_source.is_some());
+    assert!(stacked_dla.delta_logit_diff.abs() > 1e-4);
+    assert!((stacked_dla.base_logit_diff - champ_only.logit_diff).abs() < 1e-5);
+    assert!((stacked_dla.candidate_logit_diff - stacked_ld.candidate_logit_diff).abs() < 1e-5);
+    for hd in &stacked_dla.head_deltas {
+        assert!(
+            ((hd.weight_term + hd.act_term) - hd.delta).abs() < 1e-5,
+            "weight_term + act_term must equal delta exactly"
+        );
+    }
+
+    // DIFF ATTN on (Champion + SoftPrompt) vs Champion: soft_prompt_mass > 0 and l1_shift > 0!
+    let stacked_attn = sess
+        .diff_attn("alpha beta gamma", 1, Some(&[0]), Some(-1), 6)
+        .unwrap();
+    assert!(stacked_attn.ref_source.is_some());
+    assert!(
+        stacked_attn.heads[0].soft_prompt_mass > 1e-4,
+        "expected positive attention mass on stacked soft-prompt prefix"
+    );
+    assert!(stacked_attn.heads[0].l1_shift > 1e-4);
+}
+
+fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
