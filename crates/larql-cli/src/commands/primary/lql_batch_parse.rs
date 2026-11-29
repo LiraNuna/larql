@@ -111,6 +111,18 @@ pub(super) fn format_progress_meta(data: &Value) -> String {
         if let Some(mkl) = data.get("max_kl").and_then(Value::as_f64) {
             tags.push(format!("max_kl={mkl:.3}"));
         }
+        if let Some(first) = data
+            .get("top_token_diffs")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        {
+            if let (Some(pos), Some(tr)) = (
+                first.get("pos").and_then(Value::as_u64),
+                first.get("transition").and_then(Value::as_str),
+            ) {
+                tags.push(format!("top=pos{pos} {tr}"));
+            }
+        }
     }
     if let Some(d) = data.get("delta_logit_diff").and_then(Value::as_f64) {
         tags.push(format!("Δ={d:+.3}"));

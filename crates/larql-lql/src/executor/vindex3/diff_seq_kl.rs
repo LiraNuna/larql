@@ -82,6 +82,21 @@ pub struct SeqKlBucket {
     pub mean_jsd: f32,
 }
 
+/// Compact, human-readable top-K token shift entry (`ref_top1_str -> cand_top1_str`).
+#[derive(Debug, Clone, Serialize)]
+pub struct TopTokenDiff {
+    pub pos: usize,
+    pub token_str: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token_str: Option<String>,
+    pub kl: f32,
+    pub ref_top1_str: String,
+    pub ref_top1_prob: f32,
+    pub cand_top1_str: String,
+    pub cand_top1_prob: f32,
+    pub transition: String,
+}
+
 /// Structured output of [`Session::diff_seq_kl`].
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffSeqKlReport {
@@ -100,6 +115,8 @@ pub struct DiffSeqKlReport {
     pub mean_jsd: f32,
     pub top1_agreement: f32,
     pub buckets: Vec<SeqKlBucket>,
+    /// Compact human-readable top-K token transitions `(pos, token_str, kl, ref_top1_str, cand_top1_str)`.
+    pub top_token_diffs: Vec<TopTokenDiff>,
     pub top_divergences: Vec<SeqKlPosition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_token: Vec<SeqKlPosition>,
@@ -388,6 +405,41 @@ impl Session {
         top_divergences.sort_by(|a, b| b.kl.total_cmp(&a.kl).then_with(|| a.pos.cmp(&b.pos)));
         top_divergences.truncate(top_k.max(1));
 
+        let top_token_diffs: Vec<TopTokenDiff> = top_divergences
+            .iter()
+            .map(|p| {
+                let (ref_str, ref_prob, cand_str, cand_prob) = match teacher_side {
+                    SeqKlTeacher::Candidate => (
+                        p.student_top1.clone(),
+                        p.student_top1_prob,
+                        p.teacher_top1.clone(),
+                        p.teacher_top1_prob,
+                    ),
+                    SeqKlTeacher::Reference => (
+                        p.teacher_top1.clone(),
+                        p.teacher_top1_prob,
+                        p.student_top1.clone(),
+                        p.student_top1_prob,
+                    ),
+                };
+                let transition = format!(
+                    "{:?}({:.2}) -> {:?}({:.2})",
+                    ref_str, ref_prob, cand_str, cand_prob
+                );
+                TopTokenDiff {
+                    pos: p.pos,
+                    token_str: p.token.clone(),
+                    next_token_str: p.next_token.clone(),
+                    kl: p.kl,
+                    ref_top1_str: ref_str,
+                    ref_top1_prob: ref_prob,
+                    cand_top1_str: cand_str,
+                    cand_top1_prob: cand_prob,
+                    transition,
+                }
+            })
+            .collect();
+
         let per_token = if include_per_token {
             all_positions
                 .into_iter()
@@ -414,6 +466,7 @@ impl Session {
             mean_jsd,
             top1_agreement,
             buckets: bucket_rows,
+            top_token_diffs,
             top_divergences,
             per_token,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,

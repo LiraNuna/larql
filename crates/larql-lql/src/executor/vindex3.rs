@@ -53,7 +53,9 @@ pub(crate) use capture::{AppliedPatchFile, CaptureMultiRequest, CaptureRequest};
 pub use capture::{CaptureGeometry, CaptureSpec, Captured};
 pub use causal_sweep::{CausalGranularity, CausalSweepReport, CausalSweepUnit};
 pub use diff_attn::{AttnPositionDiff, DiffAttnHeadReport, DiffAttnReport};
-pub use diff_seq_kl::{CompetingToken, DiffSeqKlReport, SeqKlBucket, SeqKlPosition, SeqKlTeacher};
+pub use diff_seq_kl::{
+    CompetingToken, DiffSeqKlReport, SeqKlBucket, SeqKlPosition, SeqKlTeacher, TopTokenDiff,
+};
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
 pub use export_weight::WeightRead;

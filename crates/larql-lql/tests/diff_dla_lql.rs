@@ -1380,10 +1380,17 @@ fn diff_seq_kl_profiles_full_sequence_kl_with_batched_lm_head_and_resume() {
     assert!(shifted.max_kl >= shifted.mean_kl);
     assert!(shifted.mean_jsd > 0.0 && shifted.mean_jsd <= std::f32::consts::LN_2 + 1e-5);
     assert_eq!(shifted.top_divergences.len(), 3);
+    assert_eq!(shifted.top_token_diffs.len(), 3);
+    assert_eq!(
+        shifted.top_token_diffs[0].pos,
+        shifted.top_divergences[0].pos
+    );
+    assert!(!shifted.top_token_diffs[0].transition.is_empty());
     assert!(shifted.top_divergences[0].kl >= shifted.top_divergences[1].kl);
     assert!(!shifted.top_divergences[0].competing.is_empty());
 
-    // 3. Reversing teacher_side swaps kl and reverse_kl at every position!
+    // 3. Reversing teacher_side swaps kl and reverse_kl at every position while keeping ref_top1_str
+    //    and cand_top1_str invariant to teacher_side!
     let flipped = sess
         .diff_seq_kl(
             "alpha beta gamma",
@@ -1400,6 +1407,14 @@ fn diff_seq_kl_profiles_full_sequence_kl_with_batched_lm_head_and_resume() {
         assert!((a.kl - b.reverse_kl).abs() < 1e-5);
         assert!((a.reverse_kl - b.kl).abs() < 1e-5);
         assert!((a.jsd - b.jsd).abs() < 1e-5);
+    }
+    if let Some(m) = flipped
+        .top_token_diffs
+        .iter()
+        .find(|d| d.pos == shifted.top_token_diffs[0].pos)
+    {
+        assert_eq!(m.ref_top1_str, shifted.top_token_diffs[0].ref_top1_str);
+        assert_eq!(m.cand_top1_str, shifted.top_token_diffs[0].cand_top1_str);
     }
 }
 
