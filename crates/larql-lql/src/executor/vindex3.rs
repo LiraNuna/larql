@@ -21,6 +21,7 @@ use crate::executor::{Backend, Session};
 
 mod capture;
 mod causal_sweep;
+mod diff_attn;
 mod disk_cache;
 mod dla;
 mod dla_diff;
@@ -48,6 +49,7 @@ mod weights;
 pub(crate) use capture::{AppliedPatchFile, CaptureMultiRequest, CaptureRequest};
 pub use capture::{CaptureGeometry, CaptureSpec, Captured};
 pub use causal_sweep::{CausalGranularity, CausalSweepReport, CausalSweepUnit};
+pub use diff_attn::{AttnPositionDiff, DiffAttnHeadReport, DiffAttnReport};
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
 pub use export_weight::WeightRead;

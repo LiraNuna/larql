@@ -1066,3 +1066,69 @@ fn causal_sweep_localizes_layers_and_heads_with_candidate_checkpoint_resume() {
         orig_ld.candidate_logit_diff.to_bits()
     );
 }
+
+#[test]
+fn diff_attn_reports_per_head_position_shifts_and_resumes_from_dirty_layer() {
+    let (dir, vindex) = build_lfm3_fixture();
+    let ov_dir = dir.path().join("ov_qproj_l1");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.q_proj.weight",
+        &[Q_HEADS * HEAD_DIM, HIDDEN],
+        &lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, 9555),
+    );
+    ov.write(&ov_dir);
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    // Non-softmax layer (L0 is ShortConv in our LFM3 fixture) must fail closed.
+    assert!(
+        sess.diff_attn("alpha beta gamma", 0, None, None, 4)
+            .is_err(),
+        "diff_attn must fail closed on non-softmax ShortConv layer"
+    );
+
+    // Unmodified session has zero attention shift and distributions summing to 1.0.
+    let ident = sess
+        .diff_attn("alpha beta gamma", 1, Some(&[0, 2]), None, 8)
+        .unwrap();
+    assert_eq!(ident.heads.len(), 2);
+    assert_eq!(ident.heads[0].head, 0);
+    assert_eq!(ident.heads[1].head, 2);
+    for hr in &ident.heads {
+        assert!(hr.l1_shift.abs() < 1e-6);
+        let sum_ref: f32 = hr.top_ref.iter().map(|p| p.ref_weight).sum();
+        assert!(
+            (sum_ref - 1.0).abs() < 1e-4,
+            "expected softmax sum ~1.0, got {sum_ref}"
+        );
+    }
+
+    // With L1 q_proj overlay mounted: resumes directly at L1 and detects real weight shift!
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_dir))).unwrap())
+        .unwrap();
+    let shifted = sess
+        .diff_attn("alpha beta gamma", 1, None, Some(-1), 8)
+        .unwrap();
+    assert_eq!(shifted.resume_layer, Some(1));
+    assert_eq!(shifted.heads.len(), Q_HEADS);
+    assert_eq!(shifted.query_pos, shifted.prompt_ids.len() - 1);
+    assert!(
+        shifted.heads.iter().any(|h| h.l1_shift > 1e-3),
+        "expected non-zero attention shift after modifying L1 q_proj"
+    );
+    for hr in &shifted.heads {
+        assert!((hr.tv_distance - 0.5 * hr.l1_shift).abs() < 1e-6);
+        let sum_ref: f32 = hr.top_ref.iter().map(|p| p.ref_weight).sum();
+        let sum_cand: f32 = hr.top_candidate.iter().map(|p| p.candidate_weight).sum();
+        assert!((sum_ref - 1.0).abs() < 1e-4);
+        assert!((sum_cand - 1.0).abs() < 1e-4);
+        for p in &hr.top_shifts {
+            assert!(((p.candidate_weight - p.ref_weight) - p.delta).abs() < 1e-6);
+        }
+    }
+}

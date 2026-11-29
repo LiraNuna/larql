@@ -55,11 +55,12 @@ pub mod operations {
         AppliedPatch, PatchSummary, PatchesReport, RemovedPatch, SavedPatch,
     };
     pub use super::vindex3::{
-        npy_file_bytes, operand_bits_from_values, operand_origin, BlendComponent, CaptureGeometry,
-        CaptureSpec, Captured, CausalGranularity, CausalSweepReport, CausalSweepUnit,
-        DiffLogitDiffReport, DiscardedWeightEdits, DlaChannelDelta, DlaChannelRow, DlaColumnDelta,
-        DlaColumnRow, DlaDiffReport, DlaHeadDelta, DlaHeadRow, DlaLayerDelta, DlaLayerRow,
-        DlaReport, EditedElement, Generated, LogitDiffReport, MultiDiffLogitDiffEntry,
+        npy_file_bytes, operand_bits_from_values, operand_origin, AttnPositionDiff, BlendComponent,
+        CaptureGeometry, CaptureSpec, Captured, CausalGranularity, CausalSweepReport,
+        CausalSweepUnit, DiffAttnHeadReport, DiffAttnReport, DiffLogitDiffReport,
+        DiscardedWeightEdits, DlaChannelDelta, DlaChannelRow, DlaColumnDelta, DlaColumnRow,
+        DlaDiffReport, DlaHeadDelta, DlaHeadRow, DlaLayerDelta, DlaLayerRow, DlaReport,
+        EditedElement, Generated, LogitDiffReport, MultiDiffLogitDiffEntry,
         MultiDiffLogitDiffReport, MultiLogitDiffEntry, MultiLogitDiffReport, NpyDescr,
         OperandValues, OverlayTargetSpec, Prediction, Predictions, ProjectOutSummary,
         SoftPromptSummary, StagedLowRank, StagedWeightDelta, WeightRead,

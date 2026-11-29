@@ -70,6 +70,10 @@ struct ProbeRecord {
     pairs: Option<Vec<Value>>,
     #[serde(default)]
     positions: Option<Vec<isize>>,
+    #[serde(default, alias = "query_pos")]
+    position: Option<isize>,
+    #[serde(default, alias = "top_positions")]
+    top_k: Option<usize>,
     #[serde(default)]
     granularity: Option<CausalGranularity>,
 }
@@ -399,6 +403,28 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                     .map_err(|e| e.to_string())?;
                 serde_json::to_value(&report).map_err(|e| e.to_string())
             }
+        }
+        "diff_attn" => {
+            let prompt = rec
+                .prompt
+                .as_deref()
+                .ok_or_else(|| "`diff_attn` requires `prompt`".to_string())?;
+            let layer = rec
+                .layer
+                .ok_or_else(|| "`diff_attn` requires integer `layer`".to_string())?;
+            let heads_vec: Option<Vec<usize>> = match (&rec.heads, rec.head) {
+                (Some(hs), _) => Some(hs.clone()),
+                (None, Some(h)) => Some(vec![h]),
+                (None, None) => None,
+            };
+            let top_k = rec
+                .top_k
+                .or_else(|| rec.top.map(|t| t as usize))
+                .unwrap_or(12);
+            let report = session
+                .diff_attn(prompt, layer, heads_vec.as_deref(), rec.position, top_k)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "infer" | "predict" => {
             let prompt = rec
