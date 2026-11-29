@@ -85,6 +85,42 @@ impl PreparedOperands {
             slice,
             &ResidencyBudget::UNBOUNDED,
             reuse,
+            None,
+        )
+    }
+
+    /// Clone every layer `!= replace_layer`, the embedding table, final norm, and output head
+    /// from an already-prepared `donor` image (`Arc::clone`, 0ms), reloading ONLY `replace_layer`
+    /// from `store`. Used by single-layer counterfactual ablations (`causal_sweep`) so mutating
+    /// or restoring one layer never re-lowers any other modified layer.
+    pub fn load_replacing_layer<'s, B: PlanBackend + ?Sized>(
+        plan: &ComponentOpPlan,
+        store: impl Into<OperandSource<'s>>,
+        backend: &B,
+        donor: &PreparedOperands,
+        replace_layer: usize,
+    ) -> Result<Self, VindexError> {
+        let store = store.into();
+        if replace_layer >= plan.layers.len() {
+            return Err(VindexError::Parse(format!(
+                "replace_layer {replace_layer} is outside 0..{}",
+                plan.layers.len()
+            )));
+        }
+        let reuse = (donor.slice == ExecutionSlice::Full
+            && donor.first_layer == 0
+            && donor.layers.len() == plan.layers.len()
+            && donor.topology == plan.residual_topology
+            && std::ptr::eq(donor.registry, store.registry()))
+        .then_some(donor);
+        Self::load_validated_with_reuse(
+            plan,
+            store,
+            backend,
+            ExecutionSlice::Full,
+            &ResidencyBudget::UNBOUNDED,
+            reuse,
+            Some(replace_layer),
         )
     }
 
@@ -97,7 +133,7 @@ impl PreparedOperands {
         slice: ExecutionSlice,
         budget: &ResidencyBudget,
     ) -> Result<Self, VindexError> {
-        Self::load_validated_with_reuse(plan, store, backend, slice, budget, None)
+        Self::load_validated_with_reuse(plan, store, backend, slice, budget, None, None)
     }
 
     fn load_validated_with_reuse<B: PlanBackend + ?Sized>(
@@ -107,6 +143,7 @@ impl PreparedOperands {
         slice: ExecutionSlice,
         budget: &ResidencyBudget,
         reuse: Option<&PreparedOperands>,
+        replace_only_layer: Option<usize>,
     ) -> Result<Self, VindexError> {
         let stamp = store.stamp();
         let whole = slice.is_whole_stack();
@@ -228,7 +265,11 @@ impl PreparedOperands {
         for index in range.clone() {
             let layer = &plan.layers[index];
             if let Some(base) = reuse {
-                if layer_reusable(layer, index, &realizations, &base.realizations, store) {
+                let can_reuse = match replace_only_layer {
+                    Some(target) => index != target,
+                    None => layer_reusable(layer, index, &realizations, &base.realizations, store),
+                };
+                if can_reuse {
                     layers.push(std::sync::Arc::clone(&base.layers[index]));
                     continue;
                 }

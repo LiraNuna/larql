@@ -961,3 +961,108 @@ fn set_ref_overlay_computes_exact_cand_vs_ref_diff_dla_and_resumes_from_ref_laye
         .unwrap();
     assert!(dld_base.ref_source.is_none());
 }
+
+#[test]
+fn causal_sweep_localizes_layers_and_heads_with_candidate_checkpoint_resume() {
+    use larql_lql::operations::{CausalGranularity, OverlayTargetSpec};
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let ov_dir = dir.path().join("ov_sweep");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &lcg_values(HIDDEN * INTERMEDIATE, 9100),
+    );
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 9200),
+    );
+    ov.write(&ov_dir);
+
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_dir))).unwrap())
+        .unwrap();
+
+    let orig_ld = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    // Layer sweep over both L0 and L1: L1 must resume at resume_layer == 1!
+    let layer_sweep = sess
+        .causal_sweep(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            CausalGranularity::Layer,
+            None,
+            None,
+            0.0,
+        )
+        .unwrap();
+    assert_eq!(layer_sweep.units_tested, 2);
+    let l1_row = layer_sweep
+        .results
+        .iter()
+        .find(|u| u.layer == 1)
+        .expect("L1 sweep row");
+    assert_eq!(l1_row.resume_layer, 1);
+
+    // Verify L1 sweep result matches manual restore_from_base(L1) bit-for-bit!
+    sess.restore_from_base(&[OverlayTargetSpec {
+        layer: Some(1),
+        ..Default::default()
+    }])
+    .unwrap();
+    let manual_l1 = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        l1_row.ablated_logit_diff.to_bits(),
+        manual_l1.candidate_logit_diff.to_bits()
+    );
+    sess.reset_patches().unwrap();
+
+    // Head sweep on L1: sweeps all 4 heads resuming directly at L1!
+    let head_sweep = sess
+        .causal_sweep(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            CausalGranularity::Head,
+            Some(&[1]),
+            Some("o_proj"),
+            0.0,
+        )
+        .unwrap();
+    assert_eq!(head_sweep.units_tested, Q_HEADS);
+    assert!(head_sweep.results.iter().all(|u| u.resume_layer == 1));
+    assert!(head_sweep.results[0].effect.abs() >= head_sweep.results[1].effect.abs());
+
+    // Session overlay must be restored cleanly after sweep!
+    let after_sweep = sess
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        after_sweep.candidate_logit_diff.to_bits(),
+        orig_ld.candidate_logit_diff.to_bits()
+    );
+}

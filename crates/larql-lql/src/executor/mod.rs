@@ -56,12 +56,13 @@ pub mod operations {
     };
     pub use super::vindex3::{
         npy_file_bytes, operand_bits_from_values, operand_origin, BlendComponent, CaptureGeometry,
-        CaptureSpec, Captured, DiffLogitDiffReport, DiscardedWeightEdits, DlaChannelDelta,
-        DlaChannelRow, DlaColumnDelta, DlaColumnRow, DlaDiffReport, DlaHeadDelta, DlaHeadRow,
-        DlaLayerDelta, DlaLayerRow, DlaReport, EditedElement, Generated, LogitDiffReport,
-        MultiDiffLogitDiffEntry, MultiDiffLogitDiffReport, MultiLogitDiffEntry,
-        MultiLogitDiffReport, NpyDescr, OperandValues, OverlayTargetSpec, Prediction, Predictions,
-        ProjectOutSummary, SoftPromptSummary, StagedLowRank, StagedWeightDelta, WeightRead,
+        CaptureSpec, Captured, CausalGranularity, CausalSweepReport, CausalSweepUnit,
+        DiffLogitDiffReport, DiscardedWeightEdits, DlaChannelDelta, DlaChannelRow, DlaColumnDelta,
+        DlaColumnRow, DlaDiffReport, DlaHeadDelta, DlaHeadRow, DlaLayerDelta, DlaLayerRow,
+        DlaReport, EditedElement, Generated, LogitDiffReport, MultiDiffLogitDiffEntry,
+        MultiDiffLogitDiffReport, MultiLogitDiffEntry, MultiLogitDiffReport, NpyDescr,
+        OperandValues, OverlayTargetSpec, Prediction, Predictions, ProjectOutSummary,
+        SoftPromptSummary, StagedLowRank, StagedWeightDelta, WeightRead,
     };
     pub use crate::ast::{
         CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,

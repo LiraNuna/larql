@@ -203,7 +203,7 @@ impl Session {
     }
 }
 
-fn resolve_target_edits(
+pub(super) fn resolve_target_edits(
     plan: &ComponentOpPlan,
     orig_tensors: &[LiveTensor],
     spec: &OverlayTargetSpec,

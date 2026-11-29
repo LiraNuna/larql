@@ -20,6 +20,7 @@ use crate::error::LqlError;
 use crate::executor::{Backend, Session};
 
 mod capture;
+mod causal_sweep;
 mod disk_cache;
 mod dla;
 mod dla_diff;
@@ -46,6 +47,7 @@ mod tensors;
 mod weights;
 pub(crate) use capture::{AppliedPatchFile, CaptureMultiRequest, CaptureRequest};
 pub use capture::{CaptureGeometry, CaptureSpec, Captured};
+pub use causal_sweep::{CausalGranularity, CausalSweepReport, CausalSweepUnit};
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
 pub use export_weight::WeightRead;

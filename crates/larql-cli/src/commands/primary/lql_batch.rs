@@ -7,7 +7,9 @@
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::{BlendComponent, CaptureLayers, DlaTarget, OverlayTargetSpec};
+use larql_lql::operations::{
+    BlendComponent, CaptureLayers, CausalGranularity, DlaTarget, OverlayTargetSpec,
+};
 use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -68,6 +70,8 @@ struct ProbeRecord {
     pairs: Option<Vec<Value>>,
     #[serde(default)]
     positions: Option<Vec<isize>>,
+    #[serde(default)]
+    granularity: Option<CausalGranularity>,
 }
 
 pub fn run_prompts_jsonl(
@@ -292,6 +296,29 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
             let cleared = session.clear_ref_overlay().map_err(|e| e.to_string())?;
             Ok(json!({ "cleared": cleared }))
         }
+        "causal_sweep" => {
+            let prompt = rec
+                .prompt
+                .as_deref()
+                .ok_or_else(|| "`causal_sweep` requires `prompt`".to_string())?;
+            let ta = parse_target(rec.for_target.as_ref(), "for")?;
+            let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+            let gran = rec.granularity.unwrap_or(CausalGranularity::Layer);
+            let layer_list = parse_optional_layer_vec(rec.layers.as_ref())?;
+            let scale = rec.scale.unwrap_or(0.0);
+            let report = session
+                .causal_sweep(
+                    prompt,
+                    ta,
+                    tb,
+                    gran,
+                    layer_list.as_deref(),
+                    rec.matrix.as_deref(),
+                    scale,
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
         "lql" => {
             let stmt_str = rec
                 .statement
@@ -412,6 +439,28 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
         other => Err(format!(
             "unknown probe op `{other}` (expected logit_diff, diff_logit_diff, dla, diff_dla, infer, generate, overlay_safetensors, overlay_lora, overlay_clear, load_soft_prompt, clear_soft_prompt, discard_weight_edits, restore_from_base, scale_delta, reset_patches, or lql)"
         )),
+    }
+}
+
+fn parse_optional_layer_vec(val: Option<&Value>) -> Result<Option<Vec<usize>>, String> {
+    match val {
+        None => Ok(None),
+        Some(Value::Number(n)) => Ok(Some(vec![n
+            .as_u64()
+            .ok_or_else(|| "`layers` must be non-negative".to_string())?
+            as usize])),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(
+                    item.as_u64()
+                        .ok_or_else(|| "`layers` entries must be integers".to_string())?
+                        as usize,
+                );
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err("`layers` must be an integer or array of integers".to_string()),
     }
 }
 
