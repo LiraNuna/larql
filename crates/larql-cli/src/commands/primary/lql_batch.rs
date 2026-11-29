@@ -431,6 +431,19 @@ fn format_progress_meta(data: &Value) -> String {
     }
     if let Some(n) = data.get("overlaid_tensors").and_then(Value::as_u64) {
         tags.push(format!("overlaid={n}"));
+        if let Some(frob) = data.get("delta_frobenius_norm").and_then(Value::as_f64) {
+            tags.push(format!("||ΔW||={frob:.3}"));
+        }
+        if let Some(bd) = data.get("max_ballast_drift").and_then(Value::as_f64) {
+            if data
+                .get("ballast_rows_checked")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+            {
+                tags.push(format!("ballast={bd:.2e}"));
+            }
+        }
     }
     if let Some(rem) = data
         .get("overlaid_tensors_remaining")

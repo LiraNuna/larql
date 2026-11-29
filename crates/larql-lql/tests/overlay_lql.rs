@@ -333,6 +333,15 @@ fn overlay_safetensors_skips_unchanged_and_matches_full_reencode_bit_for_bit() {
         .expect("overlay summary");
     assert_eq!(summary.overlaid_tensors, 2);
     assert!(summary.unchanged_skipped >= 15, "{summary:?}");
+    assert!(
+        summary.delta_frobenius_norm > 0.1,
+        "expected non-zero delta Frobenius norm, got {summary:?}"
+    );
+    assert_eq!(summary.per_layer_norms.len(), 1);
+    assert!(
+        (summary.per_layer_norms[&1] - summary.delta_frobenius_norm).abs() < 1e-9,
+        "L1-only edit per_layer_norms[1] must equal total delta_frobenius_norm"
+    );
 
     let ov_pred = base_sess.predict("alpha beta", 4).unwrap();
     let ov_dla = base_sess

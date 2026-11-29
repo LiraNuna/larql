@@ -20,6 +20,7 @@ use super::external_overlay_io::{
     read_safetensors_header, StTensorMeta,
 };
 use super::live_weights::{LiveTensor, LiveWeightView};
+use super::overlay_stats::{compute_overlay_integrity_stats, OverlayIntegrityStats};
 use super::KnowledgeOverlay;
 use crate::error::VindexError;
 use crate::format::vindex3::encode::segment::read_exact_at;
@@ -37,6 +38,10 @@ pub struct ExternalOverlaySummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lora_scale: Option<f64>,
     pub tensors: Vec<String>,
+    pub delta_frobenius_norm: f64,
+    pub per_layer_norms: BTreeMap<usize, f64>,
+    pub max_ballast_drift: f64,
+    pub ballast_rows_checked: usize,
     pub elapsed_ms: f64,
 }
 
@@ -49,6 +54,7 @@ pub struct ExternalWeightOverlay {
     pub unchanged_skipped: usize,
     pub lora_scale: Option<f64>,
     pub elapsed_ms: f64,
+    pub integrity: OverlayIntegrityStats,
     pub(super) view: LiveWeightView,
     pub(super) original_tensors: Vec<LiveTensor>,
     pub(super) operand_refs: BTreeMap<(String, String), Vec<OperandRef>>,
@@ -69,6 +75,10 @@ impl ExternalWeightOverlay {
                 .iter()
                 .map(|t| t.tensor.clone())
                 .collect(),
+            delta_frobenius_norm: self.integrity.delta_frobenius_norm,
+            per_layer_norms: self.integrity.per_layer_norms.clone(),
+            max_ballast_drift: self.integrity.max_ballast_drift,
+            ballast_rows_checked: self.integrity.ballast_rows_checked,
             elapsed_ms: self.elapsed_ms,
         }
     }
@@ -253,6 +263,7 @@ pub fn load_safetensors_overlay(
         }
     }
 
+    let integrity = compute_overlay_integrity_stats(plan, &catalog, &seg_mmaps, &tensors);
     let original_tensors = tensors.clone();
     Ok(ExternalWeightOverlay {
         kind: "safetensors",
@@ -261,6 +272,7 @@ pub fn load_safetensors_overlay(
         unchanged_skipped,
         lora_scale: None,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        integrity,
         view: LiveWeightView::from_parts(tensors, overrides),
         original_tensors,
         operand_refs,
@@ -461,6 +473,17 @@ pub fn load_lora_overlay(
         });
     }
 
+    let mut seg_mmaps: BTreeMap<PathBuf, memmap2::Mmap> = BTreeMap::new();
+    for loc in catalog.locations.values() {
+        if !seg_mmaps.contains_key(&loc.segment_path) {
+            if let Ok(f) = File::open(&loc.segment_path) {
+                if let Ok(mm) = unsafe { memmap2::Mmap::map(&f) } {
+                    seg_mmaps.insert(loc.segment_path.clone(), mm);
+                }
+            }
+        }
+    }
+    let integrity = compute_overlay_integrity_stats(plan, &catalog, &seg_mmaps, &tensors);
     let original_tensors = tensors.clone();
     Ok(ExternalWeightOverlay {
         kind: "lora",
@@ -469,6 +492,7 @@ pub fn load_lora_overlay(
         unchanged_skipped,
         lora_scale: Some(multiplier),
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        integrity,
         view: LiveWeightView::from_parts(tensors, overrides),
         original_tensors,
         operand_refs,
