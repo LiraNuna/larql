@@ -697,3 +697,116 @@ fn in_memory_restore_from_base_scale_delta_and_reset_patches_work_with_exact_par
         orig.candidate_logit_diff.to_bits()
     );
 }
+
+#[test]
+fn diff_dla_populates_base_hidden_and_sibling_prefix_prompts_persist_layer_checkpoints() {
+    let (dir, vindex) = build_lfm3_fixture();
+    let cache_dir = dir.path().join("base_cache_polish");
+
+    let ov_l1_dir = dir.path().join("ov_l1");
+    std::fs::create_dir_all(&ov_l1_dir).unwrap();
+    let mut ov_l1 = ShardBuilder::new();
+    push_bf16(
+        &mut ov_l1,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 6161),
+    );
+    ov_l1.write(&ov_l1_dir);
+
+    // Reference full L0->L1 forward pass on the sibling prompt (no resume).
+    let mut ref_sess = Session::new();
+    ref_sess
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    ref_sess
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+    let ref_sib = ref_sess
+        .logit_diff(
+            "alpha beta tok4",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    // Session 1:
+    //  (a) Run `diff_dla` ONLY on "alpha beta gamma" (must ALSO persist base hidden for diff_logit_diff!)
+    //  (b) Run `diff_logit_diff` on sibling "alpha beta tok4" (hits in-RAM KV prefix "alpha beta"
+    //      from (a), and must stitch + persist L1 layer checkpoint via causal prefix lookup!).
+    let mut s1 = Session::new();
+    s1.set_base_cache_dir(Some(cache_dir.clone()));
+    s1.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s1.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+    let dla_a = s1
+        .diff_dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            Some(&CaptureLayers::One(1)),
+            Some(4),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    assert!(!dla_a.base_cached);
+    assert_eq!(dla_a.resume_layer, Some(1));
+
+    let sib_1 = s1
+        .diff_logit_diff(
+            "alpha beta tok4",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(!sib_1.base_cached);
+    assert_eq!(
+        sib_1.resume_layer,
+        Some(1),
+        "sibling prompt sharing a prefix with earlier probe must stitch and resume at L1"
+    );
+    assert_eq!(
+        sib_1.candidate_logit_diff.to_bits(),
+        ref_sib.logit_diff.to_bits()
+    );
+
+    // Session 2 (brand new session hitting --base-cache):
+    //  (a) `diff_logit_diff` on "alpha beta gamma" must get `base_cached = true` from `diff_dla`!
+    //  (b) `diff_logit_diff` on sibling "alpha beta tok4" must get `base_cached = true` AND `resume_layer = Some(1)`!
+    let mut s2 = Session::new();
+    s2.set_base_cache_dir(Some(cache_dir));
+    s2.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s2.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+
+    let ld_from_dla = s2
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(
+        ld_from_dla.base_cached,
+        "diff_dla must populate base_hidden so subsequent diff_logit_diff hits cache"
+    );
+    assert_eq!(ld_from_dla.resume_layer, Some(1));
+    assert!((ld_from_dla.base_logit_diff - dla_a.base_logit_diff).abs() < 1e-5);
+
+    let sib_2 = s2
+        .diff_logit_diff(
+            "alpha beta tok4",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(sib_2.base_cached);
+    assert_eq!(sib_2.resume_layer, Some(1));
+    assert_eq!(
+        sib_2.candidate_logit_diff.to_bits(),
+        ref_sib.logit_diff.to_bits()
+    );
+}

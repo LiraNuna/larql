@@ -272,8 +272,37 @@ impl PreparedCache {
         }
     }
 
+    /// Look up causal prefix rows `0..prefix_ids.len()` at `layer` from any cached Base
+    /// checkpoint whose prompt starts with `prefix_ids` (exact match or longer sibling sharing
+    /// the same prefix, e.g. `BFCL_LEGIT` -> `BFCL_IRR` or `UNFIN_GAP` -> `CLOSURE_LOOP`).
+    pub(crate) fn get_base_layer_prefix(
+        &self,
+        prefix_ids: &[u32],
+        layer: usize,
+    ) -> Option<Vec<Vec<f32>>> {
+        if prefix_ids.is_empty() || layer == 0 {
+            return None;
+        }
+        if let Some(exact) = self.get_base_layer_exact(prefix_ids, layer) {
+            if exact.rows.len() == prefix_ids.len() {
+                return Some(exact.rows.clone());
+            }
+        }
+        let guard = self.base_layer_cache.lock().ok()?;
+        guard
+            .iter()
+            .find(|((ids, l), ckpt)| {
+                *l == layer
+                    && ids.len() >= prefix_ids.len()
+                    && ckpt.rows.len() >= prefix_ids.len()
+                    && ids[..prefix_ids.len()] == *prefix_ids
+            })
+            .map(|(_, ckpt)| ckpt.rows[..prefix_ids.len()].to_vec())
+    }
+
     /// Record a freshly tapped Base layer-input residual (`new_rows` covering `prompt_ids[prefix_len..]`),
-    /// extending a cached prefix checkpoint when `prefix_len > 0` so downstream candidates can resume at `layer`.
+    /// extending a cached prefix checkpoint (exact or shared-prefix sibling) when `prefix_len > 0`
+    /// so downstream candidates can resume at `layer`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_base_layer_tap(
         &self,
@@ -288,11 +317,9 @@ impl PreparedCache {
         let full_rows = if prefix_len == 0 && new_rows.len() == prompt_ids.len() {
             Some(new_rows)
         } else if prefix_len > 0 && new_rows.len() == prompt_ids.len() - prefix_len {
-            self.get_base_layer_exact(&prompt_ids[..prefix_len], layer)
-                .filter(|prev| prev.rows.len() == prefix_len)
-                .map(|prev| {
-                    let mut full = Vec::with_capacity(prompt_ids.len());
-                    full.extend(prev.rows.iter().cloned());
+            self.get_base_layer_prefix(&prompt_ids[..prefix_len], layer)
+                .map(|mut full| {
+                    full.reserve(new_rows.len());
                     full.extend(new_rows);
                     full
                 })

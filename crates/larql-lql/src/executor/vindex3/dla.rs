@@ -269,6 +269,9 @@ pub(super) fn compute_dla_on(
         .exits
         .first()
         .ok_or_else(|| LqlError::Execution("DLA: traversal returned no exit logits".into()))?;
+    if !executes_patched && soft_prompt.is_none() {
+        prepared_cache.put_base_hidden(prompt_ids.clone(), exit.hidden.clone());
+    }
     let logit_a = exit.logits[token_id_a as usize];
     let logit_b = exit.logits[token_id_b as usize];
     let exact_logit_diff = logit_a - logit_b;
