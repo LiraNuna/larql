@@ -289,4 +289,143 @@ fn lql_json_flag_and_prompts_jsonl_run_raw_probes_without_escaping() {
     );
     assert_eq!(probes[2]["id"], serde_json::json!("p_infer"));
     assert_eq!(probes[2]["data"]["top"].as_array().unwrap().len(), 3);
+    let stderr_str = String::from_utf8_lossy(&out_batch.stderr);
+    assert!(
+        stderr_str.contains("[larql 1/3] p_dla (dla)"),
+        "expected stderr progress line, got: {stderr_str}"
+    );
+    assert!(
+        stderr_str.contains("[larql 2/3] p_diff (diff_dla)"),
+        "expected stderr progress line 2, got: {stderr_str}"
+    );
+    assert!(
+        stderr_str.contains("[larql 3/3] p_infer (infer)"),
+        "expected stderr progress line 3, got: {stderr_str}"
+    );
+
+    // 3. Test --base-cache + in-memory restore_from_base / scale_delta / reset_patches end-to-end
+    let ov_dir = dir.path().join("ov_l1");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 5555),
+    );
+    ov.write(&ov_dir);
+
+    let cache_dir = dir.path().join("base_cache");
+    let jsonl2 = dir.path().join("counterfactual.jsonl");
+    let cf_lines = [
+        serde_json::json!({
+            "id": "mount",
+            "op": "overlay_safetensors",
+            "path": ov_dir.to_str().unwrap()
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "orig_diff",
+            "op": "diff_logit_diff",
+            "prompt": "alpha beta",
+            "for": "gamma",
+            "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "scale_h0",
+            "op": "scale_delta",
+            "scale": 0.5,
+            "layer": 1,
+            "head": 0
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "restore_all",
+            "op": "restore_from_base",
+            "layer": 1,
+            "heads": [0, 1, 2, 3]
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "at_base",
+            "op": "diff_logit_diff",
+            "prompt": "alpha beta",
+            "for": "gamma",
+            "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "reset",
+            "op": "reset_patches"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "after_reset",
+            "op": "diff_logit_diff",
+            "prompt": "alpha beta",
+            "for": "gamma",
+            "vs": "alpha"
+        })
+        .to_string(),
+    ];
+    std::fs::write(&jsonl2, cf_lines.join("\n")).unwrap();
+
+    // Run 1 populates --base-cache
+    let run1 = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args([
+            "lql",
+            "--base-cache",
+            cache_dir.to_str().unwrap(),
+            "--prompts-jsonl",
+            jsonl2.to_str().unwrap(),
+            &setup,
+        ])
+        .output()
+        .expect("runs larql run1");
+    assert_eq!(
+        run1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let doc1: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
+    assert_eq!(doc1["ok"], serde_json::json!(true));
+    let p1 = doc1["probes"].as_array().unwrap();
+    assert_eq!(p1[1]["data"]["base_cached"], serde_json::json!(false));
+    assert_eq!(p1[1]["data"]["resume_layer"], serde_json::json!(1));
+    assert_eq!(
+        p1[3]["data"]["overlaid_tensors_remaining"],
+        serde_json::json!(0)
+    );
+    assert_eq!(p1[4]["data"]["delta_logit_diff"], serde_json::json!(0.0));
+    assert_eq!(p1[5]["data"]["reset"], serde_json::json!(true));
+    assert_eq!(
+        p1[6]["data"]["candidate_logit_diff"],
+        p1[1]["data"]["candidate_logit_diff"]
+    );
+
+    // Run 2 hits --base-cache across separate CLI process!
+    let run2 = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args([
+            "lql",
+            "--base-cache",
+            cache_dir.to_str().unwrap(),
+            "--prompts-jsonl",
+            jsonl2.to_str().unwrap(),
+            &setup,
+        ])
+        .output()
+        .expect("runs larql run2");
+    assert_eq!(run2.status.code(), Some(0));
+    let doc2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+    let p2 = doc2["probes"].as_array().unwrap();
+    assert_eq!(p2[1]["data"]["base_cached"], serde_json::json!(true));
+    assert_eq!(p2[1]["data"]["resume_layer"], serde_json::json!(1));
+    assert_eq!(
+        p2[1]["data"]["candidate_logit_diff"],
+        p1[1]["data"]["candidate_logit_diff"]
+    );
 }

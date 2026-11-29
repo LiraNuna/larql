@@ -105,18 +105,29 @@ pub fn run_prompts_jsonl(
         }
     };
 
-    let mut probes = Vec::new();
+    let non_empty: Vec<(usize, &str)> = text
+        .lines()
+        .enumerate()
+        .filter_map(|(i, raw)| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then_some((i, trimmed))
+        })
+        .collect();
+    let total = non_empty.len();
+
+    let mut probes = Vec::with_capacity(total);
     let mut errors = 0usize;
 
-    for (line_idx, raw_line) in text.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
+    for (pos, (line_idx, line)) in non_empty.into_iter().enumerate() {
+        let step = pos + 1;
         let rec: ProbeRecord = match serde_json::from_str(line) {
             Ok(r) => r,
             Err(e) => {
                 errors += 1;
+                eprintln!(
+                    "[larql {step}/{total}] line_{} (parse) ERROR: {e}",
+                    line_idx + 1
+                );
                 probes.push(json!({
                     "id": format!("line_{}", line_idx + 1),
                     "ok": false,
@@ -141,14 +152,22 @@ pub fn run_prompts_jsonl(
                 }
             });
 
+        let t0 = std::time::Instant::now();
         match exec_probe(session, &op_name, &rec) {
-            Ok(data) => probes.push(json!({
-                "id": id,
-                "op": op_name,
-                "ok": true,
-                "data": data,
-            })),
+            Ok(data) => {
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let meta = format_progress_meta(&data);
+                eprintln!("[larql {step}/{total}] {id} ({op_name}) {elapsed_s:.2}s{meta}");
+                probes.push(json!({
+                    "id": id,
+                    "op": op_name,
+                    "ok": true,
+                    "data": data,
+                }));
+            }
             Err(err) => {
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                eprintln!("[larql {step}/{total}] {id} ({op_name}) {elapsed_s:.2}s ERROR: {err}");
                 errors += 1;
                 probes.push(json!({
                     "id": id,
@@ -397,6 +416,38 @@ fn extract_overlay_targets(rec: &ProbeRecord) -> Result<Vec<OverlayTargetSpec>, 
         );
     }
     Ok(vec![inline])
+}
+
+fn format_progress_meta(data: &Value) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    if let Some(arr) = data.get("prompt_ids").and_then(Value::as_array) {
+        tags.push(format!("{}t", arr.len()));
+    }
+    if let Some(bc) = data.get("base_cached").and_then(Value::as_bool) {
+        tags.push(format!("base_cached={bc}"));
+    }
+    if let Some(rl) = data.get("resume_layer").and_then(Value::as_u64) {
+        tags.push(format!("resume=L{rl}"));
+    }
+    if let Some(n) = data.get("overlaid_tensors").and_then(Value::as_u64) {
+        tags.push(format!("overlaid={n}"));
+    }
+    if let Some(rem) = data
+        .get("overlaid_tensors_remaining")
+        .and_then(Value::as_u64)
+    {
+        tags.push(format!("rem={rem}"));
+    }
+    if let Some(d) = data.get("delta_logit_diff").and_then(Value::as_f64) {
+        tags.push(format!("Δ={d:+.3}"));
+    } else if let Some(d) = data.get("logit_diff").and_then(Value::as_f64) {
+        tags.push(format!("diff={d:+.3}"));
+    }
+    if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tags.join(", "))
+    }
 }
 
 fn parse_target(val: Option<&Value>, field: &str) -> Result<DlaTarget, String> {
