@@ -1,6 +1,9 @@
 //! Parsing and stderr progress-formatting helpers for `larql lql --prompts-jsonl`.
 
-use larql_lql::operations::{CaptureLayers, DlaTarget, HeadMaskProbe, OverlayTargetSpec};
+use larql_lql::operations::{
+    CaptureLayers, DlaTarget, HeadMaskProbe, OverlayTargetSpec, SolveProtectedConstraint,
+    SolveTargetConstraint,
+};
 use serde_json::Value;
 
 use super::lql_batch::ProbeRecord;
@@ -40,13 +43,14 @@ pub(super) fn extract_overlay_targets(rec: &ProbeRecord) -> Result<Vec<OverlayTa
         return Ok(targets.clone());
     }
     let layer_vec = parse_optional_layer_vec(rec.layers.as_ref())?;
+    let heads_vec = parse_optional_usize_vec(rec.heads.as_ref(), "heads")?;
     let inline = OverlayTargetSpec {
         layer: rec.layer,
         layers: layer_vec,
         column: rec.column,
         columns: rec.columns.clone(),
         head: rec.head,
-        heads: rec.heads.clone(),
+        heads: heads_vec,
         matrix: rec.matrix.clone(),
         channel: rec.channel,
         channels: rec.channels.clone(),
@@ -122,6 +126,15 @@ pub(super) fn format_progress_meta(data: &Value) -> String {
             ) {
                 tags.push(format!("top=pos{pos} {tr}"));
             }
+        }
+    }
+    if let Some(ef) = data.get("edit_frobenius_norm").and_then(Value::as_f64) {
+        tags.push(format!("||Δedit||={ef:.3}"));
+        if let Some(tr) = data.get("max_target_residual").and_then(Value::as_f64) {
+            tags.push(format!("tgt_res={tr:.3}"));
+        }
+        if let Some(pd) = data.get("max_protected_drift").and_then(Value::as_f64) {
+            tags.push(format!("prot_drift={pd:.3}"));
         }
     }
     if let Some(d) = data.get("delta_logit_diff").and_then(Value::as_f64) {
@@ -314,6 +327,164 @@ pub(super) fn parse_head_mask_probes(
             target_a: parse_target(fa, &format!("{field}[{i}].for"))?,
             target_b: parse_target(fb, &format!("{field}[{i}].vs"))?,
             weight,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_optional_usize_vec(
+    val: Option<&Value>,
+    field: &str,
+) -> Result<Option<Vec<usize>>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("`{field}` must be an array of non-negative integers"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let n = item
+            .as_u64()
+            .ok_or_else(|| format!("`{field}` element must be non-negative integer, got {item}"))?;
+        out.push(n as usize);
+    }
+    Ok(Some(out))
+}
+
+/// Parse `solve_head_delta` heads from `[[layer, head], ...]`, `[{"layer": L, "head": H}, ...]`,
+/// or a per-layer map `{"22": [2, 11], "20": [6]}` (matching `suggest_head_mask.train_heads`).
+pub(super) fn parse_solve_heads(val: Option<&Value>) -> Result<Vec<(usize, usize)>, String> {
+    let v = val.ok_or_else(|| "`solve_head_delta` requires `heads`".to_string())?;
+    let mut out = Vec::new();
+    if let Some(obj) = v.as_object() {
+        for (k, hs_val) in obj {
+            let layer: usize = k
+                .parse()
+                .map_err(|_| format!("`heads` map key `{k}` must be a layer integer"))?;
+            let arr = hs_val
+                .as_array()
+                .ok_or_else(|| format!("`heads.{k}` must be an array of head indices"))?;
+            for item in arr {
+                let h = item
+                    .as_u64()
+                    .ok_or_else(|| format!("`heads.{k}` entry must be integer, got {item}"))?;
+                out.push((layer, h as usize));
+            }
+        }
+        return Ok(out);
+    }
+    let arr = v.as_array().ok_or_else(|| {
+        "`heads` must be [[layer, head], ...], [{layer, head}, ...], or {\"layer\": [heads...]}"
+            .to_string()
+    })?;
+    for (i, item) in arr.iter().enumerate() {
+        if let Some(pair) = item.as_array() {
+            if pair.len() != 2 {
+                return Err(format!(
+                    "`heads[{i}]` must be a [layer, head] 2-element array"
+                ));
+            }
+            let l = pair[0]
+                .as_u64()
+                .ok_or_else(|| format!("`heads[{i}][0]` must be layer integer"))?;
+            let h = pair[1]
+                .as_u64()
+                .ok_or_else(|| format!("`heads[{i}][1]` must be head integer"))?;
+            out.push((l as usize, h as usize));
+        } else if let Some(obj) = item.as_object() {
+            let l = obj
+                .get("layer")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("`heads[{i}]` missing integer `layer`"))?;
+            let h = obj
+                .get("head")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("`heads[{i}]` missing integer `head`"))?;
+            out.push((l as usize, h as usize));
+        } else {
+            return Err(format!(
+                "`heads[{i}]` must be [layer, head] or {{layer, head}}"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_solve_targets(
+    val: Option<&[Value]>,
+) -> Result<Vec<SolveTargetConstraint>, String> {
+    let items = val.ok_or_else(|| "`solve_head_delta` requires `target_probes`".to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`target_probes[{i}]` must be an object"))?;
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`target_probes[{i}]` missing string `prompt`"))?
+            .to_string();
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("target_{i}"));
+        let fa = obj.get("for").or_else(|| obj.get("target_a"));
+        let fb = obj.get("vs").or_else(|| obj.get("target_b"));
+        let target_margin = obj
+            .get("target_margin")
+            .or_else(|| obj.get("margin"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let target_delta = obj
+            .get("target_delta")
+            .or_else(|| obj.get("delta"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        out.push(SolveTargetConstraint {
+            id,
+            prompt,
+            target_a: parse_target(fa, &format!("target_probes[{i}].for"))?,
+            target_b: parse_target(fb, &format!("target_probes[{i}].vs"))?,
+            target_margin,
+            target_delta,
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_solve_protected(
+    val: Option<&[Value]>,
+) -> Result<Vec<SolveProtectedConstraint>, String> {
+    let Some(items) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`protected_probes[{i}]` must be an object"))?;
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`protected_probes[{i}]` missing string `prompt`"))?
+            .to_string();
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("protected_{i}"));
+        let fa = obj.get("for").or_else(|| obj.get("target_a"));
+        let fb = obj.get("vs").or_else(|| obj.get("target_b"));
+        out.push(SolveProtectedConstraint {
+            id,
+            prompt,
+            target_a: parse_target(fa, &format!("protected_probes[{i}].for"))?,
+            target_b: parse_target(fb, &format!("protected_probes[{i}].vs"))?,
         });
     }
     Ok(out)

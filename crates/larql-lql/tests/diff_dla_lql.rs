@@ -1435,6 +1435,102 @@ fn diff_seq_kl_profiles_full_sequence_kl_with_batched_lm_head_and_resume() {
     }
 }
 
+#[test]
+fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballast_drift() {
+    use larql_lql::operations::{
+        SolveHeadDeltaOptions, SolveProtectedConstraint, SolveTargetConstraint,
+    };
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    let before_tgt = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    let before_prot = sess
+        .logit_diff(
+            "beta alpha",
+            DlaTarget::Text("beta".into()),
+            DlaTarget::Text("gamma".into()),
+        )
+        .unwrap();
+
+    // Ask closed-form solver to shift target probe by +0.15 logits (feasible inside d=8 RMSNorm
+    // sphere) while holding protected probe at exact 0.0 drift using L1 heads 0..Q_HEADS!
+    let targets = vec![SolveTargetConstraint {
+        id: "TGT_FIX".into(),
+        prompt: "alpha beta gamma".into(),
+        target_a: DlaTarget::Text("gamma".into()),
+        target_b: DlaTarget::Text("alpha".into()),
+        target_margin: Some(before_tgt.logit_diff + 0.15),
+        target_delta: None,
+    }];
+    let protected = vec![SolveProtectedConstraint {
+        id: "PROT_HOLD".into(),
+        prompt: "beta alpha".into(),
+        target_a: DlaTarget::Text("beta".into()),
+        target_b: DlaTarget::Text("gamma".into()),
+    }];
+    let opts = SolveHeadDeltaOptions {
+        heads: (0..Q_HEADS).map(|h| (1, h)).collect(),
+        ridge: 1e-4,
+        protected_ridge: 1e-6,
+        max_delta_norm: None,
+        steps: 3,
+        tol: 0.005,
+        zero_ballast: true,
+        dry_run: false,
+    };
+
+    let rep = sess.solve_head_delta(&targets, &protected, &opts).unwrap();
+    assert!(rep.applied);
+    assert!(rep.edit_frobenius_norm > 0.0);
+    assert_eq!(rep.max_ballast_drift, 0.0);
+    assert!(
+        rep.max_target_residual < 0.01,
+        "expected tight target convergence, got residual {}",
+        rep.max_target_residual
+    );
+    assert!(
+        rep.max_protected_drift < 0.01,
+        "expected near-zero protected drift, got {}",
+        rep.max_protected_drift
+    );
+
+    // Live session logits must match the reported post-edit logits bit-for-bit!
+    let after_tgt = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    let after_prot = sess
+        .logit_diff(
+            "beta alpha",
+            DlaTarget::Text("beta".into()),
+            DlaTarget::Text("gamma".into()),
+        )
+        .unwrap();
+    assert!((after_tgt.logit_diff - (before_tgt.logit_diff + 0.15)).abs() < 0.01);
+    assert!((after_prot.logit_diff - before_prot.logit_diff).abs() < 0.01);
+    assert!((after_tgt.logit_diff - rep.probes[0].after_logit_diff).abs() < 1e-4);
+
+    // Must export cleanly to verified safetensors with 1 overridden tensor!
+    let exp_dir = dir.path().join("solved_export");
+    let exp = sess
+        .export_safetensors(&exp_dir.display().to_string(), None)
+        .unwrap();
+    assert!(exp.verified);
+    assert_eq!(exp.live_overridden_tensors, 1);
+}
+
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {

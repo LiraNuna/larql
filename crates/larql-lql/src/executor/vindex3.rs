@@ -47,6 +47,8 @@ mod project_out;
 mod ref_overlay;
 mod session;
 mod soft_prompt;
+mod solve_head_delta;
+mod solve_head_math;
 mod tensors;
 mod weights;
 pub(crate) use capture::{AppliedPatchFile, CaptureMultiRequest, CaptureRequest};
@@ -72,6 +74,10 @@ pub(crate) use overrides::*;
 pub use project_out::ProjectOutSummary;
 pub(crate) use session::*;
 pub use soft_prompt::{SoftPromptState, SoftPromptSummary};
+pub use solve_head_delta::{
+    SolveHeadDeltaOptions, SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
+    SolvedHeadDeltaStat, SolvedProbeOutcome,
+};
 pub use weights::{DiscardedWeightEdits, EditedElement, StagedWeightDelta};
 
 /// The statements a VINDEX3 binding serves today. Everything else gets

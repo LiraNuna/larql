@@ -9,6 +9,7 @@ use std::path::Path;
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
     BlendComponent, CausalGranularity, OrthogonalGranularity, OverlayTargetSpec, SeqKlTeacher,
+    SolveHeadDeltaOptions,
 };
 use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde::Deserialize;
@@ -16,7 +17,8 @@ use serde_json::{json, Value};
 
 use super::lql_batch_parse::{
     extract_overlay_targets, format_progress_meta, parse_head_mask_probes, parse_layers,
-    parse_optional_layer_vec, parse_pairs, parse_target,
+    parse_optional_layer_vec, parse_optional_usize_vec, parse_pairs, parse_solve_heads,
+    parse_solve_protected, parse_solve_targets, parse_target,
 };
 
 #[derive(Debug, Deserialize)]
@@ -82,7 +84,7 @@ pub(super) struct ProbeRecord {
     #[serde(default)]
     pub(super) head: Option<usize>,
     #[serde(default)]
-    pub(super) heads: Option<Vec<usize>>,
+    pub(super) heads: Option<Value>,
     #[serde(default)]
     pub(super) matrix: Option<String>,
     #[serde(default)]
@@ -131,6 +133,20 @@ pub(super) struct ProbeRecord {
     pub(super) buckets: Option<usize>,
     #[serde(default)]
     pub(super) include_per_token: Option<bool>,
+    #[serde(default)]
+    pub(super) ridge: Option<f64>,
+    #[serde(default)]
+    pub(super) protected_ridge: Option<f64>,
+    #[serde(default)]
+    pub(super) max_delta_norm: Option<f64>,
+    #[serde(default)]
+    pub(super) steps: Option<usize>,
+    #[serde(default)]
+    pub(super) tol: Option<f32>,
+    #[serde(default)]
+    pub(super) zero_ballast: Option<bool>,
+    #[serde(default)]
+    pub(super) dry_run: Option<bool>,
 }
 
 pub fn run_prompts_jsonl(
@@ -483,11 +499,12 @@ fn exec_probe(
             let layer = rec
                 .layer
                 .ok_or_else(|| "`diff_attn` requires integer `layer`".to_string())?;
-            let heads_vec: Option<Vec<usize>> = match (&rec.heads, rec.head) {
-                (Some(hs), _) => Some(hs.clone()),
-                (None, Some(h)) => Some(vec![h]),
-                (None, None) => None,
-            };
+            let heads_vec: Option<Vec<usize>> =
+                match (parse_optional_usize_vec(rec.heads.as_ref(), "heads")?, rec.head) {
+                    (Some(hs), _) => Some(hs),
+                    (None, Some(h)) => Some(vec![h]),
+                    (None, None) => None,
+                };
             let top_k = rec
                 .top_k
                 .or_else(|| rec.top.map(|t| t as usize))
@@ -522,6 +539,25 @@ fn exec_probe(
                 "top": top_rows,
                 "elapsed_ms": pred.elapsed_ms,
             }))
+        }
+        "solve_head_delta" => {
+            let heads = parse_solve_heads(rec.heads.as_ref())?;
+            let targets = parse_solve_targets(rec.target_probes.as_deref())?;
+            let protected = parse_solve_protected(rec.protected_probes.as_deref())?;
+            let opts = SolveHeadDeltaOptions {
+                heads,
+                ridge: rec.ridge.unwrap_or(1e-3),
+                protected_ridge: rec.protected_ridge.unwrap_or(1e-6),
+                max_delta_norm: rec.max_delta_norm,
+                steps: rec.steps.unwrap_or(2),
+                tol: rec.tol.unwrap_or(0.05),
+                zero_ballast: rec.zero_ballast.unwrap_or(true),
+                dry_run: rec.dry_run.unwrap_or(false),
+            };
+            let report = session
+                .solve_head_delta(&targets, &protected, &opts)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "diff_seq_kl" => {
             let prompt = rec

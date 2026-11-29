@@ -71,7 +71,8 @@ pub use overlay_interference::{
     analyze_overlay_interference, HeadInterference, OverlayInterferenceReport, TensorInterference,
 };
 pub use overlay_merge::{
-    graft_external_overlays, project_orthogonal_overlays, OrthogonalGranularity,
+    apply_dense_deltas_to_overlay, graft_external_overlays, project_orthogonal_overlays,
+    OrthogonalGranularity,
 };
 pub use overlay_ops::{OverlayMutationResult, SliceAxis, TensorSliceEdit};
 pub use overlay_stats::OverlayIntegrityStats;

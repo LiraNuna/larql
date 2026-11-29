@@ -308,6 +308,120 @@ pub fn graft_external_overlays(
     )
 }
 
+/// Apply dense `f64` additive deltas (`W_new = W_cur + delta`, row-major) onto specific tensors
+/// `(object, tensor)` on top of an optional existing [`ExternalWeightOverlay`] (or canonical Base
+/// when `base_ov` is `None`), rounding cleanly via `f32_to_bf16`, preserving all other tensors
+/// from `base_ov`, and recomputing full [`OverlayIntegrityStats`].
+pub fn apply_dense_deltas_to_overlay(
+    container: &Path,
+    plan: &ComponentOpPlan,
+    base_ov: Option<&ExternalWeightOverlay>,
+    deltas: &BTreeMap<TensorKey, Vec<f64>>,
+    label: String,
+) -> Result<ExternalWeightOverlay, VindexError> {
+    let start = std::time::Instant::now();
+    let catalog = build_catalog(container, plan)?;
+    let seg_mmaps = map_segments(&catalog.locations)?;
+
+    // Build `(object, tensor) -> (shape, Vec<OperandRef>)` from the executable plan catalog.
+    let mut plan_meta: BTreeMap<TensorKey, (Vec<usize>, Vec<OperandRef>)> = BTreeMap::new();
+    for (obj, ten, shape, refs) in catalog.by_name.values() {
+        plan_meta
+            .entry((obj.clone(), ten.clone()))
+            .or_insert_with(|| (shape.clone(), refs.clone()));
+    }
+
+    let map_base: BTreeMap<TensorKey, (&LiveTensor, &[OperandRef])> = base_ov
+        .map(|ov| {
+            ov.tensors()
+                .iter()
+                .filter_map(|t| {
+                    let k = (t.object.clone(), t.tensor.clone());
+                    ov.operand_refs.get(&k).map(|r| (k, (t, r.as_slice())))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let keys: Vec<TensorKey> = map_base
+        .keys()
+        .chain(deltas.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let built: Vec<Result<MergeOut, VindexError>> = keys
+        .into_par_iter()
+        .map(|key| {
+            let tb = map_base.get(&key).copied();
+            let Some(delta) = deltas.get(&key) else {
+                let Some((t, refs)) = tb else { return Ok(None) };
+                return Ok(Some((key, refs.to_vec(), t.clone())));
+            };
+            let loc = catalog.locations.get(&key).ok_or_else(|| {
+                VindexError::Parse(format!("missing base tensor `{}/{}`", key.0, key.1))
+            })?;
+            let (shape, refs) = if let Some((t, r)) = tb {
+                (t.shape.clone(), r.to_vec())
+            } else if let Some((s, r)) = plan_meta.get(&key) {
+                (s.clone(), r.clone())
+            } else {
+                return Err(VindexError::Parse(format!(
+                    "tensor `{}/{}` not bound in executable plan",
+                    key.0, key.1
+                )));
+            };
+            let cur_f32: Vec<f32> = if let Some((t, _)) = tb {
+                t.bytes
+                    .chunks_exact(2)
+                    .map(|ch| bf16_to_f64(ch[0], ch[1]) as f32)
+                    .collect()
+            } else {
+                load_base_f32(loc, &seg_mmaps, &key.1)?
+            };
+            if cur_f32.len() != delta.len() {
+                return Err(VindexError::Parse(format!(
+                    "dense delta length {} != tensor `{}` element count {}",
+                    delta.len(),
+                    key.1,
+                    cur_f32.len()
+                )));
+            }
+            let mut out_bytes = vec![0u8; cur_f32.len() * 2];
+            for (i, (&c, &d)) in cur_f32.iter().zip(delta).enumerate() {
+                let bits =
+                    larql_models::quant::half::f32_to_bf16((c as f64 + d) as f32).to_le_bytes();
+                out_bytes[i * 2] = bits[0];
+                out_bytes[i * 2 + 1] = bits[1];
+            }
+            let sha256 = hex_digest(&out_bytes);
+            let live = LiveTensor {
+                object: key.0.clone(),
+                tensor: key.1.clone(),
+                shape,
+                sha256,
+                bytes: Arc::from(out_bytes),
+            };
+            Ok(Some((key, refs, live)))
+        })
+        .collect();
+
+    let total_scanned = base_ov
+        .map(|ov| ov.total_scanned)
+        .unwrap_or_else(|| catalog.locations.len());
+    assemble_overlay(
+        "solve_head_delta",
+        label,
+        total_scanned,
+        start,
+        plan,
+        &catalog,
+        &seg_mmaps,
+        built,
+    )
+}
+
 fn orthogonalize_slice(dc: &mut [f64], dp: &[f64], only_destructive: bool) {
     let (mut dot, mut sq_p) = (0.0f64, 0.0f64);
     for (&c, &p) in dc.iter().zip(dp) {

@@ -64,7 +64,9 @@ pub mod operations {
         MultiDiffLogitDiffEntry, MultiDiffLogitDiffReport, MultiLogitDiffEntry,
         MultiLogitDiffReport, NpyDescr, OperandValues, OverlayTargetSpec, Prediction, Predictions,
         ProjectOutSummary, SeqKlBucket, SeqKlPosition, SeqKlTeacher, SoftPromptSummary,
-        StagedLowRank, StagedWeightDelta, SuggestHeadMaskReport, TopTokenDiff, WeightRead,
+        SolveHeadDeltaOptions, SolveHeadDeltaReport, SolveProtectedConstraint,
+        SolveTargetConstraint, SolvedHeadDeltaStat, SolvedProbeOutcome, StagedLowRank,
+        StagedWeightDelta, SuggestHeadMaskReport, TopTokenDiff, WeightRead,
     };
     pub use crate::ast::{
         CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,
