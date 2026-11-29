@@ -44,6 +44,7 @@
 //! for large containers is deliberately later, perf-shaped work.
 
 pub mod external_overlay;
+mod external_overlay_io;
 pub mod install_snapshot;
 mod journal;
 pub mod live_weights;
