@@ -20,6 +20,7 @@ pub mod k3_ledger;
 pub mod link_cmd;
 pub mod list_cmd;
 pub mod lql_batch;
+mod lql_batch_parse;
 pub mod lql_help;
 pub mod lql_session;
 pub mod model_cmd;

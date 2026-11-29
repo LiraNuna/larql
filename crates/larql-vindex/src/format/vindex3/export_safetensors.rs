@@ -11,10 +11,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -22,7 +23,7 @@ use crate::error::VindexError;
 use crate::format::filenames::{INDEX_JSON, WEIGHT_PATCHES_JSON};
 use crate::format::fresh_output::check_fresh_destination;
 use crate::format::vindex3::encode::checkpoint::CHECKPOINT_CAPABILITY_FILES;
-use crate::format::vindex3::encode::segment::{read_exact_at, read_segment_header};
+use crate::format::vindex3::encode::segment::read_segment_header;
 use crate::format::vindex3::encode::SYSTEM_GRAPH_JSON;
 use crate::format::vindex3::graph::{LogicalObject, SystemGraph};
 use crate::format::vindex3::index::{ContainerAuthority, Vindex3Index};
@@ -35,8 +36,8 @@ pub const EXPORT_MANIFEST_SCHEMA: &str = "larql-safetensors-export/v1";
 pub const EXPORT_MANIFEST_JSON: &str = "export_manifest.json";
 /// Default shard ceiling: 4 GiB per `.safetensors` file.
 pub const DEFAULT_MAX_SHARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-/// Streaming I/O chunk size (1 MiB).
-const COPY_CHUNK_BYTES: usize = 1 << 20;
+/// Streaming I/O buffer size (4 MiB).
+const WRITE_BUF_BYTES: usize = 4 << 20;
 
 /// Valid Hugging Face safetensors dtype labels.
 const SAFETENSORS_DTYPES: &[&str] = &[
@@ -495,57 +496,63 @@ fn write_and_verify_shard(
         .map_err(|e| VindexError::Parse(format!("serialise safetensors header: {e}")))?;
     let header_len = header_bytes.len() as u64;
 
-    let out_file = File::create(shard_path)?;
-    let mut writer = BufWriter::new(out_file);
-    let mut file_hasher = Sha256::new();
-
-    let len_prefix = header_len.to_le_bytes();
-    writer.write_all(&len_prefix)?;
-    file_hasher.update(len_prefix);
-    writer.write_all(&header_bytes)?;
-    file_hasher.update(&header_bytes);
-
-    let mut buf = vec![0u8; COPY_CHUNK_BYTES];
-    let mut source_hashes: Vec<String> = Vec::with_capacity(tensors.len());
-    let mut open_segments: BTreeMap<&Path, File> = BTreeMap::new();
-
+    // Map each distinct canonical segment file once for zero-copy streaming write + parallel SHA-256.
+    let mut seg_mmaps: BTreeMap<&Path, memmap2::Mmap> = BTreeMap::new();
     for t in tensors {
-        if let Some((bytes, _expected_sha)) =
-            live_overrides.and_then(|ov| ov.get(&(t.object_id.clone(), t.segment_tensor.clone())))
+        if live_overrides
+            .and_then(|ov| ov.get(&(t.object_id.clone(), t.segment_tensor.clone())))
+            .is_some()
         {
-            writer.write_all(bytes)?;
-            file_hasher.update(bytes);
-            source_hashes.push(hex_digest(bytes));
             continue;
         }
-        let seg_file = match open_segments.get_mut(t.segment_path.as_path()) {
-            Some(f) => f,
-            None => {
-                let f = File::open(&t.segment_path)?;
-                open_segments.entry(t.segment_path.as_path()).or_insert(f)
-            }
-        };
-        seg_file.seek(SeekFrom::Start(t.payload_offset))?;
-        let mut tensor_hasher = Sha256::new();
-        let mut remaining = t.len;
-        while remaining > 0 {
-            let take = remaining.min(buf.len() as u64) as usize;
-            seg_file.read_exact(&mut buf[..take])?;
-            writer.write_all(&buf[..take])?;
-            tensor_hasher.update(&buf[..take]);
-            file_hasher.update(&buf[..take]);
-            remaining -= take as u64;
+        if !seg_mmaps.contains_key(t.segment_path.as_path()) {
+            let f = File::open(&t.segment_path)?;
+            let mm = unsafe { memmap2::Mmap::map(&f)? };
+            seg_mmaps.insert(t.segment_path.as_path(), mm);
         }
-        source_hashes.push(hex_bytes(&tensor_hasher.finalize()));
+    }
+
+    let source_slices: Vec<&[u8]> = tensors
+        .iter()
+        .map(|t| -> Result<&[u8], VindexError> {
+            if let Some((bytes, _expected_sha)) = live_overrides
+                .and_then(|ov| ov.get(&(t.object_id.clone(), t.segment_tensor.clone())))
+            {
+                return Ok(bytes.as_ref());
+            }
+            let mm = seg_mmaps.get(t.segment_path.as_path()).ok_or_else(|| {
+                VindexError::Parse(format!(
+                    "segment `{}` not mapped for `{}`",
+                    t.segment_path.display(),
+                    t.hf_name
+                ))
+            })?;
+            let s = t.payload_offset as usize;
+            let e = s.checked_add(t.len as usize).ok_or_else(|| {
+                VindexError::Parse(format!("offset overflow for `{}`", t.hf_name))
+            })?;
+            mm.get(s..e).ok_or_else(|| {
+                VindexError::Parse(format!("segment slice out of bounds for `{}`", t.hf_name))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let out_file = File::create(shard_path)?;
+    let mut writer = BufWriter::with_capacity(WRITE_BUF_BYTES, out_file);
+    let len_prefix = header_len.to_le_bytes();
+    writer.write_all(&len_prefix)?;
+    writer.write_all(&header_bytes)?;
+    for slice in &source_slices {
+        writer.write_all(slice)?;
     }
     writer.flush()?;
     drop(writer);
 
-    let written_shard_sha256 = hex_bytes(&file_hasher.finalize());
     let file_bytes = 8 + header_len + payload_bytes;
 
-    // Independent read-back verification: re-open the written .safetensors file, parse its header,
-    // and verify every tensor's bytes hash to the exact SHA-256 read from the VINDEX3 segment.
+    // Independent read-back verification via mmap + Rayon parallel per-tensor SHA-256:
+    // re-open the written .safetensors file, parse its header, verify exact byte length, offsets,
+    // and that every tensor's read-back SHA-256 equals its source VINDEX3 / live-override SHA-256.
     let readback_file = File::open(shard_path)?;
     let actual_len = readback_file.metadata()?.len();
     if actual_len != file_bytes {
@@ -553,77 +560,95 @@ fn write_and_verify_shard(
             "safetensors verification failed for `{filename}`: file length {actual_len} != expected {file_bytes}"
         )));
     }
-    let mut rb_len_prefix = [0u8; 8];
-    read_exact_at(&readback_file, &mut rb_len_prefix, 0)?;
+    let rb_mm = unsafe { memmap2::Mmap::map(&readback_file)? };
+    let rb_len_prefix: [u8; 8] = rb_mm
+        .get(0..8)
+        .ok_or_else(|| {
+            VindexError::Parse(format!(
+                "safetensors verification failed for `{filename}`: truncated length prefix"
+            ))
+        })?
+        .try_into()
+        .expect("8-byte prefix");
     let rb_header_len = u64::from_le_bytes(rb_len_prefix);
     if rb_header_len != header_len {
         return Err(VindexError::Parse(format!(
             "safetensors verification failed for `{filename}`: header length mismatch"
         )));
     }
-    let mut rb_header_bytes = vec![0u8; rb_header_len as usize];
-    read_exact_at(&readback_file, &mut rb_header_bytes, 8)?;
+    let data_start = 8 + rb_header_len as usize;
+    let rb_header_bytes = rb_mm.get(8..data_start).ok_or_else(|| {
+        VindexError::Parse(format!(
+            "safetensors verification failed for `{filename}`: truncated header"
+        ))
+    })?;
     let rb_header: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_slice(&rb_header_bytes)
+        serde_json::from_slice(rb_header_bytes)
             .map_err(|e| VindexError::Parse(format!("verify `{filename}` header: {e}")))?;
 
-    let data_start = 8 + rb_header_len;
-    let mut records = Vec::with_capacity(tensors.len());
-    for ((t, &(exp_start, exp_end)), src_hash) in
-        tensors.iter().zip(&planned_offsets).zip(source_hashes)
-    {
-        let entry = rb_header.get(&t.hf_name).ok_or_else(|| {
-            VindexError::Parse(format!(
-                "safetensors verification failed: `{}` missing from `{filename}` header",
-                t.hf_name
-            ))
-        })?;
-        let offsets = entry
-            .get("data_offsets")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                VindexError::Parse(format!(
-                    "safetensors verification failed: `{}` missing data_offsets",
-                    t.hf_name
-                ))
-            })?;
-        let got_start = offsets.first().and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
-        let got_end = offsets.get(1).and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
-        if (got_start, got_end) != (exp_start, exp_end) {
-            return Err(VindexError::Parse(format!(
-                "safetensors verification failed: `{}` offsets [{got_start}, {got_end}] != [{exp_start}, {exp_end}]",
-                t.hf_name
-            )));
-        }
-
-        let mut rb_hasher = Sha256::new();
-        let mut pos = data_start + got_start;
-        let mut remaining = got_end - got_start;
-        while remaining > 0 {
-            let take = remaining.min(buf.len() as u64) as usize;
-            read_exact_at(&readback_file, &mut buf[..take], pos)?;
-            rb_hasher.update(&buf[..take]);
-            pos += take as u64;
-            remaining -= take as u64;
-        }
-        let rb_hash = hex_bytes(&rb_hasher.finalize());
-        if rb_hash != src_hash {
-            return Err(VindexError::Parse(format!(
-                "safetensors SHA-256 verification failed for `{}`: wrote {src_hash}, read back {rb_hash}",
-                t.hf_name
-            )));
-        }
-        records.push(ExportedTensorRecord {
-            name: t.hf_name.clone(),
-            object: t.object_id.clone(),
-            segment_tensor: t.segment_tensor.clone(),
-            dtype: t.dtype.clone(),
-            shape: t.shape.clone(),
-            bytes: t.len,
-            shard: filename.to_string(),
-            sha256: rb_hash,
-        });
-    }
+    // Compute whole-file SHA-256 and parallel per-tensor read-back verification concurrently.
+    let (written_shard_sha256, records_res) = rayon::join(
+        || hex_digest(&rb_mm[..]),
+        || -> Result<Vec<ExportedTensorRecord>, VindexError> {
+            tensors
+                .par_iter()
+                .zip(planned_offsets.par_iter())
+                .zip(source_slices.par_iter())
+                .map(|((t, &(exp_start, exp_end)), src_slice)| {
+                    let entry = rb_header.get(&t.hf_name).ok_or_else(|| {
+                        VindexError::Parse(format!(
+                            "safetensors verification failed: `{}` missing from `{filename}` header",
+                            t.hf_name
+                        ))
+                    })?;
+                    let offsets = entry
+                        .get("data_offsets")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| {
+                            VindexError::Parse(format!(
+                                "safetensors verification failed: `{}` missing data_offsets",
+                                t.hf_name
+                            ))
+                        })?;
+                    let got_start = offsets.first().and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                    let got_end = offsets.get(1).and_then(|v| v.as_u64()).unwrap_or(u64::MAX);
+                    if (got_start, got_end) != (exp_start, exp_end) {
+                        return Err(VindexError::Parse(format!(
+                            "safetensors verification failed: `{}` offsets [{got_start}, {got_end}] != [{exp_start}, {exp_end}]",
+                            t.hf_name
+                        )));
+                    }
+                    let rb_slice = rb_mm
+                        .get(data_start + got_start as usize..data_start + got_end as usize)
+                        .ok_or_else(|| {
+                            VindexError::Parse(format!(
+                                "safetensors verification failed: `{}` slice out of bounds",
+                                t.hf_name
+                            ))
+                        })?;
+                    let src_hash = hex_digest(src_slice);
+                    let rb_hash = hex_digest(rb_slice);
+                    if rb_hash != src_hash {
+                        return Err(VindexError::Parse(format!(
+                            "safetensors SHA-256 verification failed for `{}`: wrote {src_hash}, read back {rb_hash}",
+                            t.hf_name
+                        )));
+                    }
+                    Ok(ExportedTensorRecord {
+                        name: t.hf_name.clone(),
+                        object: t.object_id.clone(),
+                        segment_tensor: t.segment_tensor.clone(),
+                        dtype: t.dtype.clone(),
+                        shape: t.shape.clone(),
+                        bytes: t.len,
+                        shard: filename.to_string(),
+                        sha256: rb_hash,
+                    })
+                })
+                .collect()
+        },
+    );
+    let records = records_res?;
 
     Ok((
         ExportedShard {

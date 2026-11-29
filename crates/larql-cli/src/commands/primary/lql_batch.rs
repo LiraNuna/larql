@@ -7,75 +7,84 @@
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::{
-    BlendComponent, CaptureLayers, CausalGranularity, DlaTarget, OverlayTargetSpec,
-};
+use larql_lql::operations::{BlendComponent, CausalGranularity, OverlayTargetSpec};
 use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::lql_batch_parse::{
+    extract_overlay_targets, format_progress_meta, parse_layers, parse_optional_layer_vec,
+    parse_pairs, parse_target,
+};
+
 #[derive(Debug, Deserialize)]
-struct ProbeRecord {
+pub(super) struct ProbeRecord {
     #[serde(default)]
-    id: Option<String>,
+    pub(super) id: Option<String>,
     #[serde(default)]
-    op: Option<String>,
+    pub(super) op: Option<String>,
     #[serde(default)]
-    prompt: Option<String>,
+    pub(super) prompt: Option<String>,
     #[serde(default)]
-    path: Option<String>,
+    pub(super) path: Option<String>,
     #[serde(default)]
-    scale: Option<f64>,
+    pub(super) output: Option<String>,
+    #[serde(default, alias = "source_checkpoint")]
+    pub(super) base_checkpoint: Option<String>,
     #[serde(default)]
-    statement: Option<String>,
+    pub(super) overwrite: Option<bool>,
+    #[serde(default)]
+    pub(super) scale: Option<f64>,
+    #[serde(default)]
+    pub(super) statement: Option<String>,
     #[serde(default, rename = "for", alias = "target_a")]
-    for_target: Option<Value>,
+    pub(super) for_target: Option<Value>,
     #[serde(default, rename = "vs", alias = "target_b")]
-    vs_target: Option<Value>,
+    pub(super) vs_target: Option<Value>,
     #[serde(default)]
-    layers: Option<Value>,
+    pub(super) layers: Option<Value>,
     #[serde(default, alias = "top_neurons")]
-    top_columns: Option<u32>,
+    pub(super) top_columns: Option<u32>,
     #[serde(default)]
-    top_heads: Option<u32>,
+    pub(super) top_heads: Option<u32>,
     #[serde(default)]
-    top_channels: Option<u32>,
+    pub(super) top_channels: Option<u32>,
     #[serde(default)]
-    top: Option<u32>,
+    pub(super) top: Option<u32>,
     #[serde(default)]
-    max_tokens: Option<u32>,
+    pub(super) max_tokens: Option<u32>,
     #[serde(default)]
-    targets: Option<Vec<OverlayTargetSpec>>,
+    pub(super) targets: Option<Vec<OverlayTargetSpec>>,
     #[serde(default)]
-    layer: Option<usize>,
+    pub(super) layer: Option<usize>,
     #[serde(default, alias = "neuron")]
-    column: Option<usize>,
+    pub(super) column: Option<usize>,
     #[serde(default, alias = "neurons")]
-    columns: Option<Vec<usize>>,
+    pub(super) columns: Option<Vec<usize>>,
     #[serde(default)]
-    head: Option<usize>,
+    pub(super) head: Option<usize>,
     #[serde(default)]
-    heads: Option<Vec<usize>>,
+    pub(super) heads: Option<Vec<usize>>,
     #[serde(default)]
-    matrix: Option<String>,
+    pub(super) matrix: Option<String>,
     #[serde(default)]
-    channel: Option<usize>,
+    pub(super) channel: Option<usize>,
     #[serde(default)]
-    channels: Option<Vec<usize>>,
+    pub(super) channels: Option<Vec<usize>>,
     #[serde(default)]
-    tensor: Option<String>,
+    pub(super) tensor: Option<String>,
     #[serde(default, alias = "overlays", alias = "components")]
-    sources: Option<Vec<BlendComponent>>,
+    pub(super) sources: Option<Vec<BlendComponent>>,
     #[serde(default)]
-    pairs: Option<Vec<Value>>,
+    pub(super) pairs: Option<Vec<Value>>,
     #[serde(default)]
-    positions: Option<Vec<isize>>,
+    pub(super) positions: Option<Vec<isize>>,
     #[serde(default, alias = "query_pos")]
-    position: Option<isize>,
+    pub(super) position: Option<isize>,
     #[serde(default, alias = "top_positions")]
-    top_k: Option<usize>,
+    pub(super) top_k: Option<usize>,
     #[serde(default)]
-    granularity: Option<CausalGranularity>,
+    pub(super) granularity: Option<CausalGranularity>,
 }
 
 pub fn run_prompts_jsonl(
@@ -452,6 +461,41 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
                 "elapsed_ms": pred.elapsed_ms,
             }))
         }
+        "export_overlay_safetensors" | "export_safetensors" => {
+            let output = rec
+                .output
+                .as_deref()
+                .or(rec.path.as_deref())
+                .ok_or_else(|| {
+                    "`export_overlay_safetensors` requires `output` (or `path`) directory"
+                        .to_string()
+                })?;
+            let out_path = Path::new(output);
+            if rec.overwrite.unwrap_or(false) && out_path.exists() {
+                if !out_path.is_dir() {
+                    return Err(format!(
+                        "`export_overlay_safetensors` overwrite target `{output}` is not a directory"
+                    ));
+                }
+                std::fs::remove_dir_all(out_path)
+                    .map_err(|e| format!("remove existing `{output}` failed: {e}"))?;
+            }
+            let t0 = std::time::Instant::now();
+            let report = session
+                .export_safetensors(output, rec.base_checkpoint.as_deref())
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "output": output,
+                "model": report.model,
+                "total_tensors": report.total_tensors,
+                "live_overridden_tensors": report.live_overridden_tensors,
+                "total_bytes": report.total_bytes,
+                "shards": report.shards,
+                "copied_files": report.copied_files,
+                "verified": report.verified,
+                "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
+            }))
+        }
         "generate" => {
             let prompt = rec
                 .prompt
@@ -463,270 +507,7 @@ fn exec_probe(session: &mut Session, op: &str, rec: &ProbeRecord) -> Result<Valu
             serde_json::to_value(&gen).map_err(|e| e.to_string())
         }
         other => Err(format!(
-            "unknown probe op `{other}` (expected logit_diff, diff_logit_diff, dla, diff_dla, infer, generate, overlay_safetensors, overlay_lora, overlay_clear, load_soft_prompt, clear_soft_prompt, discard_weight_edits, restore_from_base, scale_delta, reset_patches, or lql)"
+            "unknown probe op `{other}` (expected logit_diff, diff_logit_diff, dla, diff_dla, diff_attn, causal_sweep, export_overlay_safetensors, infer, generate, overlay_safetensors, overlay_lora, overlay_clear, set_ref_overlay, clear_ref_overlay, blend_overlays, load_soft_prompt, clear_soft_prompt, discard_weight_edits, restore_from_base, scale_delta, reset_patches, or lql)"
         )),
     }
-}
-
-fn parse_optional_layer_vec(val: Option<&Value>) -> Result<Option<Vec<usize>>, String> {
-    match val {
-        None => Ok(None),
-        Some(Value::Number(n)) => Ok(Some(vec![n
-            .as_u64()
-            .ok_or_else(|| "`layers` must be non-negative".to_string())?
-            as usize])),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(
-                    item.as_u64()
-                        .ok_or_else(|| "`layers` entries must be integers".to_string())?
-                        as usize,
-                );
-            }
-            Ok(Some(out))
-        }
-        Some(_) => Err("`layers` must be an integer or array of integers".to_string()),
-    }
-}
-
-fn extract_overlay_targets(rec: &ProbeRecord) -> Result<Vec<OverlayTargetSpec>, String> {
-    if let Some(ref targets) = rec.targets {
-        if targets.is_empty() {
-            return Err("`targets` array must not be empty".to_string());
-        }
-        return Ok(targets.clone());
-    }
-    let layer_vec = match &rec.layers {
-        Some(Value::Array(arr)) => {
-            let mut ls = Vec::with_capacity(arr.len());
-            for item in arr {
-                let n = item
-                    .as_u64()
-                    .ok_or_else(|| "`layers` must be an array of layer indices".to_string())?;
-                ls.push(n as usize);
-            }
-            Some(ls)
-        }
-        Some(Value::Number(n)) => Some(vec![n
-            .as_u64()
-            .ok_or_else(|| "`layers` must be non-negative".to_string())?
-            as usize]),
-        Some(_) => return Err("`layers` must be an integer or array of integers".to_string()),
-        None => None,
-    };
-    let inline = OverlayTargetSpec {
-        layer: rec.layer,
-        layers: layer_vec,
-        column: rec.column,
-        columns: rec.columns.clone(),
-        head: rec.head,
-        heads: rec.heads.clone(),
-        matrix: rec.matrix.clone(),
-        channel: rec.channel,
-        channels: rec.channels.clone(),
-        tensor: rec.tensor.clone(),
-    };
-    if inline.is_empty() {
-        return Err(
-            "expected `targets: [...]` or inline target fields (`layer`/`layers`, `head`/`column`/`channel`/`tensor`)"
-                .to_string(),
-        );
-    }
-    Ok(vec![inline])
-}
-
-fn format_progress_meta(data: &Value) -> String {
-    let mut tags: Vec<String> = Vec::new();
-    if let Some(arr) = data.get("prompt_ids").and_then(Value::as_array) {
-        tags.push(format!("{}t", arr.len()));
-    }
-    if let Some(bc) = data.get("base_cached").and_then(Value::as_bool) {
-        tags.push(format!("base_cached={bc}"));
-    }
-    if data
-        .get("candidate_cached")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        tags.push("cand_cached=true".to_string());
-    }
-    if let Some(rl) = data.get("resume_layer").and_then(Value::as_u64) {
-        tags.push(format!("resume=L{rl}"));
-    }
-    if let Some(n) = data.get("overlaid_tensors").and_then(Value::as_u64) {
-        tags.push(format!("overlaid={n}"));
-        if let Some(frob) = data.get("delta_frobenius_norm").and_then(Value::as_f64) {
-            tags.push(format!("||ΔW||={frob:.3}"));
-        }
-        if let Some(bd) = data.get("max_ballast_drift").and_then(Value::as_f64) {
-            if data
-                .get("ballast_rows_checked")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                > 0
-            {
-                tags.push(format!("ballast={bd:.2e}"));
-            }
-        }
-    }
-    if let Some(rem) = data
-        .get("overlaid_tensors_remaining")
-        .and_then(Value::as_u64)
-    {
-        tags.push(format!("rem={rem}"));
-    }
-    if let Some(d) = data.get("delta_logit_diff").and_then(Value::as_f64) {
-        tags.push(format!("Δ={d:+.3}"));
-    } else if let Some(d) = data.get("logit_diff").and_then(Value::as_f64) {
-        tags.push(format!("diff={d:+.3}"));
-    }
-    if tags.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", tags.join(", "))
-    }
-}
-
-fn parse_target(val: Option<&Value>, field: &str) -> Result<DlaTarget, String> {
-    let v = val.ok_or_else(|| format!("missing required `{field}` target field"))?;
-    parse_target_value(v, field, true)
-}
-
-fn parse_pairs(rec: &ProbeRecord) -> Result<Vec<(DlaTarget, DlaTarget)>, String> {
-    if let Some(ref raw_pairs) = rec.pairs {
-        if raw_pairs.is_empty() {
-            return Err("`pairs` array must not be empty".to_string());
-        }
-        let mut out = Vec::with_capacity(raw_pairs.len());
-        for (i, item) in raw_pairs.iter().enumerate() {
-            let obj = item
-                .as_object()
-                .ok_or_else(|| format!("`pairs[{i}]` must be an object with `for` and `vs`"))?;
-            let fa = obj.get("for").or_else(|| obj.get("target_a"));
-            let fb = obj.get("vs").or_else(|| obj.get("target_b"));
-            out.push((
-                parse_target(fa, &format!("pairs[{i}].for"))?,
-                parse_target(fb, &format!("pairs[{i}].vs"))?,
-            ));
-        }
-        return Ok(out);
-    }
-    let ta = parse_target(rec.for_target.as_ref(), "for")?;
-    let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
-    Ok(vec![(ta, tb)])
-}
-
-fn parse_target_value(v: &Value, field: &str, allow_max_other: bool) -> Result<DlaTarget, String> {
-    if let Some(id) = v.as_u64() {
-        let id = u32::try_from(id).map_err(|_| format!("`{field}` token id {id} overflows u32"))?;
-        return Ok(DlaTarget::Id(id));
-    }
-    if let Some(s) = v.as_str() {
-        if allow_max_other && s.eq_ignore_ascii_case("MAX_OTHER") {
-            return Ok(DlaTarget::MaxOther { except: Vec::new() });
-        }
-        return Ok(DlaTarget::Text(s.to_string()));
-    }
-    if allow_max_other {
-        if let Some(obj) = v.as_object() {
-            if let Some(mo) = obj.get("max_other") {
-                let items: &[Value] = if let Some(arr) = mo.as_array() {
-                    arr.as_slice()
-                } else if let Some(inner) = mo.as_object().and_then(|o| o.get("except")) {
-                    inner
-                        .as_array()
-                        .ok_or_else(|| format!("`{field}.max_other.except` must be an array"))?
-                        .as_slice()
-                } else if mo.is_null() || mo.as_bool() == Some(true) {
-                    &[]
-                } else {
-                    return Err(format!(
-                        "`{field}.max_other` must be true, an array, or {{\"except\": [...]}}"
-                    ));
-                };
-                let mut except = Vec::with_capacity(items.len());
-                for item in items {
-                    except.push(parse_target_value(item, field, false)?);
-                }
-                return Ok(DlaTarget::MaxOther { except });
-            }
-        }
-    }
-    Err(format!(
-        "`{field}` must be a token string, unsigned integer token ID, or MAX_OTHER spec, got {v}"
-    ))
-}
-
-fn parse_layers(val: Option<&Value>) -> Result<Option<CaptureLayers>, String> {
-    let Some(v) = val else {
-        return Ok(None);
-    };
-    if v.is_null() {
-        return Ok(None);
-    }
-    if let Some(n) = v.as_u64() {
-        return Ok(Some(CaptureLayers::One(n as usize)));
-    }
-    if let Some(arr) = v.as_array() {
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let n = item
-                .as_u64()
-                .ok_or_else(|| format!("layers array element must be integer, got {item}"))?;
-            out.push(n as usize);
-        }
-        return Ok(Some(CaptureLayers::Many(out)));
-    }
-    if let Some(s) = v.as_str() {
-        let t = s.trim();
-        if t.eq_ignore_ascii_case("all") || t.is_empty() {
-            return Ok(None);
-        }
-        if let Some((a, b)) = t.split_once("..=") {
-            let lo: usize = a
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid layers `{s}`"))?;
-            let hi: usize = b
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid layers `{s}`"))?;
-            if hi < lo {
-                return Err(format!("layers `{s}`: end before start"));
-            }
-            return Ok(Some(CaptureLayers::Many((lo..=hi).collect())));
-        }
-        if let Some((a, b)) = t.split_once("..") {
-            let lo: usize = a
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid layers `{s}`"))?;
-            let hi: usize = b
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid layers `{s}`"))?;
-            if hi <= lo {
-                return Err(format!("layers `{s}`: empty range"));
-            }
-            return Ok(Some(CaptureLayers::Many((lo..hi).collect())));
-        }
-        if let Some((a, b)) = t.split_once('-') {
-            let lo: usize = a
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid layers `{s}`"))?;
-            let hi: usize = b
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid layers `{s}`"))?;
-            if hi < lo {
-                return Err(format!("layers `{s}`: end before start"));
-            }
-            return Ok(Some(CaptureLayers::Many((lo..=hi).collect())));
-        }
-        let one: usize = t.parse().map_err(|_| format!("invalid layers `{s}`"))?;
-        return Ok(Some(CaptureLayers::One(one)));
-    }
-    Err(format!("invalid `layers` specification: {v}"))
 }

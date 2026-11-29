@@ -631,3 +631,79 @@ fn blend_overlays_matches_explicit_weighted_checkpoint_bit_for_bit() {
         .unwrap();
     assert_eq!(s0.overlaid_tensors, 0);
 }
+
+#[test]
+fn export_overlay_safetensors_roundtrips_mutated_overlay_bit_for_bit() {
+    use larql_lql::operations::OverlayTargetSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_ckpt = dir.path().join("base");
+    let cand_ckpt = dir.path().join("cand");
+    let exported_ckpt = dir.path().join("exported");
+    std::fs::create_dir_all(&base_ckpt).unwrap();
+    std::fs::create_dir_all(&cand_ckpt).unwrap();
+    write_lfm3_config_and_tok(&base_ckpt);
+    write_lfm3_config_and_tok(&cand_ckpt);
+
+    let base_w = write_lfm3_shard(&base_ckpt, None, None);
+    let mod_w2: Vec<f32> = base_w.w2_l1.iter().map(|&v| v + 0.08).collect();
+    let mod_o: Vec<f32> = base_w.o_proj_l1.iter().map(|&v| v - 0.06).collect();
+    write_lfm3_shard(&cand_ckpt, Some(&mod_w2), Some(&mod_o));
+
+    let base_vindex = dir.path().join("base.vindex3");
+    encode_checkpoint(&base_ckpt, &base_vindex).unwrap();
+
+    // Mount overlay -> surgically scale head 0 in RAM -> export verified safetensors!
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&cand_ckpt))).unwrap())
+        .unwrap();
+    sess.scale_delta(
+        &[OverlayTargetSpec {
+            layer: Some(1),
+            head: Some(0),
+            ..Default::default()
+        }],
+        0.5,
+    )
+    .unwrap();
+    let edited_ld = sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    let report = sess
+        .export_safetensors(
+            &exported_ckpt.display().to_string(),
+            Some(&base_ckpt.display().to_string()),
+        )
+        .unwrap();
+    assert!(report.verified);
+    assert_eq!(report.live_overridden_tensors, 2);
+    assert!(exported_ckpt.join("config.json").is_file());
+    assert!(exported_ckpt.join("model.safetensors").is_file());
+
+    // Mounting the exported checkpoint fresh must reproduce the exact edited logits bit-for-bit!
+    let mut check_sess = Session::new();
+    check_sess
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+    check_sess
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&exported_ckpt))).unwrap())
+        .unwrap();
+    let reloaded_ld = check_sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        reloaded_ld.logit_diff.to_bits(),
+        edited_ld.logit_diff.to_bits()
+    );
+}
