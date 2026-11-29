@@ -218,6 +218,10 @@ impl Session {
             }
         }
         let bos_token = larql_inference::vindex3::declared_prompt_bos(&path);
+        let prepared_cache = crate::executor::vindex3::PreparedCache::default();
+        if self.base_cache_dir.is_some() {
+            prepared_cache.configure_disk_cache(self.base_cache_dir.clone(), &path, source);
+        }
         self.backend = Backend::Vindex3 {
             path,
             runtime,
@@ -227,7 +231,7 @@ impl Session {
             bos_token,
             patch_files: Vec::new(),
             relation_classifier,
-            prepared_cache: Default::default(),
+            prepared_cache,
         };
         self.reset_binding_state();
         Ok(out)

@@ -134,6 +134,8 @@ pub struct Session {
     /// Whether a VINDEX3 container this session binds may have a representation manufactured for it at load.
     /// See [`Self::set_representation_source`].
     pub(crate) representation_source: RepresentationSource,
+    /// Optional persistent on-disk Base cache directory (`--base-cache <DIR>`) for VINDEX3 runs.
+    pub(crate) base_cache_dir: Option<PathBuf>,
 }
 
 /// Where a VINDEX3 execution representation may come from, as the session's binding policy.
@@ -171,6 +173,22 @@ impl Session {
             install_fault: crate::executor::install_fault::FaultSlot::default(),
             model_resolver: None,
             representation_source: DEFAULT_REPRESENTATION_SOURCE,
+            base_cache_dir: None,
+        }
+    }
+
+    /// Configure an optional on-disk Base cache directory (`--base-cache <DIR>`) that persists
+    /// immutable Base hidden states, Base DLA reports, and frozen-prefix layer checkpoints across
+    /// CLI invocations (keyed by container `index.json` digest + representation source).
+    pub fn set_base_cache_dir(&mut self, dir: Option<PathBuf>) {
+        self.base_cache_dir = dir.clone();
+        if let Backend::Vindex3 {
+            path,
+            prepared_cache,
+            ..
+        } = &self.backend
+        {
+            prepared_cache.configure_disk_cache(dir, path, self.representation_source);
         }
     }
 
@@ -234,6 +252,7 @@ impl Session {
             install_fault: _,
             model_resolver: _,
             representation_source: _,
+            base_cache_dir: _,
             // Reset: everything the previous binding's statements built.
             patch_recording,
             auto_patch,

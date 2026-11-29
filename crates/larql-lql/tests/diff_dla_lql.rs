@@ -421,3 +421,119 @@ fn frozen_prefix_checkpoint_resumes_at_first_dirty_layer_bit_for_bit() {
     assert!(dld_l0.base_cached);
     assert_eq!(dld_l0.resume_layer, None);
 }
+
+#[test]
+fn disk_base_cache_persists_hidden_dla_and_layer_checkpoints_across_sessions() {
+    let (dir, vindex) = build_lfm3_fixture();
+    let cache_dir = dir.path().join("base_cache");
+
+    let ov_l1_dir = dir.path().join("ov_l1");
+    std::fs::create_dir_all(&ov_l1_dir).unwrap();
+    let mut ov_l1 = ShardBuilder::new();
+    push_bf16(
+        &mut ov_l1,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 4242),
+    );
+    ov_l1.write(&ov_l1_dir);
+
+    // Session 1: populates the disk Base cache (hidden, DLA report, and L1 layer checkpoint).
+    let mut s1 = Session::new();
+    s1.set_base_cache_dir(Some(cache_dir.clone()));
+    s1.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s1.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+    let r1_ld = s1
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(!r1_ld.base_cached);
+    assert_eq!(r1_ld.resume_layer, Some(1));
+    let r1_dla = s1
+        .diff_dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            Some(&CaptureLayers::One(1)),
+            Some(4),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    assert!(!r1_dla.base_cached);
+    assert_eq!(r1_dla.resume_layer, Some(1));
+
+    // Session 2 (fresh process/session): must hit disk cache for BOTH Base hidden/DLA and L1 resume!
+    let mut s2 = Session::new();
+    s2.set_base_cache_dir(Some(cache_dir.clone()));
+    s2.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s2.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+    let r2_ld = s2
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(r2_ld.base_cached, "expected disk base_hidden hit");
+    assert_eq!(r2_ld.resume_layer, Some(1), "expected disk L1 resume hit");
+    assert_eq!(
+        r2_ld.base_logit_diff.to_bits(),
+        r1_ld.base_logit_diff.to_bits()
+    );
+    assert_eq!(
+        r2_ld.candidate_logit_diff.to_bits(),
+        r1_ld.candidate_logit_diff.to_bits()
+    );
+
+    let r2_dla = s2
+        .diff_dla(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+            Some(&CaptureLayers::One(1)),
+            Some(4),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    assert!(r2_dla.base_cached, "expected disk base_dla hit");
+    assert_eq!(r2_dla.resume_layer, Some(1));
+    assert_eq!(
+        r2_dla.base_logit_diff.to_bits(),
+        r1_dla.base_logit_diff.to_bits()
+    );
+    assert_eq!(
+        r2_dla.candidate_logit_diff.to_bits(),
+        r1_dla.candidate_logit_diff.to_bits()
+    );
+    assert_eq!(r2_dla.head_deltas, r1_dla.head_deltas);
+    assert_eq!(r2_dla.column_deltas, r1_dla.column_deltas);
+
+    // Session 3 with a different RepresentationSource must NOT collide with Stored entries.
+    let mut s3 = Session::new();
+    s3.set_representation_source(larql_lql::RepresentationSource::Auto);
+    s3.set_base_cache_dir(Some(cache_dir));
+    s3.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s3.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1_dir))).unwrap())
+        .unwrap();
+    let r3_ld = s3
+        .diff_logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert!(
+        !r3_ld.base_cached,
+        "Auto rep source must not reuse Stored disk cache"
+    );
+}

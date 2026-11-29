@@ -322,6 +322,47 @@ pub(super) fn mixer_label(attn: &LayerAttention) -> &'static str {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for super::dla::DlaLayerRow {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            layer: usize,
+            mixer: String,
+            operator_dla: f32,
+            ffn_dla: f32,
+            layer_dla: f32,
+            cumulative_dla: f32,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mixer: &'static str = match raw.mixer.as_str() {
+            "sliding" => "sliding",
+            "full" => "full",
+            "short-conv" => "short-conv",
+            "gated-delta" => "gated-delta",
+            "kda" => "kda",
+            "mamba2" => "mamba2",
+            "mla" => "mla",
+            "conv-qkv" => "conv-qkv",
+            other => {
+                return Err(serde::de::Error::custom(format!(
+                    "unknown DLA mixer label `{other}`"
+                )))
+            }
+        };
+        Ok(super::dla::DlaLayerRow {
+            layer: raw.layer,
+            mixer,
+            operator_dla: raw.operator_dla,
+            ffn_dla: raw.ffn_dla,
+            layer_dla: raw.layer_dla,
+            cumulative_dla: raw.cumulative_dla,
+        })
+    }
+}
+
 pub(super) fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
         .zip(b.iter())

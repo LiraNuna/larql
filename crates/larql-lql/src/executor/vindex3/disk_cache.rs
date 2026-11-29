@@ -1,0 +1,315 @@
+//! Persistent on-disk Base cache (`--base-cache <DIR>`) for VINDEX3 sessions.
+//!
+//! Caches immutable unpatched Base artifacts across separate `larql` CLI invocations:
+//! - Base final-normed hidden states (`hidden_<fp>_<ph>.bin`) for `LOGIT DIFF` / `DIFF LOGIT DIFF`
+//! - Base `DlaReport`s (`dla_<fp>_<kh>.json`) for `DIFF DLA`
+//! - Base frozen-prefix layer checkpoints (`layer_<fp>_<ph>_L<l>.bin`) for `first_dirty_layer` skip
+//!
+//! Every entry is keyed by a SHA-256 fingerprint of the bound container's `index.json` plus the
+//! active `RepresentationSource` (`stored` / `auto` / `transient`), ensuring zero stale cross-model
+//! or cross-representation hits. Writes are atomic (`tmp` + `rename`) and corrupt/partial files
+//! degrade cleanly to a cache miss.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use larql_vindex::format::vindex3::opplan::exec::operands::RepresentationSource;
+use sha2::{Digest, Sha256};
+
+use super::dla::DlaReport;
+use super::overrides::{BaseDlaCacheKey, BaseLayerCheckpoint};
+
+const HIDDEN_MAGIC: &[u8; 8] = b"LQHB0001";
+const LAYER_MAGIC: &[u8; 8] = b"LQLC0001";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct DiskBaseCache {
+    dir: PathBuf,
+    fingerprint: String,
+}
+
+impl DiskBaseCache {
+    pub(crate) fn new(
+        dir: PathBuf,
+        container_path: &Path,
+        rep_source: RepresentationSource,
+    ) -> Self {
+        let mut h = Sha256::new();
+        let index_path = container_path.join("index.json");
+        if let Ok(bytes) = fs::read(&index_path) {
+            h.update(&bytes);
+        } else {
+            h.update(container_path.to_string_lossy().as_bytes());
+        }
+        h.update(b"\0");
+        let rep_tag = match rep_source {
+            RepresentationSource::Stored => "stored",
+            RepresentationSource::Auto => "auto",
+            RepresentationSource::Transient => "transient",
+        };
+        h.update(rep_tag.as_bytes());
+        let digest = h.finalize();
+        let fingerprint = hex_prefix(&digest, 12);
+        Self { dir, fingerprint }
+    }
+
+    pub(crate) fn get_hidden(&self, prompt_ids: &[u32]) -> Option<Vec<f32>> {
+        let path = self.hidden_path(prompt_ids);
+        let bytes = fs::read(&path).ok()?;
+        decode_hidden(&bytes)
+    }
+
+    pub(crate) fn put_hidden(&self, prompt_ids: &[u32], hidden: &[f32]) {
+        let path = self.hidden_path(prompt_ids);
+        let mut buf = Vec::with_capacity(8 + 4 + hidden.len() * 4);
+        buf.extend_from_slice(HIDDEN_MAGIC);
+        buf.extend_from_slice(&(hidden.len() as u32).to_le_bytes());
+        for &v in hidden {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = write_atomic(&self.dir, &path, &buf);
+    }
+
+    pub(crate) fn get_dla(&self, key: &BaseDlaCacheKey) -> Option<DlaReport> {
+        let path = self.dla_path(key);
+        let raw = fs::read_to_string(&path).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub(crate) fn put_dla(&self, key: &BaseDlaCacheKey, report: &DlaReport) {
+        let path = self.dla_path(key);
+        if let Ok(bytes) = serde_json::to_vec(report) {
+            let _ = write_atomic(&self.dir, &path, &bytes);
+        }
+    }
+
+    pub(crate) fn get_layer_exact(
+        &self,
+        prompt_ids: &[u32],
+        layer: usize,
+    ) -> Option<BaseLayerCheckpoint> {
+        let path = self.layer_path(prompt_ids, layer);
+        let bytes = fs::read(&path).ok()?;
+        decode_layer_checkpoint(&bytes)
+    }
+
+    pub(crate) fn get_layer_at_most(
+        &self,
+        prompt_ids: &[u32],
+        max_layer: usize,
+    ) -> Option<(usize, BaseLayerCheckpoint)> {
+        if max_layer == 0 {
+            return None;
+        }
+        let prefix = format!("layer_{}_{}_L", self.fingerprint, prompt_hash(prompt_ids));
+        let mut best: Option<(usize, PathBuf)> = None;
+        let entries = fs::read_dir(&self.dir).ok()?;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else { continue };
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(num_str) = rest.strip_suffix(".bin") else {
+                continue;
+            };
+            let Ok(layer) = num_str.parse::<usize>() else {
+                continue;
+            };
+            if layer > 0 && layer <= max_layer && best.as_ref().is_none_or(|(b, _)| layer > *b) {
+                best = Some((layer, entry.path()));
+            }
+        }
+        let (layer, path) = best?;
+        let bytes = fs::read(&path).ok()?;
+        let ckpt = decode_layer_checkpoint(&bytes)?;
+        Some((layer, ckpt))
+    }
+
+    pub(crate) fn put_layer(&self, prompt_ids: &[u32], layer: usize, ckpt: &BaseLayerCheckpoint) {
+        if layer == 0 {
+            return;
+        }
+        let path = self.layer_path(prompt_ids, layer);
+        let buf = encode_layer_checkpoint(ckpt);
+        let _ = write_atomic(&self.dir, &path, &buf);
+    }
+
+    fn hidden_path(&self, prompt_ids: &[u32]) -> PathBuf {
+        self.dir.join(format!(
+            "hidden_{}_{}.bin",
+            self.fingerprint,
+            prompt_hash(prompt_ids)
+        ))
+    }
+
+    fn dla_path(&self, key: &BaseDlaCacheKey) -> PathBuf {
+        self.dir.join(format!(
+            "dla_{}_{}.json",
+            self.fingerprint,
+            dla_key_hash(key)
+        ))
+    }
+
+    fn layer_path(&self, prompt_ids: &[u32], layer: usize) -> PathBuf {
+        self.dir.join(format!(
+            "layer_{}_{}_L{}.bin",
+            self.fingerprint,
+            prompt_hash(prompt_ids),
+            layer
+        ))
+    }
+}
+
+fn prompt_hash(prompt_ids: &[u32]) -> String {
+    let mut h = Sha256::new();
+    h.update((prompt_ids.len() as u64).to_le_bytes());
+    for &id in prompt_ids {
+        h.update(id.to_le_bytes());
+    }
+    hex_prefix(&h.finalize(), 12)
+}
+
+fn dla_key_hash(key: &BaseDlaCacheKey) -> String {
+    let mut h = Sha256::new();
+    h.update((key.prompt_ids.len() as u64).to_le_bytes());
+    for &id in &key.prompt_ids {
+        h.update(id.to_le_bytes());
+    }
+    h.update(key.token_id_a.to_le_bytes());
+    h.update(key.token_id_b.to_le_bytes());
+    h.update((key.layers.len() as u64).to_le_bytes());
+    for &l in &key.layers {
+        h.update((l as u64).to_le_bytes());
+    }
+    let flags = (u8::from(key.want_columns))
+        | (u8::from(key.want_heads) << 1)
+        | (u8::from(key.want_channels) << 2);
+    h.update([flags]);
+    hex_prefix(&h.finalize(), 12)
+}
+
+fn hex_prefix(bytes: &[u8], n: usize) -> String {
+    let mut s = String::with_capacity(n * 2);
+    for &b in bytes.iter().take(n) {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn write_atomic(dir: &Path, target: &Path, data: &[u8]) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = dir.join(format!(".tmp_{pid}_{seq}"));
+    let mut f = fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    drop(f);
+    if fs::rename(&tmp, target).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn decode_hidden(bytes: &[u8]) -> Option<Vec<f32>> {
+    if bytes.len() < 12 || &bytes[..8] != HIDDEN_MAGIC {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let payload = &bytes[12..];
+    if payload.len() != len.checked_mul(4)? {
+        return None;
+    }
+    Some(
+        payload
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+    )
+}
+
+fn encode_layer_checkpoint(ckpt: &BaseLayerCheckpoint) -> Vec<u8> {
+    let seq_len = ckpt.rows.len();
+    let hidden = ckpt.rows.first().map_or(0, Vec::len);
+    let has_emb = ckpt.emb_last.as_ref().is_some_and(|e| e.len() == hidden);
+    let n_prefix = if ckpt.post_attn_last.len() == ckpt.post_layer_last.len()
+        && ckpt.post_attn_last.iter().all(|v| v.len() == hidden)
+        && ckpt.post_layer_last.iter().all(|v| v.len() == hidden)
+    {
+        ckpt.post_attn_last.len()
+    } else {
+        0
+    };
+    let total_floats = (seq_len + usize::from(has_emb) + 2 * n_prefix) * hidden;
+    let mut buf = Vec::with_capacity(21 + total_floats * 4);
+    buf.extend_from_slice(LAYER_MAGIC);
+    buf.extend_from_slice(&(seq_len as u32).to_le_bytes());
+    buf.extend_from_slice(&(hidden as u32).to_le_bytes());
+    buf.push(u8::from(has_emb));
+    buf.extend_from_slice(&(n_prefix as u32).to_le_bytes());
+    for row in &ckpt.rows {
+        for &v in row {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    if has_emb {
+        if let Some(emb) = &ckpt.emb_last {
+            for &v in emb {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    for row in ckpt.post_attn_last.iter().take(n_prefix) {
+        for &v in row {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for row in ckpt.post_layer_last.iter().take(n_prefix) {
+        for &v in row {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn decode_layer_checkpoint(bytes: &[u8]) -> Option<BaseLayerCheckpoint> {
+    if bytes.len() < 21 || &bytes[..8] != LAYER_MAGIC {
+        return None;
+    }
+    let seq_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let hidden = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let has_emb = bytes[16] != 0;
+    let n_prefix = u32::from_le_bytes(bytes[17..21].try_into().ok()?) as usize;
+    let total_rows = seq_len
+        .checked_add(usize::from(has_emb))?
+        .checked_add(n_prefix.checked_mul(2)?)?;
+    let expected = total_rows.checked_mul(hidden)?.checked_mul(4)?;
+    let payload = &bytes[21..];
+    if payload.len() != expected {
+        return None;
+    }
+    let mut iter = payload
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    let rows = take_rows(&mut iter, seq_len, hidden);
+    let emb_last = has_emb.then(|| iter.by_ref().take(hidden).collect());
+    let post_attn_last = take_rows(&mut iter, n_prefix, hidden);
+    let post_layer_last = take_rows(&mut iter, n_prefix, hidden);
+    Some(BaseLayerCheckpoint {
+        rows,
+        emb_last,
+        post_attn_last,
+        post_layer_last,
+    })
+}
+
+fn take_rows(iter: &mut impl Iterator<Item = f32>, n: usize, hidden: usize) -> Vec<Vec<f32>> {
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(iter.by_ref().take(hidden).collect());
+    }
+    out
+}

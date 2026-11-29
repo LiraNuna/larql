@@ -20,6 +20,7 @@ use crate::error::LqlError;
 use crate::executor::{Backend, Session};
 
 mod capture;
+mod disk_cache;
 mod dla;
 mod dla_diff;
 mod dla_math;

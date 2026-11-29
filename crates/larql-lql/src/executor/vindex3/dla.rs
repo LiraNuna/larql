@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::BatchTapRequest;
 use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::dla_math::{
     dot_diff_f64, dot_f64, format_dla_report, linearize_norm, load_two_rows, mixer_label,
@@ -34,7 +34,7 @@ pub struct DlaLayerRow {
 }
 
 /// One dense FFN column/neuron's direct logit attribution.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DlaColumnRow {
     pub layer: usize,
     pub column: usize,
@@ -44,7 +44,7 @@ pub struct DlaColumnRow {
 }
 
 /// One softmax attention head's direct logit attribution.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DlaHeadRow {
     pub layer: usize,
     pub head: usize,
@@ -53,7 +53,7 @@ pub struct DlaHeadRow {
 }
 
 /// One `ShortConv` channel's direct logit attribution (`gated_y[c] * (u_conv · W_out[:, c])`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DlaChannelRow {
     pub layer: usize,
     pub channel: usize,
@@ -63,7 +63,7 @@ pub struct DlaChannelRow {
 }
 
 /// Typed result of `DLA "<prompt>" FOR "<token_a>" VS "<token_b>" ...;`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DlaReport {
     pub prompt_ids: Vec<u32>,
     pub target_a: String,

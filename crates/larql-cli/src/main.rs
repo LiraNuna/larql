@@ -409,6 +409,11 @@ struct LqlArgs {
     /// shell or LQL string escaping, emitting a single structured JSON response.
     #[arg(long, value_name = "FILE")]
     prompts_jsonl: Option<std::path::PathBuf>,
+
+    /// Optional persistent directory for caching immutable Base hidden states, Base DLA reports,
+    /// and frozen-prefix layer checkpoints across separate `larql lql` invocations.
+    #[arg(long, value_name = "DIR")]
+    base_cache: Option<std::path::PathBuf>,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -568,6 +573,9 @@ fn real_main() -> i32 {
                     return LQL_FAILURE_EXIT;
                 }
             };
+            if let Some(ref cache_dir) = args.base_cache {
+                session.set_base_cache_dir(Some(cache_dir.clone()));
+            }
             if let Some(ref jsonl_path) = args.prompts_jsonl {
                 return lql_batch::run_prompts_jsonl(
                     &mut session,
