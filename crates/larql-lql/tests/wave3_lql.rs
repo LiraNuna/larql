@@ -237,6 +237,8 @@ fn prefix_layer_cache_shared_across_l3_edits_across_sessions() {
                 top_k: 4,
                 eval_ablation_top_n: 4,
                 include_slots: vec![5],
+                exclude_slots: vec![],
+                protect_modified_slots: true,
                 zero_ballast: true,
                 max_ablation_tokens: 16,
             })
@@ -259,11 +261,15 @@ fn prefix_layer_cache_shared_across_l3_edits_across_sessions() {
                 top_k: 4,
                 eval_ablation_top_n: 4,
                 include_slots: vec![5],
+                exclude_slots: vec![],
+                protect_modified_slots: true,
                 zero_ballast: true,
                 max_ablation_tokens: 16,
             })
             .unwrap();
         assert_eq!(r2.resumed_traces, 1);
+        assert_eq!(r2.protected_modified_slots, vec![5]);
+        assert!(r2.top_slots.iter().all(|e| e.slot != 5));
     }
 }
 

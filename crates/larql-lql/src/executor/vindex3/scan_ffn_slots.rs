@@ -43,6 +43,10 @@ pub struct ScanFfnSlotsOptions {
     pub eval_ablation_top_n: usize,
     /// Explicit slot indices to always score & return in `requested_slots`.
     pub include_slots: Vec<usize>,
+    /// Explicit slot indices to exclude from `top_slots` ranking (e.g. previously installed gates).
+    pub exclude_slots: Vec<usize>,
+    /// Auto-exclude any FFN slot whose `(w1, w3, w2)` differs from untouched base weights (default `true`).
+    pub protect_modified_slots: bool,
     /// Apply ballast masking (`|post_ffn_norm| >= 1e-3` & `|final_norm| >= 1e-3`) to `w2`.
     pub zero_ballast: bool,
     /// Cap on tokens evaluated during exact single-column ablation KL (`0` = all tokens).
@@ -57,6 +61,8 @@ impl Default for ScanFfnSlotsOptions {
             top_k: DEFAULT_TOP_K,
             eval_ablation_top_n: DEFAULT_EVAL_ABLATION_TOP_N,
             include_slots: Vec::new(),
+            exclude_slots: Vec::new(),
+            protect_modified_slots: true,
             zero_ballast: true,
             max_ablation_tokens: DEFAULT_MAX_ABLATION_TOKENS,
         }
@@ -101,6 +107,9 @@ pub struct ScanFfnSlotsReport {
     pub zero_ballast: bool,
     pub ballast_dims_zeroed: usize,
     pub resumed_traces: usize,
+    pub excluded_slots_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_modified_slots: Vec<usize>,
     pub top_slots: Vec<FfnSlotScanEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_slots: Vec<FfnSlotScanEntry>,
@@ -168,6 +177,33 @@ impl Session {
         let w2 = source
             .load(&dense.down)
             .map_err(|e| LqlError::exec("scan_ffn_slots load w2 failed", e))?;
+
+        // Auto-detect FFN slots modified vs untouched base so `slot: "auto"` never overwrites
+        // previously installed surgical neurons (e.g. Wart-1 / Wart-3 on a stacked anchor).
+        let protected_modified_slots: Vec<usize> = if opts.protect_modified_slots && overrides.is_some()
+        {
+            detect_modified_ffn_slots(
+                &runtime.operands(),
+                &source,
+                &dense.down,
+                &dense.up,
+                dense.gate.as_ref(),
+                &w2,
+                hidden,
+                d_ff,
+            )?
+        } else {
+            Vec::new()
+        };
+        let mut skip_slots: BTreeSet<usize> = opts
+            .exclude_slots
+            .iter()
+            .copied()
+            .filter(|&s| s < d_ff)
+            .collect();
+        for &s in &protected_modified_slots {
+            skip_slots.insert(s);
+        }
         let layer_set: BTreeSet<usize> = [layer].into_iter().collect();
         let (masks, ballast_dims_zeroed) =
             build_ballast_masks(plan, &source, &layer_set, hidden, opts.zero_ballast, true);
@@ -371,8 +407,8 @@ impl Session {
             })
             .collect();
 
-        // Select quietest `eval_ablation_top_n` slots by `rms_impact` + any explicit `include_slots`.
-        let mut order: Vec<usize> = (0..d_ff).collect();
+        // Select quietest `eval_ablation_top_n` non-excluded slots by `rms_impact` + explicit `include_slots`.
+        let mut order: Vec<usize> = (0..d_ff).filter(|s| !skip_slots.contains(s)).collect();
         order.sort_by(|&a, &b| {
             all_entries[a]
                 .rms_impact
@@ -382,7 +418,7 @@ impl Session {
         let mut eval_slots: BTreeSet<usize> = order
             .iter()
             .copied()
-            .take(opts.eval_ablation_top_n.min(d_ff))
+            .take(opts.eval_ablation_top_n.min(order.len()))
             .collect();
         for &s in &opts.include_slots {
             eval_slots.insert(s);
@@ -440,9 +476,12 @@ impl Session {
             .map(|&s| all_entries[s].clone())
             .collect();
 
-        // Rank `top_slots`: slots with exact ablation KL first (lowest `ablation_mean_kl`), then
-        // by lowest `rms_impact`.
-        let mut ranked = all_entries;
+        // Rank `top_slots` (excluding protected/modified & user-excluded slots): slots with exact
+        // ablation KL first (lowest `ablation_mean_kl`), then by lowest `rms_impact`.
+        let mut ranked: Vec<FfnSlotScanEntry> = all_entries
+            .into_iter()
+            .filter(|e| !skip_slots.contains(&e.slot))
+            .collect();
         ranked.sort_by(|a, b| match (a.ablation_mean_kl, b.ablation_mean_kl) {
             (Some(ka), Some(kb)) => ka
                 .total_cmp(&kb)
@@ -465,9 +504,73 @@ impl Session {
             zero_ballast: opts.zero_ballast,
             ballast_dims_zeroed,
             resumed_traces,
+            excluded_slots_count: skip_slots.len(),
+            protected_modified_slots,
             top_slots: ranked,
             requested_slots,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
     }
+}
+
+/// Detect every FFN slot `c` whose `(w1[c,:], w3[c,:], w2[:,c])` differs from untouched base.
+#[allow(clippy::too_many_arguments)]
+fn detect_modified_ffn_slots(
+    base_source: &OperandSource<'_>,
+    cur_source: &OperandSource<'_>,
+    down_ref: &larql_vindex::format::vindex3::opplan::OperandRef,
+    up_ref: &larql_vindex::format::vindex3::opplan::OperandRef,
+    gate_ref: Option<&larql_vindex::format::vindex3::opplan::OperandRef>,
+    cur_w2: &[f32],
+    hidden: usize,
+    d_ff: usize,
+) -> Result<Vec<usize>, LqlError> {
+    const DIFF_EPS: f32 = 1e-6;
+    let base_w2 = base_source
+        .load(down_ref)
+        .map_err(|e| LqlError::exec("scan_ffn_slots load base w2 failed", e))?;
+    let base_w3 = base_source
+        .load(up_ref)
+        .map_err(|e| LqlError::exec("scan_ffn_slots load base w3 failed", e))?;
+    let cur_w3 = cur_source
+        .load(up_ref)
+        .map_err(|e| LqlError::exec("scan_ffn_slots load cur w3 failed", e))?;
+    let gate_pair = match gate_ref {
+        Some(g) => Some((
+            base_source
+                .load(g)
+                .map_err(|e| LqlError::exec("scan_ffn_slots load base w1 failed", e))?,
+            cur_source
+                .load(g)
+                .map_err(|e| LqlError::exec("scan_ffn_slots load cur w1 failed", e))?,
+        )),
+        None => None,
+    };
+
+    let modified: Vec<usize> = (0..d_ff)
+        .into_par_iter()
+        .filter(|&c| {
+            for r in 0..hidden {
+                let idx = r * d_ff + c;
+                if (cur_w2[idx] - base_w2[idx]).abs() > DIFF_EPS {
+                    return true;
+                }
+            }
+            let row_off = c * hidden;
+            for j in 0..hidden {
+                if (cur_w3[row_off + j] - base_w3[row_off + j]).abs() > DIFF_EPS {
+                    return true;
+                }
+            }
+            if let Some((ref bw1, ref cw1)) = gate_pair {
+                for j in 0..hidden {
+                    if (cw1[row_off + j] - bw1[row_off + j]).abs() > DIFF_EPS {
+                        return true;
+                    }
+                }
+            }
+            false
+        })
+        .collect();
+    Ok(modified)
 }

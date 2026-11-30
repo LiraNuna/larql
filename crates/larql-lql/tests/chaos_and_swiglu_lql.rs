@@ -438,6 +438,8 @@ fn scan_ffn_slots_finds_dormant_slot_with_exact_ballast_masked_ablation_kl() {
         top_k: 5,
         eval_ablation_top_n: 8,
         include_slots: vec![5, 0],
+        exclude_slots: vec![],
+        protect_modified_slots: true,
         zero_ballast: true,
         max_ablation_tokens: 0,
     };

@@ -209,6 +209,10 @@ pub(super) struct ProbeRecord {
     #[serde(default, alias = "slots")]
     pub(super) include_slots: Option<Vec<usize>>,
     #[serde(default)]
+    pub(super) exclude_slots: Option<Vec<usize>>,
+    #[serde(default)]
+    pub(super) protect_modified_slots: Option<bool>,
+    #[serde(default)]
     pub(super) max_ablation_tokens: Option<usize>,
     #[serde(default)]
     pub(super) slot: Option<usize>,

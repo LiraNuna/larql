@@ -85,6 +85,10 @@ pub struct FitSwigluNeuronsOptions {
     pub top_neg_leaks_k: usize,
     pub auto_slot_ablation_top_n: usize,
     pub auto_slot_max_ablation_tokens: usize,
+    /// Explicit slot indices to never select when `slot: None` (`"auto"`).
+    pub exclude_slots: Vec<usize>,
+    /// Auto-exclude any FFN slot whose `(w1, w3, w2)` differs from untouched base (default `true`).
+    pub protect_modified_slots: bool,
     pub dry_run: bool,
     /// Optional inline `diff_seq_kl_batch` traces evaluated right after mounting all `K` neurons.
     pub verify_kl_traces: Vec<SeqKlBatchItem>,
@@ -116,6 +120,8 @@ impl Default for FitSwigluNeuronsOptions {
             top_neg_leaks_k: 10,
             auto_slot_ablation_top_n: 64,
             auto_slot_max_ablation_tokens: 512,
+            exclude_slots: Vec::new(),
+            protect_modified_slots: true,
             dry_run: false,
             verify_kl_traces: Vec::new(),
             verify_rollout: None,
@@ -169,6 +175,8 @@ pub struct FitSwigluNeuronsReport {
     pub layer: usize,
     pub neurons_fitted: usize,
     pub auto_slots_selected: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_modified_slots: Vec<usize>,
     pub round_weights_bf16: bool,
     pub shared_neg_trace_tokens: usize,
     pub resumed_passes: usize,
@@ -233,6 +241,7 @@ impl Session {
         let need_auto = opts.neurons.iter().any(|n| n.slot.is_none());
         let mut resolved_slots: Vec<ResolvedSlotMeta> = Vec::with_capacity(opts.neurons.len());
         let mut auto_slots_selected = 0usize;
+        let mut protected_modified_slots = Vec::new();
         if need_auto {
             if opts.neg_traces.is_empty() {
                 return Err(LqlError::Execution(
@@ -240,22 +249,27 @@ impl Session {
                 ));
             }
             let pinned: BTreeSet<usize> = opts.neurons.iter().filter_map(|n| n.slot).collect();
+            let mut excl: Vec<usize> = opts.exclude_slots.clone();
+            excl.extend(pinned.iter().copied());
             let needed_count = opts.neurons.iter().filter(|n| n.slot.is_none()).count();
+            let top_n = opts.auto_slot_ablation_top_n.max(needed_count + excl.len() + 8);
             let scan = self.scan_ffn_slots(&ScanFfnSlotsOptions {
                 layer: opts.layer,
                 traces: opts.neg_traces.clone(),
-                top_k: opts.auto_slot_ablation_top_n.max(needed_count + pinned.len() + 8),
-                eval_ablation_top_n: opts.auto_slot_ablation_top_n.max(needed_count + pinned.len() + 8),
+                top_k: top_n,
+                eval_ablation_top_n: top_n,
                 include_slots: Vec::new(),
+                exclude_slots: excl,
+                protect_modified_slots: opts.protect_modified_slots,
                 zero_ballast: opts.zero_ballast,
                 max_ablation_tokens: opts.auto_slot_max_ablation_tokens,
             })?;
-            // Strictly prefer `ablation_top1_flips == Some(0)`, then lowest `ablation_mean_kl`.
+            protected_modified_slots = scan.protected_modified_slots;
             let mut candidates = scan.top_slots;
             candidates.sort_by(|a, b| {
-                let fa = a.ablation_top1_flips.unwrap_or(usize::MAX);
-                let fb = b.ablation_top1_flips.unwrap_or(usize::MAX);
-                fa.cmp(&fb)
+                a.ablation_top1_flips
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.ablation_top1_flips.unwrap_or(usize::MAX))
                     .then_with(|| {
                         a.ablation_mean_kl
                             .unwrap_or(f64::INFINITY)
@@ -263,19 +277,10 @@ impl Session {
                     })
                     .then_with(|| a.rms_impact.total_cmp(&b.rms_impact))
             });
-            let avail: Vec<_> = candidates
-                .into_iter()
-                .filter(|e| !pinned.contains(&e.slot))
-                .collect();
-            let mut pick_iter = avail.into_iter();
+            let mut pick_iter = candidates.into_iter().filter(|e| !pinned.contains(&e.slot));
             for n in &opts.neurons {
                 if let Some(s) = n.slot {
-                    resolved_slots.push(ResolvedSlotMeta {
-                        slot: s,
-                        auto_selected: false,
-                        ablation_kl: None,
-                        ablation_flips: None,
-                    });
+                    resolved_slots.push(ResolvedSlotMeta { slot: s, auto_selected: false, ablation_kl: None, ablation_flips: None });
                 } else {
                     let chosen = pick_iter.next().ok_or_else(|| {
                         LqlError::Execution("fit_swiglu_neurons: ran out of distinct auto slots".into())
@@ -291,12 +296,7 @@ impl Session {
             }
         } else {
             for n in &opts.neurons {
-                resolved_slots.push(ResolvedSlotMeta {
-                    slot: n.slot.unwrap_or(0),
-                    auto_selected: false,
-                    ablation_kl: None,
-                    ablation_flips: None,
-                });
+                resolved_slots.push(ResolvedSlotMeta { slot: n.slot.unwrap_or(0), auto_selected: false, ablation_kl: None, ablation_flips: None });
             }
         }
 
@@ -324,6 +324,7 @@ impl Session {
             layer: core.layer,
             neurons_fitted: core.outcomes.len(),
             auto_slots_selected,
+            protected_modified_slots,
             round_weights_bf16: opts.round_weights_bf16,
             shared_neg_trace_tokens: core.shared_neg_trace_tokens,
             resumed_passes: core.resumed_passes,

@@ -207,6 +207,8 @@ fn exec_scan_ffn_slots(session: &Session, rec: &ProbeRecord) -> Result<Value, St
             .clone()
             .or_else(|| rec.columns.clone())
             .unwrap_or_default(),
+        exclude_slots: rec.exclude_slots.clone().unwrap_or_default(),
+        protect_modified_slots: rec.protect_modified_slots.unwrap_or(true),
         zero_ballast: rec.zero_ballast.unwrap_or(true),
         max_ablation_tokens: rec.max_ablation_tokens.unwrap_or(256),
     };
@@ -605,6 +607,8 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
         auto_slot_max_ablation_tokens: rec
             .max_ablation_tokens
             .unwrap_or(d.auto_slot_max_ablation_tokens),
+        exclude_slots: rec.exclude_slots.clone().unwrap_or_default(),
+        protect_modified_slots: rec.protect_modified_slots.unwrap_or(d.protect_modified_slots),
         dry_run: rec.dry_run.unwrap_or(false),
         verify_kl_traces,
         verify_rollout,
