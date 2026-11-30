@@ -229,6 +229,10 @@ fn patched_vindex3_exports_to_safetensors_and_round_trips_bit_identically() {
     let patched = dir.path().join("patched.vindex3");
     apply_weight_patches(&base, &patches, &[], &patched).unwrap();
 
+    // Add custom HF Python modeling modules to `ckpt` so export must copy `*.py`.
+    std::fs::write(ckpt.join("configuration_custom.py"), "# config\n").unwrap();
+    std::fs::write(ckpt.join("modeling_custom.py"), "# model\n").unwrap();
+
     // 1) Single-file safetensors export with --source-checkpoint.
     let single_out = dir.path().join("export_single");
     let report = export_safetensors(
@@ -247,6 +251,10 @@ fn patched_vindex3_exports_to_safetensors_and_round_trips_bit_identically() {
     assert!(single_out.join("model.safetensors").is_file());
     assert!(single_out.join("config.json").is_file());
     assert!(single_out.join("tokenizer.json").is_file());
+    assert!(single_out.join("configuration_custom.py").is_file());
+    assert!(single_out.join("modeling_custom.py").is_file());
+    assert!(report.copied_files.contains(&"configuration_custom.py".to_string()));
+    assert!(report.copied_files.contains(&"modeling_custom.py".to_string()));
     assert!(single_out.join(EXPORT_MANIFEST_JSON).is_file());
 
     // Re-encode the exported safetensors checkpoint into a fresh VINDEX3 container:

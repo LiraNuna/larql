@@ -429,6 +429,30 @@ pub fn export_safetensors(
                 copied_set.insert(name.to_string());
             }
         }
+        // Copy custom HF modeling/configuration Python modules (`*.py`) so
+        // `AutoModelForCausalLM.from_pretrained(..., local_files_only=True)` works out of the box.
+        let mut py_files: Vec<String> = Vec::new();
+        for entry in std::fs::read_dir(ckpt)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("py"))
+            {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    py_files.push(name.to_string());
+                }
+            }
+        }
+        py_files.sort();
+        for name in py_files {
+            if copied_set.insert(name.clone()) {
+                std::fs::copy(ckpt.join(&name), stage_path.join(&name))?;
+                copied_files.push(name);
+            }
+        }
     }
 
     let report = SafetensorsExportReport {
