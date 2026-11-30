@@ -40,6 +40,7 @@ mod npy_output;
 mod nullspace_math;
 mod nullspace_project;
 mod nullspace_snr;
+mod nullspace_snr_io;
 mod overlay;
 mod overlay_merge_ops;
 mod overlay_ops;
@@ -81,6 +82,7 @@ pub use nullspace_project::{
 };
 pub use nullspace_snr::{
     FfnColumnSnrEntry, HeadSnrEntry, ProfileNullspaceSnrOptions, ProfileNullspaceSnrReport,
+    SnrGroupResult,
 };
 pub use overlay_ops::{BlendComponent, OverlayTargetSpec};
 pub(crate) use overrides::*;

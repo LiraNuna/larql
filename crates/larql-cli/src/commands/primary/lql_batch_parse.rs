@@ -720,47 +720,65 @@ pub(super) fn parse_nullspace_options(
     })
 }
 
+fn parse_prompt_list(items: &[Value], field: &str) -> Result<Vec<String>, String> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            item.as_str()
+                .or_else(|| {
+                    item.as_object()
+                        .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_string)
+                .ok_or_else(|| format!("`{field}[{i}]` must be a string or {{prompt/text}}"))
+        })
+        .collect()
+}
+
 pub(super) fn parse_profile_snr_options(
     rec: &ProbeRecord,
 ) -> Result<ProfileNullspaceSnrOptions, String> {
-    let raw_targets = rec
+    let target_prompts = rec
         .target_probes
         .as_deref()
-        .ok_or_else(|| "`profile_nullspace_snr` requires `target_prompts`".to_string())?;
-    let mut target_prompts = Vec::with_capacity(raw_targets.len());
-    for (i, item) in raw_targets.iter().enumerate() {
-        if let Some(s) = item.as_str() {
-            target_prompts.push(s.to_string());
-        } else if let Some(s) = item
+        .map(|v| parse_prompt_list(v, "target_prompts"))
+        .transpose()?
+        .unwrap_or_default();
+    let mut target_groups = std::collections::BTreeMap::new();
+    if let Some(tg) = rec.target_groups.as_ref().filter(|v| !v.is_null()) {
+        let obj = tg
             .as_object()
-            .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
-            .and_then(Value::as_str)
-        {
-            target_prompts.push(s.to_string());
-        } else {
-            return Err(format!(
-                "`target_prompts[{i}]` must be a string or object with `prompt`/`text`"
-            ));
+            .ok_or_else(|| "`target_groups` must be an object {\"group\": [prompts...]}".to_string())?;
+        for (name, val) in obj {
+            let arr = val
+                .as_array()
+                .ok_or_else(|| format!("`target_groups.{name}` must be an array of prompts"))?;
+            target_groups.insert(name.clone(), parse_prompt_list(arr, &format!("target_groups.{name}"))?);
         }
     }
-    let raw_traces = rec
-        .nullspace_traces
+    let contrast_prompts = rec
+        .contrast_prompts
         .as_deref()
-        .or(rec.traces.as_deref())
-        .ok_or_else(|| "`profile_nullspace_snr` requires `nullspace_traces`".to_string())?;
-    let nullspace_traces = parse_nullspace_traces(Some(raw_traces), "nullspace_traces")?;
-    let token_weights = parse_token_weight_rules(rec.nullspace_token_weights.as_ref())?;
-    let layers = parse_optional_layer_vec(rec.layers.as_ref())?;
-    let ffn_columns = parse_solve_ffn_columns(rec.ffn_columns.as_ref())?;
-    let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(32);
-    let rel_lam = rec.nullspace_rel_lam.or(rec.rel_lam).unwrap_or(0.02);
+        .map(|v| parse_prompt_list(v, "contrast_prompts"))
+        .transpose()?
+        .unwrap_or_default();
+    let nullspace_traces = parse_nullspace_traces(
+        rec.nullspace_traces.as_deref().or(rec.traces.as_deref()),
+        "nullspace_traces",
+    )?;
     Ok(ProfileNullspaceSnrOptions {
         target_prompts,
+        target_groups,
+        contrast_prompts,
         nullspace_traces,
-        token_weights,
-        layers,
-        ffn_columns,
-        top_k,
-        rel_lam,
+        token_weights: parse_token_weight_rules(rec.nullspace_token_weights.as_ref())?,
+        layers: parse_optional_layer_vec(rec.layers.as_ref())?,
+        ffn_columns: parse_solve_ffn_columns(rec.ffn_columns.as_ref())?,
+        top_k: rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(32),
+        rel_lam: rec.nullspace_rel_lam.or(rec.rel_lam).unwrap_or(0.02),
+        save_protected_stats: rec.save_protected_stats.clone(),
+        protected_stats_path: rec.protected_stats_path.clone(),
     })
 }

@@ -212,6 +212,43 @@ impl NullspaceProjector {
         }
     }
 
+    /// Build `P_⊥ = λ (C + λ I_d)^(-1)` directly from a precomputed symmetric `[d, d]`
+    /// covariance matrix `cov` (`C = (1/W) Σ w_t x_t x_t^T`), with `λ = rel_lam * (tr(C) / d)`.
+    pub(super) fn from_covariance_f32(
+        cov: &[f32],
+        d: usize,
+        rel_lam: f64,
+    ) -> Result<Self, LqlError> {
+        if d == 0 || cov.len() != d * d {
+            return Err(LqlError::Execution(format!(
+                "nullspace covariance length {} does not match {d}x{d}",
+                cov.len()
+            )));
+        }
+        let mut trace_c = 0.0f64;
+        for i in 0..d {
+            trace_c += (cov[i * d + i] as f64).max(0.0);
+        }
+        let mean_eig = (trace_c / (d as f64)).max(1e-12);
+        let lam = (rel_lam * mean_eig).max(1e-12);
+        let mut lower: Vec<Vec<f64>> = Vec::with_capacity(d);
+        for i in 0..d {
+            let mut row = vec![0.0f64; i + 1];
+            for (j, dst) in row.iter_mut().enumerate() {
+                let v = 0.5 * (cov[i * d + j] as f64 + cov[j * d + i] as f64);
+                *dst = if i == j { v + lam } else { v };
+            }
+            lower.push(row);
+        }
+        let chol_l = cholesky_spd(&lower)?;
+        Ok(Self::Direct {
+            d,
+            lam,
+            trace_c,
+            chol_l,
+        })
+    }
+
     /// Build a symmetric projector from the principal submatrix `full[indices, indices]` of a
     /// precomputed `[full_dim, full_dim]` row-major `f32` projector loaded from `.safetensors`.
     pub(super) fn from_dense_submatrix(

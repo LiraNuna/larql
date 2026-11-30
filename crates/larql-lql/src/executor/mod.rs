@@ -67,7 +67,7 @@ pub mod operations {
         NullspaceProjectReport, NullspaceSpaceStat, NullspaceTokenWeightRule, NullspaceTraceSpec,
         OperandValues, OverlayTargetSpec, Prediction, Predictions, ProfileNullspaceSnrOptions,
         ProfileNullspaceSnrReport, ProjectOutSummary, SeqKlBucket,
-        SeqKlPosition, SeqKlTeacher, SoftPromptSummary, SolveHeadDeltaOptions,
+        SeqKlPosition, SeqKlTeacher, SnrGroupResult, SoftPromptSummary, SolveHeadDeltaOptions,
         SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
         SolvedColumnDeltaStat, SolvedHeadDeltaStat, SolvedProbeOutcome, SolvedProtectedSummary,
         SolvedTargetSummary, StagedLowRank, StagedWeightDelta, SuggestHeadMaskReport,

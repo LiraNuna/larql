@@ -93,6 +93,14 @@ pub(super) struct ProbeRecord {
     #[serde(default, alias = "target_prompts")]
     pub(super) target_probes: Option<Vec<Value>>,
     #[serde(default)]
+    pub(super) target_groups: Option<Value>,
+    #[serde(default)]
+    pub(super) contrast_prompts: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) save_protected_stats: Option<String>,
+    #[serde(default)]
+    pub(super) protected_stats_path: Option<String>,
+    #[serde(default)]
     pub(super) protected_probes: Option<Vec<Value>>,
     #[serde(default)]
     pub(super) max_heads: Option<usize>,

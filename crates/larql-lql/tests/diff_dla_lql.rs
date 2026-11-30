@@ -1967,15 +1967,26 @@ fn profile_nullspace_snr_ranks_heads_and_profiles_ffn_columns() {
     use larql_lql::operations::{
         NullspaceTokenWeightRule, NullspaceTraceSpec, ProfileNullspaceSnrOptions,
     };
+    use std::collections::BTreeMap;
 
-    let (_dir, vindex) = build_lfm3_fixture();
+    let (dir, vindex) = build_lfm3_fixture();
     let mut sess = Session::new();
     sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
         .unwrap();
 
+    let stats_file = dir.path().join("prot_stats.safetensors");
+    let mut target_groups = BTreeMap::new();
+    target_groups.insert(
+        "wart1".to_string(),
+        vec!["alpha beta gamma".into(), "alpha beta".into()],
+    );
+    target_groups.insert("wart2".to_string(), vec!["gamma beta alpha".into()]);
+
     let rep = sess
         .profile_nullspace_snr(&ProfileNullspaceSnrOptions {
-            target_prompts: vec!["alpha beta gamma".into()],
+            target_prompts: Vec::new(),
+            target_groups: target_groups.clone(),
+            contrast_prompts: vec!["beta alpha".into()],
             nullspace_traces: vec![NullspaceTraceSpec {
                 text: "beta alpha".into(),
                 weight: 1.5,
@@ -1988,11 +1999,15 @@ fn profile_nullspace_snr_ranks_heads_and_profiles_ffn_columns() {
             ffn_columns: vec![(1, 0), (1, 2)],
             top_k: 4,
             rel_lam: 0.02,
+            save_protected_stats: Some(stats_file.display().to_string()),
+            protected_stats_path: None,
         })
         .unwrap();
 
-    assert_eq!(rep.target_prompts_count, 1);
-    assert_eq!(rep.protected_traces_count, 1);
+    assert!(!rep.loaded_from_cache);
+    assert!(stats_file.is_file());
+    assert_eq!(rep.groups.len(), 2);
+    assert_eq!(rep.contrast_prompts_count, 1);
     assert!(rep.protected_tokens_collected >= 2);
     assert_eq!(rep.top_heads.len(), Q_HEADS.min(4));
     assert!(
@@ -2001,11 +2016,44 @@ fn profile_nullspace_snr_ranks_heads_and_profiles_ffn_columns() {
             .all(|w| w[0].nullspace_snr >= w[1].nullspace_snr),
         "top_heads must be sorted descending by nullspace_snr"
     );
-    assert!(rep.recommended_heads.contains_key(&1));
-    assert_eq!(rep.requested_ffn_columns.len(), 2);
-    assert_eq!(rep.requested_ffn_columns[0].column, 0);
-    assert_eq!(rep.requested_ffn_columns[1].column, 2);
-    assert!(!rep.top_ffn_columns.is_empty());
+    assert!(rep.requested_ffn_columns[0].contrast_ratio.is_some());
+    assert!(rep.requested_ffn_columns[0].target_act_std >= 0.0);
+
+    // Reload cached protected stats (`0` trace forwards!) -> must match live SNR bit-closely!
+    let rep_cached = sess
+        .profile_nullspace_snr(&ProfileNullspaceSnrOptions {
+            target_prompts: Vec::new(),
+            target_groups,
+            contrast_prompts: vec!["beta alpha".into()],
+            nullspace_traces: Vec::new(),
+            token_weights: Vec::new(),
+            layers: Some(vec![1]),
+            ffn_columns: vec![(1, 0), (1, 2)],
+            top_k: 4,
+            rel_lam: 0.02,
+            save_protected_stats: None,
+            protected_stats_path: Some(stats_file.display().to_string()),
+        })
+        .unwrap();
+    assert!(rep_cached.loaded_from_cache);
+    assert_eq!(
+        rep_cached.protected_tokens_collected,
+        rep.protected_tokens_collected
+    );
+    assert!(
+        (rep_cached.groups["wart1"].top_heads[0].nullspace_snr
+            - rep.groups["wart1"].top_heads[0].nullspace_snr)
+            .abs()
+            < 1e-3,
+        "cached protected stats must match live head SNR"
+    );
+    assert!(
+        (rep_cached.groups["wart2"].requested_ffn_columns[0].protected_rms
+            - rep.groups["wart2"].requested_ffn_columns[0].protected_rms)
+            .abs()
+            < 1e-5,
+        "cached protected stats must match live FFN protected_rms"
+    );
 }
 
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
