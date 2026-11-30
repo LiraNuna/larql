@@ -158,7 +158,7 @@ impl Session {
         let (ops, overrides, cache_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
-        let state_fp = prefix_state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref(), layer);
+        let state_fp = prefix_state_fingerprint(plan, cache_key.as_ref(), soft_prompt.as_deref(), layer);
         let source = match &overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),

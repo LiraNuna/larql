@@ -1,10 +1,10 @@
 //! Extended batch op dispatch for `larql lql --prompts-jsonl` (keeps `lql_batch.rs` < 800 lines).
 
 use larql_lql::operations::{
-    DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget, FitSwigluNeuronOptions,
-    FitSwigluNeuronsOptions, FitSwigluTokenDelta, GreedyPromptSpec, LayerChaosOptions,
-    RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher,
-    SwigluNeuronSpec,
+    DiffOpenerTreeOptions, DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget,
+    FitSwigluNeuronOptions, FitSwigluNeuronsOptions, FitSwigluTokenDelta, GreedyPromptSpec,
+    LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem,
+    SeqKlTeacher, SwigluNeuronSpec,
 };
 use larql_lql::Session;
 use serde_json::Value;
@@ -19,6 +19,7 @@ pub(super) fn exec_advanced_probe(
 ) -> Option<Result<Value, String>> {
     match op {
         "diff_rollout" => Some(exec_diff_rollout(session, rec)),
+        "diff_opener_tree" => Some(exec_diff_opener_tree(session, rec)),
         "layer_chaos_profile" => Some(exec_layer_chaos(session, rec)),
         "scan_ffn_slots" => Some(exec_scan_ffn_slots(session, rec)),
         "fit_swiglu_neuron" => Some(exec_fit_swiglu(session, rec)),
@@ -145,6 +146,25 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
         ref_self_chaos: rec.ref_self_chaos.unwrap_or(false),
     };
     let rep = session.diff_rollout(&opts).map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn exec_diff_opener_tree(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let (prompts, _) = parse_greedy_prompts_and_stops(rec)?;
+    let d = DiffOpenerTreeOptions::default();
+    let opts = DiffOpenerTreeOptions {
+        prompts,
+        depth: rec.depth.unwrap_or(d.depth),
+        branch: rec.branch.unwrap_or(d.branch),
+        workers: rec.workers.unwrap_or(d.workers),
+        flag_prob: rec.flag_prob.unwrap_or(d.flag_prob),
+        flag_delta: rec.flag_delta.unwrap_or(d.flag_delta),
+        bad_patterns: rec.bad_patterns.clone().unwrap_or_default(),
+        sim_bf16: rec.sim_bf16,
+    };
+    let rep = session
+        .diff_opener_tree(&opts)
+        .map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
 }
 

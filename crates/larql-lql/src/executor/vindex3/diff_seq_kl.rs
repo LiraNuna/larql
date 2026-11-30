@@ -279,9 +279,10 @@ pub(super) fn diff_seq_kl_with_resolved(
             (false, "miss")
         };
 
-        let last_layer = runtime.plan().layers.len().saturating_sub(1);
+        let plan = runtime.plan();
+        let last_layer = plan.layers.len().saturating_sub(1);
         let cached_ckpt = dirty_layer.and_then(|rl| {
-            prepared_cache.get_prefix_layer_at_most(Some(&ref_state.key), None, &prompt_ids, rl)
+            prepared_cache.get_prefix_layer_at_most(plan, Some(&ref_state.key), None, &prompt_ids, rl)
         });
         let (ref_normed_opt, cand_resume_buf) = if ref_cached {
             (
@@ -294,7 +295,7 @@ pub(super) fn diff_seq_kl_with_resolved(
             let want_rl = cap_target
                 .filter(|&rl| cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < rl));
             let want_fp = want_rl.and_then(|rl| {
-                super::disk_cache::prefix_state_fingerprint(Some(&ref_state.key), None, rl)
+                super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, rl)
             });
             let warm = want_fp.as_deref().map(|fp| (prepared_cache, fp));
             let ref_prefix = (want_rl.is_none() && ref_res.is_none())
@@ -335,7 +336,7 @@ pub(super) fn diff_seq_kl_with_resolved(
             None
         };
         let cand_want_fp = cand_want_rl.and_then(|rl| {
-            super::disk_cache::prefix_state_fingerprint(Some(&ref_state.key), None, rl)
+            super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, rl)
         });
         let cand_warm = cand_want_fp.as_deref().map(|fp| (prepared_cache, fp));
         let cand_prefix = if cand_want_rl.is_none() && cand_resume_buf.is_none() {

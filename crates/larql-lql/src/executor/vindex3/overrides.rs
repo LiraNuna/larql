@@ -282,6 +282,16 @@ impl PreparedCache {
         arc
     }
 
+    pub(crate) fn get_disk_json<T: serde::de::DeserializeOwned>(&self, fp: &str, name: &str) -> Option<T> {
+        self.disk_cache.lock().ok()?.as_ref()?.get_json(fp, name)
+    }
+
+    pub(crate) fn put_disk_json<T: serde::Serialize>(&self, fp: &str, name: &str, val: &T) {
+        if let Ok(g) = self.disk_cache.lock() {
+            if let Some(dc) = g.as_ref() { dc.put_json(fp, name, val); }
+        }
+    }
+
     pub(crate) fn get_state_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
         let key = (state_fp.to_string(), prompt_ids.to_vec());
         if let Some(hit) = self
@@ -402,6 +412,7 @@ impl PreparedCache {
     /// before falling back to the full `state_fingerprint`.
     pub(crate) fn get_prefix_layer_at_most(
         &self,
+        plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
         weight_key: Option<&PreparedCacheKey>,
         soft_prompt: Option<&super::SoftPromptState>,
         prompt_ids: &[u32],
@@ -410,7 +421,7 @@ impl PreparedCache {
         if max_layer == 0 {
             return None;
         }
-        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(weight_key, soft_prompt, max_layer) {
+        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(plan, weight_key, soft_prompt, max_layer) {
             if let Some(hit) = self.get_state_layer_exact(&pfp, prompt_ids, max_layer) {
                 return Some((max_layer, hit));
             }
@@ -422,18 +433,17 @@ impl PreparedCache {
         self.get_state_layer_at_most(&full_fp, prompt_ids, max_layer)
     }
 
-    /// Persist a `layer_L` checkpoint under its prefix-exact `0..layer` fingerprint so all
-    /// overlays sharing identical `L00..(layer-1)` weights reuse it across processes.
     #[allow(dead_code)]
     pub(crate) fn put_prefix_layer(
         &self,
+        plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
         weight_key: Option<&PreparedCacheKey>,
         soft_prompt: Option<&super::SoftPromptState>,
         prompt_ids: Vec<u32>,
         layer: usize,
         ckpt: BaseLayerCheckpoint,
     ) {
-        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(weight_key, soft_prompt, layer) {
+        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(plan, weight_key, soft_prompt, layer) {
             self.put_state_layer(&pfp, prompt_ids, layer, ckpt);
         }
     }

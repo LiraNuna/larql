@@ -56,34 +56,22 @@ pub(crate) fn state_fingerprint(
     Some(hex_prefix(&h.finalize(), 12))
 }
 
-/// Extract the numeric transformer layer index from a tensor name
-/// (e.g. `model.layers.23.feed_forward.w2.weight` -> `Some(23)`).
-pub(crate) fn tensor_layer_index(name: &str) -> Option<usize> {
-    let rest = name
-        .split_once(".layers.")
-        .map(|(_, r)| r)
-        .or_else(|| name.strip_prefix("layers."))
-        .or_else(|| name.split_once(".h.").map(|(_, r)| r))
-        .or_else(|| name.split_once(".blocks.").map(|(_, r)| r))?;
-    let num = rest.split('.').next()?;
-    num.parse::<usize>().ok()
-}
-
 /// Prefix-exact cache fingerprint for `layer_L` input checkpoints (`0..layer`).
 ///
-/// The residual entering layer `layer` depends ONLY on embeddings, soft prompts, and layers
-/// `< layer`; any patched tensor belonging to layer `>= layer` cannot affect `layer_L`'s input.
-/// Excludes ONLY tensors whose layer index is unambiguously `>= layer` (fail-closed: any tensor
-/// without a parseable layer index is included).
+/// Uses `ComponentOpPlan` directly (100% model-agnostic, fail-closed): excludes ONLY tensors
+/// mapped to layer `>= layer` (including `final_norm` / `output`), while retaining all
+/// `< layer`, embedding, and unmapped tensors.
 pub(crate) fn prefix_state_fingerprint(
+    plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
     weight_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&SoftPromptState>,
     layer: usize,
 ) -> Option<String> {
     let wkey = weight_key?;
+    let tmap = super::ref_overlay::tensor_layer_map(plan);
     let mut kept: Vec<(&str, &str)> = Vec::new();
     for (name, sha) in wkey.patched_tensors() {
-        if tensor_layer_index(name).is_some_and(|tl| tl >= layer) {
+        if tmap.get(name.as_str()).is_some_and(|&tl| tl >= layer) {
             continue;
         }
         kept.push((name.as_str(), sha.as_str()));

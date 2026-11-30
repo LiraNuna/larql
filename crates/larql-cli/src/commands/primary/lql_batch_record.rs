@@ -280,6 +280,16 @@ pub(super) struct ProbeRecord {
     pub(super) focal_boost: Option<f64>,
     #[serde(default)]
     pub(super) top_neg_leaks_k: Option<usize>,
+    #[serde(default)]
+    pub(super) depth: Option<usize>,
+    #[serde(default)]
+    pub(super) branch: Option<usize>,
+    #[serde(default)]
+    pub(super) flag_prob: Option<f32>,
+    #[serde(default)]
+    pub(super) flag_delta: Option<f32>,
+    #[serde(default)]
+    pub(super) bad_patterns: Option<Vec<String>>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

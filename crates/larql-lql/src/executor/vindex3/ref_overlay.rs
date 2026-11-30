@@ -324,15 +324,9 @@ pub(crate) fn edited_layers_between(
     out
 }
 
-fn lowest_layer_touching(
-    plan: &ComponentOpPlan,
-    diff_tensors: &std::collections::BTreeSet<&str>,
-) -> Option<usize> {
-    if let Some(emb) = &plan.embedding {
-        if diff_tensors.contains(emb.table.tensor.as_str()) {
-            return Some(0);
-        }
-    }
+/// Build the exact model-agnostic `tensor_name -> min_layer_index` map from `ComponentOpPlan`
+/// (with `final_norm` / `output` mapped to `plan.layers.len()`).
+pub(crate) fn tensor_layer_map(plan: &ComponentOpPlan) -> BTreeMap<String, usize> {
     let mut tensor_layer: BTreeMap<String, usize> = BTreeMap::new();
     for planned in plan.planned_operands() {
         if let Some(l) = planned.layer {
@@ -382,22 +376,33 @@ fn lowest_layer_touching(
             _ => {}
         }
     }
+    let exit_l = plan.layers.len();
+    if let Some(n) = &plan.final_norm {
+        tensor_layer.entry(n.weight.tensor.clone()).or_insert(exit_l);
+    }
+    if let Some(o) = &plan.output {
+        tensor_layer.entry(o.projection.tensor.clone()).or_insert(exit_l);
+    }
+    if let Some(emb) = &plan.embedding {
+        tensor_layer.insert(emb.table.tensor.clone(), 0);
+    }
+    tensor_layer
+}
 
+fn lowest_layer_touching(
+    plan: &ComponentOpPlan,
+    diff_tensors: &std::collections::BTreeSet<&str>,
+) -> Option<usize> {
+    if let Some(emb) = &plan.embedding {
+        if diff_tensors.contains(emb.table.tensor.as_str()) {
+            return Some(0);
+        }
+    }
+    let tensor_layer = tensor_layer_map(plan);
     let mut min_layer: Option<usize> = None;
     for &t in diff_tensors {
         if let Some(&l) = tensor_layer.get(t) {
             min_layer = Some(min_layer.map_or(l, |cur| cur.min(l)));
-        } else if plan
-            .final_norm
-            .as_ref()
-            .is_some_and(|n| n.weight.tensor == t)
-            || plan
-                .output
-                .as_ref()
-                .is_some_and(|o| o.projection.tensor == t)
-        {
-            let exit_l = plan.layers.len();
-            min_layer = Some(min_layer.map_or(exit_l, |cur| cur.min(exit_l)));
         } else {
             // Unknown tensor outside mapped layers: fail closed at layer 0.
             return Some(0);

@@ -427,7 +427,7 @@ impl Session {
         let (orig_ops, orig_overrides, orig_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
-        let state_fp = prefix_state_fingerprint(orig_key.as_ref(), soft_prompt.as_deref(), layer);
+        let state_fp = prefix_state_fingerprint(plan, orig_key.as_ref(), soft_prompt.as_deref(), layer);
         let orig_source = match &orig_overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),
