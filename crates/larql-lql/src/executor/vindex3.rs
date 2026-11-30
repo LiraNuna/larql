@@ -33,6 +33,7 @@ mod export_safetensors;
 mod export_weight;
 mod generate;
 mod head_mask;
+mod layer_chaos;
 mod live;
 mod logit_diff;
 mod logit_diff_multi;
@@ -75,6 +76,7 @@ pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta,
 pub use generate::{GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken};
 pub use export_weight::WeightRead;
 pub use head_mask::{HeadMaskEntry, HeadMaskProbe, SuggestHeadMaskReport};
+pub use layer_chaos::{LayerChaosEntry, LayerChaosOptions, LayerChaosReport};
 pub(crate) use live::{live_weight_lines, nothing_in_effect_line};
 pub use logit_diff::{DiffLogitDiffReport, LogitDiffReport};
 pub use logit_diff_multi::{

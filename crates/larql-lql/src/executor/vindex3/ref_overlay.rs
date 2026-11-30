@@ -279,6 +279,51 @@ pub(crate) fn first_dirty_layer_between(
     lowest_layer_touching(plan, &diff_tensors).filter(|&l| l > 0)
 }
 
+/// Return the exact sorted set of layer indices whose weights differ between Candidate and Reference.
+pub(crate) fn edited_layers_between(
+    plan: &ComponentOpPlan,
+    cand_key: Option<&PreparedCacheKey>,
+    ref_state: &DiffRefState,
+) -> std::collections::BTreeSet<usize> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(ck) = cand_key else {
+        return out;
+    };
+    let cand_map: BTreeMap<&str, &str> = ck
+        .patched_tensors()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    let ref_map: BTreeMap<&str, &str> = ref_state
+        .key
+        .patched_tensors()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    let mut diff_tensors: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (&name, &sha) in &cand_map {
+        if ref_map.get(name).copied() != Some(sha) {
+            diff_tensors.insert(name);
+        }
+    }
+    for (&name, &sha) in &ref_map {
+        if cand_map.get(name).copied() != Some(sha) {
+            diff_tensors.insert(name);
+        }
+    }
+    if diff_tensors.is_empty() {
+        return out;
+    }
+    for planned in plan.planned_operands() {
+        if let Some(l) = planned.layer {
+            if diff_tensors.contains(planned.operand.tensor.as_str()) {
+                out.insert(l);
+            }
+        }
+    }
+    out
+}
+
 fn lowest_layer_touching(
     plan: &ComponentOpPlan,
     diff_tensors: &std::collections::BTreeSet<&str>,

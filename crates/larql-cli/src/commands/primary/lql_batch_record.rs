@@ -196,6 +196,14 @@ pub(super) struct ProbeRecord {
     pub(super) closure_token: Option<String>,
     #[serde(default)]
     pub(super) include_text: Option<bool>,
+    #[serde(default)]
+    pub(super) start_layer: Option<usize>,
+    #[serde(default)]
+    pub(super) end_layer: Option<usize>,
+    #[serde(default)]
+    pub(super) include_logit_kl: Option<bool>,
+    #[serde(default)]
+    pub(super) max_logit_positions: Option<usize>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

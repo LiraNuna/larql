@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::{DiffRolloutOptions, GreedyPromptSpec, SeqKlTeacher};
+use larql_lql::operations::{
+    DiffRolloutOptions, GreedyPromptSpec, LayerChaosOptions, SeqKlTeacher,
+};
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
 use larql_vindex::format::vindex3::fixtures::{lcg_values, norm_values, ShardBuilder};
@@ -369,4 +371,40 @@ fn diff_rollout_detects_first_flip_closure_drift_and_persists_ref_cache() {
         }
         assert!(it.mean_closure_drift.is_some());
     }
+}
+
+#[test]
+fn layer_chaos_profile_tracks_downstream_shortconv_amplification_and_logit_kl() {
+    let fx = build_hybrid_fixture();
+    let mut s = open_session(&fx.container, None);
+    s.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.cand_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+
+    // Edit is on L1 (`sliding_attention`), followed by L2 (`conv` / ShortConv) and L3 (`full_attention`).
+    let rep = s
+        .layer_chaos_profile(&LayerChaosOptions {
+            prompt: "[1] [2] [3] [4] [5] [6] [7] [8]".into(),
+            start_layer: Some(0),
+            end_layer: Some(3),
+            start_pos: None,
+            end_pos: None,
+            include_logit_kl: true,
+            max_logit_positions: 8,
+        })
+        .unwrap();
+
+    assert_eq!(rep.first_dirty_layer, Some(1));
+    assert_eq!(rep.edited_layers, vec![1]);
+    assert_eq!(rep.downstream_recurrent_layers_crossed, 1); // L2 is ShortConv!
+    assert_eq!(rep.layers.len(), 4);
+    assert!(rep.layers[0].rel_hidden_delta_mean < 1e-12); // L0 identical
+    assert_eq!(rep.first_nonzero_delta_layer, Some(1));
+    assert!(rep.layers[1].is_edited && rep.layers[1].rel_hidden_delta_mean > 0.0);
+    assert!(rep.layers[2].is_recurrent && rep.layers[2].layer_type == "conv");
+    assert!(rep.layers[2].amplification_ratio.is_some());
+    assert!(rep.layers[3].logit_kl_mean.unwrap_or(0.0) > 1e-6);
+    assert!(rep.final_logit_kl_mean.unwrap_or(0.0) > 1e-6);
 }
