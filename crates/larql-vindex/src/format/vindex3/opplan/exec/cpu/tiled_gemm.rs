@@ -242,86 +242,89 @@ mod x86 {
         s0
     }
 
+    /// 4 weight rows × 3 packed tokens in 12 YMM accumulators + 3 x-vectors + 1 weight register
+    /// (zero register spills on AVX2, 100% bit-identical to `bf16_row_1tok_avx2`).
     #[inline(always)]
-    unsafe fn bf16_row_4tok_avx2(
-        wp: *const u16,
-        xps: [*const f32; 4],
+    unsafe fn bf16_4row_3tok_avx2(
+        wps: [*const u16; 4],
+        px: *const f32,
+        xps: [*const f32; 3],
         in_dim: usize,
-        dst: *mut f32,
+        out_base: *mut f32,
+        n_stride: usize,
     ) {
-        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut a2, mut a3) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a00, mut a01, mut a02) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a10, mut a11, mut a12) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a20, mut a21, mut a22) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a30, mut a31, mut a32) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
         let mut k = 0usize;
+        let mut pk = 0usize;
         while k + 8 <= in_dim {
-            let wv = load_bf16_x8(wp.add(k));
-            a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[0].add(k)), a0);
-            a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[1].add(k)), a1);
-            a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[2].add(k)), a2);
-            a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[3].add(k)), a3);
+            let x0 = _mm256_loadu_ps(px.add(pk));
+            let x1 = _mm256_loadu_ps(px.add(pk + 8));
+            let x2 = _mm256_loadu_ps(px.add(pk + 16));
+            let w0 = load_bf16_x8(wps[0].add(k));
+            a00 = _mm256_fmadd_ps(w0, x0, a00);
+            a01 = _mm256_fmadd_ps(w0, x1, a01);
+            a02 = _mm256_fmadd_ps(w0, x2, a02);
+            let w1 = load_bf16_x8(wps[1].add(k));
+            a10 = _mm256_fmadd_ps(w1, x0, a10);
+            a11 = _mm256_fmadd_ps(w1, x1, a11);
+            a12 = _mm256_fmadd_ps(w1, x2, a12);
+            let w2 = load_bf16_x8(wps[2].add(k));
+            a20 = _mm256_fmadd_ps(w2, x0, a20);
+            a21 = _mm256_fmadd_ps(w2, x1, a21);
+            a22 = _mm256_fmadd_ps(w2, x2, a22);
+            let w3 = load_bf16_x8(wps[3].add(k));
+            a30 = _mm256_fmadd_ps(w3, x0, a30);
+            a31 = _mm256_fmadd_ps(w3, x1, a31);
+            a32 = _mm256_fmadd_ps(w3, x2, a32);
             k += 8;
+            pk += 24;
         }
         let mut s = [
-            hsum256_ps(a0),
-            hsum256_ps(a1),
-            hsum256_ps(a2),
-            hsum256_ps(a3),
+            [hsum256_ps(a00), hsum256_ps(a01), hsum256_ps(a02)],
+            [hsum256_ps(a10), hsum256_ps(a11), hsum256_ps(a12)],
+            [hsum256_ps(a20), hsum256_ps(a21), hsum256_ps(a22)],
+            [hsum256_ps(a30), hsum256_ps(a31), hsum256_ps(a32)],
         ];
         while k < in_dim {
-            let wf = f32::from_bits((*wp.add(k) as u32) << 16);
-            for j in 0..4 {
-                s[j] += wf * *xps[j].add(k);
+            let (x0, x1, x2) = (*xps[0].add(k), *xps[1].add(k), *xps[2].add(k));
+            for i in 0..4 {
+                let wf = f32::from_bits((*wps[i].add(k) as u32) << 16);
+                s[i][0] += wf * x0;
+                s[i][1] += wf * x1;
+                s[i][2] += wf * x2;
             }
             k += 1;
         }
-        for (j, &v) in s.iter().enumerate() {
-            *dst.add(j) = v;
+        for (i, row) in s.iter().enumerate() {
+            let dst = out_base.add(i * n_stride);
+            (*dst, *dst.add(1), *dst.add(2)) = (row[0], row[1], row[2]);
         }
     }
 
     #[inline(always)]
-    unsafe fn bf16_row_8tok_avx2(
-        wp: *const u16,
-        xps: [*const f32; 8],
-        in_dim: usize,
-        dst: *mut f32,
-    ) {
-        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut a2, mut a3) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut a4, mut a5) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut a6, mut a7) = (_mm256_setzero_ps(), _mm256_setzero_ps());
-        let mut k = 0usize;
+    unsafe fn bf16_1row_3tok_avx2(wp: *const u16, px: *const f32, xps: [*const f32; 3], in_dim: usize, dst: *mut f32) {
+        let (mut a0, mut a1, mut a2) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut k, mut pk) = (0usize, 0usize);
         while k + 8 <= in_dim {
             let wv = load_bf16_x8(wp.add(k));
-            a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[0].add(k)), a0);
-            a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[1].add(k)), a1);
-            a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[2].add(k)), a2);
-            a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[3].add(k)), a3);
-            a4 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[4].add(k)), a4);
-            a5 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[5].add(k)), a5);
-            a6 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[6].add(k)), a6);
-            a7 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xps[7].add(k)), a7);
+            a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(px.add(pk)), a0);
+            a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(px.add(pk + 8)), a1);
+            a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(px.add(pk + 16)), a2);
             k += 8;
+            pk += 24;
         }
-        let mut s = [
-            hsum256_ps(a0),
-            hsum256_ps(a1),
-            hsum256_ps(a2),
-            hsum256_ps(a3),
-            hsum256_ps(a4),
-            hsum256_ps(a5),
-            hsum256_ps(a6),
-            hsum256_ps(a7),
-        ];
+        let mut s = [hsum256_ps(a0), hsum256_ps(a1), hsum256_ps(a2)];
         while k < in_dim {
             let wf = f32::from_bits((*wp.add(k) as u32) << 16);
-            for j in 0..8 {
+            for j in 0..3 {
                 s[j] += wf * *xps[j].add(k);
             }
             k += 1;
         }
-        for (j, &v) in s.iter().enumerate() {
-            *dst.add(j) = v;
-        }
+        (*dst, *dst.add(1), *dst.add(2)) = (s[0], s[1], s[2]);
     }
 
     #[target_feature(enable = "avx2,fma")]
@@ -333,37 +336,68 @@ mod x86 {
     ) {
         let rows = out.len() / n;
         let in_dim = xs[0].len();
+        if n == 1 {
+            bf16_project_rows_avx2(w, xs[0], out);
+            return;
+        }
         let xptrs: Vec<*const f32> = xs.iter().take(n).map(|x| x.as_ptr()).collect();
-        for r0 in (0..rows).step_by(ROW_TILE) {
-            let r_end = (r0 + ROW_TILE).min(rows);
-            for t0 in (0..n).step_by(TOK_TILE) {
-                let t_end = (t0 + TOK_TILE).min(n);
-                for r in r0..r_end {
-                    let wp = w.as_ptr().add(r * in_dim);
-                    let row_out = out.as_mut_ptr().add(r * n);
-                    let mut t = t0;
-                    while t + 8 <= t_end {
-                        let ptrs = [
-                            xptrs[t],
-                            xptrs[t + 1],
-                            xptrs[t + 2],
-                            xptrs[t + 3],
-                            xptrs[t + 4],
-                            xptrs[t + 5],
-                            xptrs[t + 6],
-                            xptrs[t + 7],
+        let k_vec = in_dim & !7usize;
+        const TOK_BLOCK: usize = 96; // multiple of 3; packs into L2/L3 while keeping each 3-tok panel in L1d
+        let mut packed = vec![0.0f32; (TOK_BLOCK / 3) * 3 * k_vec];
+
+        for t0 in (0..n).step_by(TOK_BLOCK) {
+            let t_end = (t0 + TOK_BLOCK).min(n);
+            let n_triples = (t_end - t0) / 3;
+            let triple_stride = 3 * k_vec;
+            // Pack each 3-token group into sequential `[k_vec/8][3][8]` layout ONCE across all row tiles.
+            for g in 0..n_triples {
+                let p0 = xptrs[t0 + g * 3];
+                let p1 = xptrs[t0 + g * 3 + 1];
+                let p2 = xptrs[t0 + g * 3 + 2];
+                let dst_base = packed.as_mut_ptr().add(g * triple_stride);
+                let (mut k, mut pk) = (0usize, 0usize);
+                while k < k_vec {
+                    _mm256_storeu_ps(dst_base.add(pk), _mm256_loadu_ps(p0.add(k)));
+                    _mm256_storeu_ps(dst_base.add(pk + 8), _mm256_loadu_ps(p1.add(k)));
+                    _mm256_storeu_ps(dst_base.add(pk + 16), _mm256_loadu_ps(p2.add(k)));
+                    k += 8;
+                    pk += 24;
+                }
+            }
+            let t_rem_start = t0 + n_triples * 3;
+            for r0 in (0..rows).step_by(ROW_TILE) {
+                let r_end = (r0 + ROW_TILE).min(rows);
+                for g in 0..n_triples {
+                    let t = t0 + g * 3;
+                    let px = packed.as_ptr().add(g * triple_stride);
+                    let ptrs = [xptrs[t], xptrs[t + 1], xptrs[t + 2]];
+                    let mut r = r0;
+                    while r + 4 <= r_end {
+                        let wps = [
+                            w.as_ptr().add(r * in_dim),
+                            w.as_ptr().add((r + 1) * in_dim),
+                            w.as_ptr().add((r + 2) * in_dim),
+                            w.as_ptr().add((r + 3) * in_dim),
                         ];
-                        bf16_row_8tok_avx2(wp, ptrs, in_dim, row_out.add(t));
-                        t += 8;
+                        bf16_4row_3tok_avx2(wps, px, ptrs, in_dim, out.as_mut_ptr().add(r * n + t), n);
+                        r += 4;
                     }
-                    while t + 4 <= t_end {
-                        let ptrs = [xptrs[t], xptrs[t + 1], xptrs[t + 2], xptrs[t + 3]];
-                        bf16_row_4tok_avx2(wp, ptrs, in_dim, row_out.add(t));
-                        t += 4;
+                    while r < r_end {
+                        bf16_1row_3tok_avx2(
+                            w.as_ptr().add(r * in_dim),
+                            px,
+                            ptrs,
+                            in_dim,
+                            out.as_mut_ptr().add(r * n + t),
+                        );
+                        r += 1;
                     }
-                    while t < t_end {
-                        *row_out.add(t) = bf16_row_1tok_avx2(wp, xptrs[t], in_dim);
-                        t += 1;
+                }
+                for (off, &xp) in xptrs[t_rem_start..t_end].iter().enumerate() {
+                    let t = t_rem_start + off;
+                    for r in r0..r_end {
+                        *out.as_mut_ptr().add(r * n + t) =
+                            bf16_row_1tok_avx2(w.as_ptr().add(r * in_dim), xp, in_dim);
                     }
                 }
             }

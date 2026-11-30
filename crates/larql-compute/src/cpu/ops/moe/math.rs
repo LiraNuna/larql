@@ -123,6 +123,53 @@ pub(super) fn matmul_vec_into(
     w_view.dot(&x_view).assign_to(dst);
 }
 
+/// Batched GEMM `out[r * n + t] = sum_k W[r, k] * xs[t][k]` (position-minor `[out_rows, n]`).
+///
+/// Packs `xs` into a single contiguous `[in_cols, n]` matrix and executes ONE BLAS `sgemm`
+/// instead of `n` separate `sgemv` calls, eliminating `O(n)` BLAS thread barriers and redundant
+/// weight reads during prefill.
+pub fn matmul_mat_pos_minor(
+    xs: &[&[f32]],
+    w: &[f32],
+    out_rows: usize,
+    in_cols: usize,
+    out: &mut [f32],
+) {
+    let n = xs.len();
+    debug_assert_eq!(w.len(), out_rows * in_cols);
+    debug_assert_eq!(out.len(), out_rows * n);
+    if out_rows == 0 || n == 0 {
+        return;
+    }
+    if in_cols == 0 {
+        out.fill(0.0);
+        return;
+    }
+    if n == 1 {
+        matmul_vec_into(out, xs[0], w, out_rows, in_cols);
+        return;
+    }
+    let mut x_t = vec![0.0f32; in_cols * n];
+    for (t, x) in xs.iter().enumerate() {
+        debug_assert_eq!(x.len(), in_cols);
+        for (k, &v) in x.iter().enumerate() {
+            x_t[k * n + t] = v;
+        }
+    }
+    let w_view = ndarray::ArrayView2::from_shape((out_rows, in_cols), w)
+        .expect("matmul_mat_pos_minor: weight shape mismatch");
+    let x_view = ndarray::ArrayView2::from_shape((in_cols, n), &x_t)
+        .expect("matmul_mat_pos_minor: input shape mismatch");
+    let prod = w_view.dot(&x_view);
+    if let Some(slice) = prod.as_slice() {
+        out.copy_from_slice(slice);
+    } else {
+        for (dst, &src) in out.iter_mut().zip(prod.iter()) {
+            *dst = src;
+        }
+    }
+}
+
 /// Softmax in-place.
 /// Public for the same reason as [`matmul_vec`]: the router's numerical
 /// recipe is scoring *and* its softmax, and reproducing one while

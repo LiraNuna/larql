@@ -79,6 +79,21 @@ impl CpuExecutor {
         self.workers
     }
 
+    pub(super) fn parallel_chunks_mut<T: Send>(
+        &self,
+        slice: &mut [T],
+        chunk_len: usize,
+        f: impl Fn(usize, &mut [T]) + Sync + Send,
+    ) {
+        self.pool.install(|| {
+            use rayon::prelude::*;
+            slice
+                .par_chunks_mut(chunk_len)
+                .enumerate()
+                .for_each(|(i, chunk)| f(i, chunk));
+        });
+    }
+
     /// Run `items.len()` INDEPENDENT jobs across this executor's SAME
     /// persistent pool — task-level fan-out, not the row-partitioning
     /// `project` does within one projection.
@@ -308,7 +323,10 @@ impl CpuExecutor {
         let workers = if caller_owns_the_machine() {
             1
         } else {
-            self.workers_for(kernel.parallelism(), weight.bytes())
+            self.workers_for(
+                kernel.parallelism(),
+                weight.bytes().saturating_mul(n.min(64)),
+            )
         };
         // The ledger must charge what was actually READ. A stationary
         // kernel streams the matrix once for all `n`; the looping default
@@ -357,9 +375,19 @@ impl CpuExecutor {
                 },
             );
         }
-        (0..n)
-            .map(|p| (0..out_dim).map(|r| flat[r * n + p]).collect())
-            .collect()
+        if workers > 1 && out_dim * n >= 262_144 && !caller_owns_the_machine() {
+            self.pool.install(|| {
+                use rayon::prelude::*;
+                (0..n)
+                    .into_par_iter()
+                    .map(|p| (0..out_dim).map(|r| flat[r * n + p]).collect())
+                    .collect()
+            })
+        } else {
+            (0..n)
+                .map(|p| (0..out_dim).map(|r| flat[r * n + p]).collect())
+                .collect()
+        }
     }
 }
 
