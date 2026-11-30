@@ -56,6 +56,7 @@ mod patch_unit;
 mod prefix_cache;
 mod project_out;
 mod ref_overlay;
+mod scale_overlay;
 mod scan_ffn_slots;
 mod session;
 mod soft_prompt;
@@ -102,6 +103,7 @@ pub use nullspace_snr::{
 pub use overlay_ops::{BlendComponent, OverlayTargetSpec};
 pub(crate) use overrides::*;
 pub use project_out::ProjectOutSummary;
+pub use scale_overlay::{ScaleOverlayOptions, ScaleOverlayReport};
 pub use scan_ffn_slots::{FfnSlotScanEntry, ScanFfnSlotsOptions, ScanFfnSlotsReport};
 pub(crate) use session::*;
 pub use soft_prompt::{SoftPromptState, SoftPromptSummary};

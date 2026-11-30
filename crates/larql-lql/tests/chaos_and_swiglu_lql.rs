@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
     DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, GreedyPromptSpec,
-    LayerChaosOptions, NullspaceTraceSpec, RolloutStartSpec, ScanFfnSlotsOptions, SeqKlTeacher,
+    LayerChaosOptions, NullspaceTraceSpec, RolloutStartSpec, ScaleOverlayOptions,
+    ScanFfnSlotsOptions, SeqKlTeacher,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -620,4 +621,63 @@ fn diff_rollout_anchor_slicing_and_sim_bf16_fragility_work() {
         ch_bf16.layers[0].rel_hidden_delta_mean
     );
     assert!(ch_bf16.final_rel_hidden_delta_mean > 0.0);
+}
+
+#[test]
+fn scale_overlay_sweeps_alpha_relative_to_ref_in_ram_with_zero_disk_io() {
+    let fx = build_hybrid_fixture();
+    let mut s = open_session(&fx.container, None);
+    s.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.cand_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    s.snapshot_overlay("cand_full").unwrap();
+
+    let prompt = "[1] [2] [3] [4] [5] [6]";
+    let kl_full = s
+        .diff_seq_kl(prompt, None, None, SeqKlTeacher::Reference, 3, 3, 2, false)
+        .unwrap();
+
+    // Scale to alpha = 0.0 relative to Ref -> must match Ref with exact 0.0 KL!
+    let r0 = s
+        .scale_overlay(&ScaleOverlayOptions {
+            scale: 0.0,
+            relative_to_ref: true,
+            source_snapshot: Some("cand_full".into()),
+            ..ScaleOverlayOptions::default()
+        })
+        .unwrap();
+    assert!(r0.relative_to_ref);
+    let kl_zero = s
+        .diff_seq_kl(prompt, None, None, SeqKlTeacher::Reference, 3, 3, 2, false)
+        .unwrap();
+    assert!(kl_zero.ref_cached);
+    assert!(
+        kl_zero.mean_kl < 1e-7,
+        "alpha=0.0 relative to Ref must give 0 KL, got {}",
+        kl_zero.mean_kl
+    );
+
+    // Scale to alpha = 0.5 relative to Ref -> strictly intermediate KL between 0 and full!
+    let r_half = s
+        .scale_overlay(&ScaleOverlayOptions {
+            scale: 0.5,
+            layers: Some(vec![1]),
+            relative_to_ref: true,
+            source_snapshot: Some("cand_full".into()),
+            ..ScaleOverlayOptions::default()
+        })
+        .unwrap();
+    assert_eq!(r_half.tensors_scaled, 1);
+    let kl_half = s
+        .diff_seq_kl(prompt, None, None, SeqKlTeacher::Reference, 3, 3, 2, false)
+        .unwrap();
+    assert!(kl_half.ref_cached);
+    assert!(
+        kl_half.mean_kl > 1e-6 && kl_half.mean_kl < kl_full.mean_kl,
+        "expected 0 < kl_half ({}) < kl_full ({})",
+        kl_half.mean_kl,
+        kl_full.mean_kl
+    );
 }

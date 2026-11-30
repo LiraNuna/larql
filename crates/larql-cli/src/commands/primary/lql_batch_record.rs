@@ -252,6 +252,12 @@ pub(super) struct ProbeRecord {
     pub(super) sim_bf16: Option<bool>,
     #[serde(default)]
     pub(super) sim_bf16_ref: Option<bool>,
+    #[serde(default)]
+    pub(super) layer_scales: Option<std::collections::BTreeMap<String, f64>>,
+    #[serde(default)]
+    pub(super) relative_to_ref: Option<bool>,
+    #[serde(default, alias = "from_snapshot")]
+    pub(super) source_snapshot: Option<String>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

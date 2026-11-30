@@ -2,12 +2,12 @@
 
 use larql_lql::operations::{
     DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, LayerChaosOptions,
-    RolloutStartSpec, ScanFfnSlotsOptions,
+    RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions,
 };
 use larql_lql::Session;
 use serde_json::Value;
 
-use super::lql_batch_parse::{parse_nullspace_traces, parse_target};
+use super::lql_batch_parse::{parse_nullspace_traces, parse_optional_layer_vec, parse_target};
 use super::lql_batch_record::{parse_greedy_prompts_and_stops, ProbeRecord};
 
 pub(super) fn exec_advanced_probe(
@@ -20,6 +20,7 @@ pub(super) fn exec_advanced_probe(
         "layer_chaos_profile" => Some(exec_layer_chaos(session, rec)),
         "scan_ffn_slots" => Some(exec_scan_ffn_slots(session, rec)),
         "fit_swiglu_neuron" => Some(exec_fit_swiglu(session, rec)),
+        "scale_overlay" | "scale_ref_delta" => Some(exec_scale_overlay(session, rec)),
         _ => None,
     }
 }
@@ -211,4 +212,29 @@ fn parse_token_deltas(raw: Option<&Value>) -> Result<Vec<FitSwigluTokenDelta>, S
         }
         _ => Err("`token_deltas` must be a JSON object `{tok: delta}` or array".to_string()),
     }
+}
+
+fn exec_scale_overlay(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let mut layer_scales = std::collections::BTreeMap::new();
+    if let Some(ref raw_map) = rec.layer_scales {
+        for (k, &v) in raw_map {
+            let l = k
+                .trim_start_matches('L')
+                .trim_start_matches('l')
+                .parse::<usize>()
+                .map_err(|_| format!("invalid layer key `{k}` in `layer_scales`"))?;
+            layer_scales.insert(l, v);
+        }
+    }
+    let scale = rec.scale.or(rec.weight).unwrap_or(1.0);
+    let layers = parse_optional_layer_vec(rec.layers.as_ref())?;
+    let opts = ScaleOverlayOptions {
+        scale,
+        layers,
+        layer_scales,
+        relative_to_ref: rec.relative_to_ref.unwrap_or(true),
+        source_snapshot: rec.source_snapshot.clone(),
+    };
+    let rep = session.scale_overlay(&opts).map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
 }
