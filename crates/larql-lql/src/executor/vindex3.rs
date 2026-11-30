@@ -23,6 +23,7 @@ mod capture;
 mod causal_sweep;
 mod diff_attn;
 mod diff_rollout;
+mod diff_rollout_exec;
 mod diff_seq_kl;
 mod diff_seq_kl_batch;
 mod diff_seq_kl_math;

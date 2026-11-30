@@ -29,6 +29,59 @@ pub(super) fn exec_advanced_probe(
     }
 }
 
+fn parse_anchor_spec_value(v: &Value) -> Result<RolloutStartSpec, String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if let Ok(at) = trimmed.parse::<isize>() {
+            return Ok(RolloutStartSpec {
+                start_at: Some(at),
+                start_anchor: None,
+                anchor_offset_tokens: 0,
+            });
+        }
+        if let Some((head, tail)) = trimmed.rsplit_once(':') {
+            if let Ok(off) = tail.trim().parse::<isize>() {
+                let hl = head.trim();
+                if hl.eq_ignore_ascii_case("pos") || hl.eq_ignore_ascii_case("at") {
+                    return Ok(RolloutStartSpec {
+                        start_at: Some(off),
+                        start_anchor: None,
+                        anchor_offset_tokens: 0,
+                    });
+                }
+                if hl.eq_ignore_ascii_case("end") {
+                    return Ok(RolloutStartSpec {
+                        start_at: Some(if off > 0 { -off } else { off }),
+                        start_anchor: None,
+                        anchor_offset_tokens: 0,
+                    });
+                }
+                return Ok(RolloutStartSpec {
+                    start_at: None,
+                    start_anchor: Some(head.to_string()),
+                    anchor_offset_tokens: off,
+                });
+            }
+        }
+        return Ok(RolloutStartSpec {
+            start_at: None,
+            start_anchor: Some(trimmed.to_string()),
+            anchor_offset_tokens: 0,
+        });
+    }
+    if let Some(obj) = v.as_object() {
+        return Ok(RolloutStartSpec {
+            start_at: obj.get("start_at").and_then(Value::as_i64).map(|x| x as isize),
+            start_anchor: obj.get("start_anchor").and_then(Value::as_str).map(str::to_string),
+            anchor_offset_tokens: obj
+                .get("anchor_offset_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0) as isize,
+        });
+    }
+    Err("anchor spec must be string (e.g. \"</think>:-12\") or object".to_string())
+}
+
 fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
     let (prompts, stop_tokens) = parse_greedy_prompts_and_stops(rec)?;
     let prompt_starts: Vec<Option<RolloutStartSpec>> = rec
@@ -63,6 +116,13 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
             anchor_offset_tokens: rec.anchor_offset_tokens.unwrap_or(0),
         }
     });
+    let anchors: Vec<RolloutStartSpec> = match rec.anchors.as_deref() {
+        Some(arr) => arr
+            .iter()
+            .map(parse_anchor_spec_value)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
     let closure_token = match rec.closure_token.as_deref() {
         Some("") => None,
         Some(s) => Some(s.to_string()),
@@ -72,6 +132,7 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
         prompts,
         prompt_starts,
         default_start,
+        anchors,
         max_new_tokens: rec.max_tokens.unwrap_or(64) as usize,
         stop_tokens,
         borderline_margin: rec.borderline_margin.unwrap_or(0.3),
@@ -80,6 +141,8 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
         include_text: rec.include_text.unwrap_or(true),
         sim_bf16: rec.sim_bf16,
         sim_bf16_ref: rec.sim_bf16_ref.unwrap_or(false),
+        workers: rec.workers.unwrap_or(1),
+        ref_self_chaos: rec.ref_self_chaos.unwrap_or(false),
     };
     let rep = session.diff_rollout(&opts).map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())

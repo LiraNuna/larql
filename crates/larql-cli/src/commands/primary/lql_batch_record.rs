@@ -247,6 +247,10 @@ pub(super) struct ProbeRecord {
     #[serde(default)]
     pub(super) anchor_offset_tokens: Option<isize>,
     #[serde(default)]
+    pub(super) anchors: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) ref_self_chaos: Option<bool>,
+    #[serde(default)]
     pub(super) low_margin_threshold: Option<f32>,
     #[serde(default)]
     pub(super) sim_bf16: Option<bool>,
