@@ -1490,7 +1490,9 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         dry_run: false,
         nullspace_traces: Vec::new(),
         nullspace_rel_lam: 0.02,
+        nullspace_block_diagonal: false,
         projector_path: None,
+        save_projector_path: None,
     };
 
     let rep = sess.solve_head_delta(&targets, &protected, &opts).unwrap();
@@ -1618,7 +1620,9 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
         dry_run: false,
         nullspace_traces: vec!["beta alpha".into()],
         nullspace_rel_lam: 1e-3,
+        nullspace_block_diagonal: false,
         projector_path: None,
+        save_projector_path: None,
     };
     let rep = sess.solve_head_delta(&targets, &[], &ns_opts).unwrap();
     assert!(rep.applied);
@@ -1738,7 +1742,9 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         dry_run: false,
         nullspace_traces: Vec::new(),
         nullspace_rel_lam: 0.02,
+        nullspace_block_diagonal: false,
         projector_path: None,
+        save_projector_path: None,
     };
 
     let rep = sess.solve_head_delta(&targets, &protected, &w2_opts).unwrap();
@@ -1782,7 +1788,9 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         dry_run: false,
         nullspace_traces: vec!["beta alpha".into()],
         nullspace_rel_lam: 1e-3,
+        nullspace_block_diagonal: false,
         projector_path: None,
+        save_projector_path: None,
     };
     let rep_joint = sess.solve_head_delta(&targets, &[], &joint_opts).unwrap();
     assert!(rep_joint.applied);
@@ -1864,11 +1872,14 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
         dry_run: false,
         nullspace_traces: Vec::new(),
         nullspace_rel_lam: 0.02,
+        nullspace_block_diagonal: false,
         projector_path: None,
+        save_projector_path: None,
     };
 
     let rep = sess.solve_head_delta(&targets, &[], &opts).unwrap();
     assert!(rep.applied);
+    assert_eq!(rep.unique_prompts_observed, 1, "2 probes sharing 1 prompt must dedup to 1 forward");
     assert!(rep.targets.iter().all(|t| t.satisfied));
     assert!(
         rep.max_target_residual < 0.01,
@@ -1884,6 +1895,41 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
     assert_eq!(
         rep.targets[1].residual, 0.0,
         "overshooting inequality TGT_SLACK must report 0.0 violation"
+    );
+
+    // Also test block-diagonal per-head nullspace projector + `save_projector_path` -> reload!
+    sess.execute(&parse("OVERLAY CLEAR;").unwrap()).unwrap();
+    let saved_proj = _dir.path().join("block_diag_proj.safetensors");
+    let bd_opts = SolveHeadDeltaOptions {
+        nullspace_traces: vec!["beta alpha".into()],
+        nullspace_rel_lam: 1e-3,
+        nullspace_block_diagonal: true,
+        save_projector_path: Some(saved_proj.display().to_string()),
+        ..opts.clone()
+    };
+    let rep_bd = sess.solve_head_delta(&targets, &[], &bd_opts).unwrap();
+    assert!(rep_bd.applied);
+    assert!(rep_bd.saved_projector_path.is_some());
+    assert!(saved_proj.is_file());
+    assert!(rep_bd.max_target_residual < 0.01);
+
+    // Reload saved per-head block-diagonal projector in a fresh sweep (0 trace forwards!)
+    sess.execute(&parse("OVERLAY CLEAR;").unwrap()).unwrap();
+    let reload_opts = SolveHeadDeltaOptions {
+        nullspace_traces: Vec::new(),
+        nullspace_block_diagonal: true,
+        projector_path: Some(saved_proj.display().to_string()),
+        save_projector_path: None,
+        ..opts
+    };
+    let rep_reload = sess.solve_head_delta(&targets, &[], &reload_opts).unwrap();
+    assert!(rep_reload.applied);
+    assert!(rep_reload.nullspace_active);
+    assert!(
+        (rep_reload.targets[0].after - rep_bd.targets[0].after).abs() < 1e-3,
+        "reloaded block-diagonal projector must match live solve: {} vs {}",
+        rep_reload.targets[0].after,
+        rep_bd.targets[0].after
     );
 }
 

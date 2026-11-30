@@ -468,7 +468,12 @@ fn exec_probe(
                 dry_run: rec.dry_run.unwrap_or(false),
                 nullspace_traces,
                 nullspace_rel_lam: rec.nullspace_rel_lam.or(rec.rel_lam).unwrap_or(0.02),
+                nullspace_block_diagonal: rec.nullspace_block_diagonal.unwrap_or(false),
                 projector_path: rec.projector_path.clone(),
+                save_projector_path: rec
+                    .save_projector_path
+                    .clone()
+                    .or_else(|| rec.projector_out.clone()),
             };
             let report = session
                 .solve_head_delta(&targets, &protected, &opts)

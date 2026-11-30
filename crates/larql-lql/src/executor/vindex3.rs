@@ -52,6 +52,7 @@ mod soft_prompt;
 mod solve_head_delta;
 mod solve_head_math;
 mod solve_head_nullspace;
+mod solve_head_qp;
 mod superposition_audit;
 mod tensors;
 mod weights;

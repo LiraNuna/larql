@@ -24,10 +24,11 @@ use larql_vindex::format::vindex3::opplan::LayerFfn;
 use serde::Serialize;
 
 use super::solve_head_math::{
-    assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes,
-    constraint_violation, dot_slice_f64, observe_probe, solve_dual_qp, ConstraintKind, ProbeState,
+    assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes, dot_slice_f64,
+    group_unique_prompts, observe_probes_dedup,
 };
 use super::solve_head_nullspace::build_solver_nullspace_projectors;
+use super::solve_head_qp::{constraint_violation, solve_dual_qp, ConstraintKind};
 use super::prepared_operands_for_session;
 use crate::ast::DlaTarget;
 use crate::error::LqlError;
@@ -75,8 +76,12 @@ pub struct SolveHeadDeltaOptions {
     pub nullspace_traces: Vec<String>,
     /// Relative ridge damping `λ = nullspace_rel_lam * (tr(C) / d)` (default `0.02`).
     pub nullspace_rel_lam: f64,
-    /// Optional precomputed `.safetensors` projector file (from `nullspace_project_overlay`).
+    /// Build/apply independent per-head `d_h × d_h` block-diagonal projectors (`~256×` faster!).
+    pub nullspace_block_diagonal: bool,
+    /// Optional precomputed `.safetensors` projector file (from `nullspace_project_overlay` or `save_projector_path`).
     pub projector_path: Option<String>,
+    /// Optional output `.safetensors` path saving projectors built from `nullspace_traces` for reuse.
+    pub save_projector_path: Option<String>,
 }
 
 /// Verified before/after outcome on one target or protected probe.
@@ -136,6 +141,7 @@ pub struct SolveHeadDeltaReport {
     pub heads_edited: Vec<(usize, usize)>,
     pub ffn_columns_edited: Vec<(usize, usize)>,
     pub steps_run: usize,
+    pub unique_prompts_observed: usize,
     pub applied: bool,
     pub applied_delta_norm: f64,
     pub edit_frobenius_norm: f64,
@@ -148,6 +154,8 @@ pub struct SolveHeadDeltaReport {
     pub nullspace_tokens_collected: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nullspace_protected_rms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_projector_path: Option<String>,
     pub per_head_norms: Vec<SolvedHeadDeltaStat>,
     pub per_column_norms: Vec<SolvedColumnDeltaStat>,
     pub targets: Vec<SolvedTargetSummary>,
@@ -344,7 +352,9 @@ impl Session {
             &ffn_cols_by_layer,
             &opts.nullspace_traces,
             opts.nullspace_rel_lam,
+            opts.nullspace_block_diagonal,
             opts.projector_path.as_deref(),
+            opts.save_projector_path.as_deref(),
         )?;
 
         // 3. Compile all target and protected probes + their unembedding directions `u_diff`.
@@ -362,28 +372,25 @@ impl Session {
             protected,
         )?;
 
-        // 4. Initial observation pass capturing `h[min_edit_layer]`, `u_tilde`, `a_{l,h}`, and `before_ld`.
+        // 4. Initial observation pass deduplicated by unique `prompt_ids` (`~2–3×` fewer forwards!).
         let m = compiled.len();
-        let mut states: Vec<ProbeState> = Vec::with_capacity(m);
-        for cp in &compiled {
-            let st = observe_probe(
-                runtime,
-                &orig_ops,
-                &orig_source,
-                cp,
-                &heads,
-                &attn_edit_layers,
-                &attn_ballast_masks,
-                &ffn_cols_by_layer,
-                &ffn_ballast_masks,
-                Some(min_edit_layer).filter(|&l| l > 0),
-                None,
-            )?;
-            states.push(st);
-        }
+        let prompt_groups = group_unique_prompts(&compiled);
+        let unique_prompts_observed = prompt_groups.len();
+        let (mut states, resume_cache) = observe_probes_dedup(
+            runtime,
+            &orig_ops,
+            &orig_source,
+            &compiled,
+            &prompt_groups,
+            &heads,
+            &attn_edit_layers,
+            &attn_ballast_masks,
+            &ffn_cols_by_layer,
+            &ffn_ballast_masks,
+            Some(min_edit_layer).filter(|&l| l > 0),
+            None,
+        )?;
         let before_lds: Vec<f32> = states.iter().map(|s| s.logit_diff).collect();
-        let resume_cache: Vec<Option<Vec<Vec<f32>>>> =
-            states.iter_mut().map(|s| s.resume_rows.take()).collect();
 
         let desired_lds: Vec<f32> = compiled
             .iter()
@@ -622,27 +629,21 @@ impl Session {
             .map_err(|e| LqlError::exec("solve_head_delta prepare operands failed", e))?;
             let cand_src2 = OperandSource::overlaid(runtime.store(), &cand_overrides);
 
-            let mut next_states = Vec::with_capacity(m);
-            for (k, cp) in compiled.iter().enumerate() {
-                let res_pt = resume_cache[k]
-                    .as_deref()
-                    .filter(|_| min_edit_layer > 0)
-                    .map(|rows| (min_edit_layer, rows));
-                let st = observe_probe(
-                    runtime,
-                    &cand_ops,
-                    &cand_src2,
-                    cp,
-                    &heads,
-                    &attn_edit_layers,
-                    &attn_ballast_masks,
-                    &ffn_cols_by_layer,
-                    &ffn_ballast_masks,
-                    None,
-                    res_pt,
-                )?;
-                next_states.push(st);
-            }
+            let resume_arg = (min_edit_layer > 0).then_some((min_edit_layer, resume_cache.as_slice()));
+            let (next_states, _) = observe_probes_dedup(
+                runtime,
+                &cand_ops,
+                &cand_src2,
+                &compiled,
+                &prompt_groups,
+                &heads,
+                &attn_edit_layers,
+                &attn_ballast_masks,
+                &ffn_cols_by_layer,
+                &ffn_ballast_masks,
+                None,
+                resume_arg,
+            )?;
             states = next_states;
             solved_ov = Some(cand_ov);
         }
@@ -760,11 +761,15 @@ impl Session {
             )
         });
 
+        let saved_projector_path = ns_bundle
+            .as_ref()
+            .and_then(|b| b.saved_projector_path.clone());
         let applied_delta_norm = if applied { edit_frobenius_norm } else { 0.0 };
         Ok(SolveHeadDeltaReport {
             heads_edited: heads,
             ffn_columns_edited: ffn_columns,
             steps_run,
+            unique_prompts_observed,
             applied,
             applied_delta_norm,
             edit_frobenius_norm,
@@ -776,6 +781,7 @@ impl Session {
             nullspace_active,
             nullspace_tokens_collected,
             nullspace_protected_rms,
+            saved_projector_path,
             per_head_norms,
             per_column_norms,
             targets: target_summaries,

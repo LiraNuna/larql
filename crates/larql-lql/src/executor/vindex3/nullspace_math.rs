@@ -415,9 +415,11 @@ pub(super) fn write_projectors_safetensors(
 }
 
 pub(super) type LoadedProjectors = BTreeMap<String, (Vec<usize>, Vec<f32>)>;
+pub(super) type LoadedProjectorFile = (BTreeMap<String, String>, LoadedProjectors);
 
-/// Read `F32` projector tensors from a `.safetensors` file exported by `nullspace_project_overlay`.
-pub(super) fn read_projectors_safetensors(in_path: &Path) -> Result<LoadedProjectors, LqlError> {
+/// Read `F32` projector tensors and `__metadata__` from a `.safetensors` file exported by
+/// `nullspace_project_overlay` or `solve_head_delta` (`save_projector_path`).
+pub(super) fn read_projectors_safetensors(in_path: &Path) -> Result<LoadedProjectorFile, LqlError> {
     let raw = std::fs::read(in_path)
         .map_err(|e| LqlError::exec(format!("read projector {}", in_path.display()), e))?;
     if raw.len() < 8 {
@@ -445,9 +447,17 @@ pub(super) fn read_projectors_safetensors(in_path: &Path) -> Result<LoadedProjec
         LqlError::Execution("projector safetensors header must be a JSON object".into())
     })?;
     let payload = &raw[payload_start..];
+    let mut metadata = BTreeMap::new();
     let mut out = BTreeMap::new();
     for (name, meta) in obj {
         if name == "__metadata__" {
+            if let Some(mobj) = meta.as_object() {
+                for (mk, mv) in mobj {
+                    if let Some(ms) = mv.as_str() {
+                        metadata.insert(mk.clone(), ms.to_string());
+                    }
+                }
+            }
             continue;
         }
         let dtype = meta.get("dtype").and_then(|v| v.as_str()).unwrap_or("");
@@ -492,5 +502,5 @@ pub(super) fn read_projectors_safetensors(in_path: &Path) -> Result<LoadedProjec
             .collect();
         out.insert(name.clone(), (shape, vals));
     }
-    Ok(out)
+    Ok((metadata, out))
 }

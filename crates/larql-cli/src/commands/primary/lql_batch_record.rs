@@ -150,6 +150,10 @@ pub(super) struct ProbeRecord {
     pub(super) nullspace_traces: Option<Vec<Value>>,
     #[serde(default)]
     pub(super) nullspace_rel_lam: Option<f64>,
+    #[serde(default, alias = "block_diagonal")]
+    pub(super) nullspace_block_diagonal: Option<bool>,
     #[serde(default, alias = "projectors", alias = "projector_in")]
     pub(super) projector_path: Option<String>,
+    #[serde(default)]
+    pub(super) save_projector_path: Option<String>,
 }

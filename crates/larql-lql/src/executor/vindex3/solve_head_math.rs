@@ -40,7 +40,30 @@ pub(super) struct ProbeState {
     pub act_by_head: BTreeMap<(usize, usize), Vec<f64>>,
     pub u_ffn_by_layer: BTreeMap<usize, Vec<f64>>,
     pub act_ffn_by_layer: BTreeMap<usize, Vec<f64>>,
-    pub resume_rows: Option<Vec<Vec<f32>>>,
+}
+
+/// Unique prompt group deduplicating multi-rival constraints that share the exact same `prompt_ids`.
+pub(super) struct PromptGroup {
+    pub prompt_ids: Vec<u32>,
+    pub probe_indices: Vec<usize>,
+}
+
+pub(super) fn group_unique_prompts(compiled: &[CompiledProbe]) -> Vec<PromptGroup> {
+    let mut index_by_ids: BTreeMap<&[u32], usize> = BTreeMap::new();
+    let mut groups: Vec<PromptGroup> = Vec::new();
+    for (k, cp) in compiled.iter().enumerate() {
+        if let Some(&g) = index_by_ids.get(cp.prompt_ids.as_slice()) {
+            groups[g].probe_indices.push(k);
+        } else {
+            let g = groups.len();
+            index_by_ids.insert(cp.prompt_ids.as_slice(), g);
+            groups.push(PromptGroup {
+                prompt_ids: cp.prompt_ids.clone(),
+                probe_indices: vec![k],
+            });
+        }
+    }
+    groups
 }
 
 pub(super) fn build_ballast_masks(
@@ -216,22 +239,26 @@ pub(super) fn compile_solver_probes(
     Ok(compiled)
 }
 
+pub(super) type ResumeRows = Option<Vec<Vec<f32>>>;
+
+/// Observe all probes deduplicated by unique `prompt_ids` — running ONE forward pass (and ONE
+/// `W_o * head_out` projection per post-attn-norm layer) per unique prompt rather than per rival.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn observe_probe(
+pub(super) fn observe_probes_dedup(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
     source: &OperandSource<'_>,
-    cp: &CompiledProbe,
+    compiled: &[CompiledProbe],
+    groups: &[PromptGroup],
     heads: &[(usize, usize)],
     attn_edit_layers: &BTreeSet<usize>,
     attn_ballast_masks: &BTreeMap<usize, Vec<bool>>,
     ffn_cols_by_layer: &BTreeMap<usize, Vec<usize>>,
     ffn_ballast_masks: &BTreeMap<usize, Vec<bool>>,
     capture_resume_layer: Option<usize>,
-    resume: Option<(usize, &[Vec<f32>])>,
-) -> Result<ProbeState, LqlError> {
+    resume_cache: Option<(usize, &[ResumeRows])>,
+) -> Result<(Vec<ProbeState>, Vec<ResumeRows>), LqlError> {
     let plan = runtime.plan();
-    let last_pos = cp.prompt_ids.len() - 1;
     let last_layer = plan.layers.len().saturating_sub(1);
     let mut taps = BatchTapRequest::default();
     for &l in attn_edit_layers {
@@ -247,199 +274,239 @@ pub(super) fn observe_probe(
         taps.layer_inputs.insert(cl);
     }
 
-    let mut pre_final: Option<Vec<f32>> = None;
-    let mut sink = |event: PlaneEvent| {
-        if let PlaneEvent::Layer { index, trace } = event {
-            if index == last_layer {
-                if let Plane::Rows(rows) = &trace.post_layer {
-                    pre_final = rows.last().cloned();
-                }
-            }
-        }
-        Ok(())
-    };
-
-    let mut kv = v3_continuation(runtime)?.build();
-    let (observed, mut tap_out) = if let Some((rl, rows)) = resume {
-        let rp = ResumePoint {
-            next_layer: rl,
-            hidden: Plane::Rows(rows.to_vec()),
-        };
-        execute_prepared_prefill_position_exits_resumed(
-            plan,
-            ops,
-            &cp.prompt_ids,
-            runtime.backend(),
-            &mut *kv,
-            Some(rp),
-            &[last_pos],
-            &taps,
-            &mut sink,
-        )
-        .map_err(|e| LqlError::exec("solve_head_delta resumed forward failed", e))?
-    } else {
-        execute_prepared_prefill_position_exits_with_taps(
-            plan,
-            ops,
-            &cp.prompt_ids,
-            runtime.backend(),
-            &mut *kv,
-            &[last_pos],
-            &taps,
-            &mut sink,
-        )
-        .map_err(|e| LqlError::exec("solve_head_delta forward failed", e))?
-    };
-
-    let exit = observed
-        .exits
-        .first()
-        .ok_or_else(|| LqlError::Execution("solve_head_delta: missing exit logits".into()))?;
-    let logit_diff = exit.logits[cp.token_id_a as usize] - exit.logits[cp.token_id_b as usize];
-    let pre_final_row = pre_final.ok_or_else(|| {
-        LqlError::Execution("solve_head_delta: missing final-layer residual".into())
-    })?;
-
-    // Pull `u_diff` back through the exact Fréchet derivative (VJP) of `final_norm` at `pre_final_row`.
-    let u_eff = match &plan.final_norm {
-        Some(norm) => norm_vjp(source, norm, &pre_final_row, &cp.u_diff)
-            .map_err(|e| LqlError::exec("solve_head_delta final_norm VJP failed", e))?,
-        None => cp.u_diff.clone(),
-    };
-
-    let mut u_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    let mut act_by_head: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+    // Preload `o_proj` weights once for any layer requiring `post_attention_norm` VJP.
+    let mut w_o_by_layer: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
     for &l in attn_edit_layers {
         let lp = &plan.layers[l];
-        let attn = lp.attention.softmax().expect("validated softmax layer");
-        let head_out = tap_out
-            .attn_head_out
-            .get(&l)
-            .and_then(|v| v.last())
-            .ok_or_else(|| {
-                LqlError::Execution(format!("solve_head_delta: missing attn_head_out at L{l}"))
-            })?;
-        let mut u_l = u_eff.clone();
-        if let Some(scale) = lp.residual_scale {
-            for x in &mut u_l {
-                *x *= scale;
-            }
-        }
-        if let Some(ref ls) = lp.layer_scale {
-            if let Ok(vals) = source.load(ls) {
-                if let Some(&s) = vals.first() {
-                    for x in &mut u_l {
-                        *x *= s;
-                    }
-                }
-            }
-        }
-        if let Some(ref post_norm) = lp.post_attention_norm {
-            let q_rows = attn.num_q_heads * attn.head_dim;
-            let hidden = u_l.len();
+        if lp.post_attention_norm.is_some() {
+            let attn = lp.attention.softmax().expect("validated softmax layer");
             let w_o = ops
                 .attention_o_proj_f32(plan, l)
                 .or_else(|_| source.load(&attn.o))
                 .map_err(|e| LqlError::exec("solve_head_delta load o_proj failed", e))?;
-            let mut attn_out = vec![0.0f32; hidden];
-            for (r, out_val) in attn_out.iter_mut().enumerate() {
-                let row = &w_o[r * q_rows..(r + 1) * q_rows];
-                let mut s = 0.0f64;
-                for (&w, &a) in row.iter().zip(head_out) {
-                    s += (w as f64) * (a as f64);
-                }
-                *out_val = s as f32;
-            }
-            if let Some(ref ob) = attn.o_bias {
-                if let Ok(bias) = source.load(ob) {
-                    for (dst, &b) in attn_out.iter_mut().zip(&bias) {
-                        *dst += b;
-                    }
-                }
-            }
-            u_l = norm_vjp(source, post_norm, &attn_out, &u_l)
-                .map_err(|e| LqlError::exec("solve_head_delta post_attn_norm VJP failed", e))?;
-        }
-
-        let mask = &attn_ballast_masks[&l];
-        let u_masked: Vec<f64> = u_l
-            .into_iter()
-            .zip(mask)
-            .map(|(v, &ok)| if ok { v as f64 } else { 0.0 })
-            .collect();
-        u_by_layer.insert(l, u_masked);
-
-        let hd = attn.head_dim;
-        for &(hl, h) in heads {
-            if hl == l {
-                let slice: Vec<f64> = head_out[h * hd..(h + 1) * hd]
-                    .iter()
-                    .map(|&v| v as f64)
-                    .collect();
-                act_by_head.insert((l, h), slice);
-            }
+            w_o_by_layer.insert(l, w_o);
         }
     }
 
-    let mut u_ffn_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    let mut act_ffn_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    for (&l, cols) in ffn_cols_by_layer {
-        let lp = &plan.layers[l];
-        let down_in = tap_out
-            .ffn_down_input
-            .get(&l)
-            .and_then(|v| v.last())
-            .ok_or_else(|| {
-                LqlError::Execution(format!("solve_head_delta: missing ffn_down_input at L{l}"))
-            })?;
-        let mut u_l = u_eff.clone();
-        if let Some(scale) = lp.residual_scale {
-            for x in &mut u_l {
-                *x *= scale;
-            }
-        }
-        if let Some(ref ls) = lp.layer_scale {
-            if let Ok(vals) = source.load(ls) {
-                if let Some(&s) = vals.first() {
-                    for x in &mut u_l {
-                        *x *= s;
+    let m = compiled.len();
+    let mut states_opt: Vec<Option<ProbeState>> = (0..m).map(|_| None).collect();
+    let mut captured_resumes: Vec<Option<Vec<Vec<f32>>>> = Vec::with_capacity(groups.len());
+
+    for (gi, grp) in groups.iter().enumerate() {
+        let last_pos = grp.prompt_ids.len() - 1;
+        let mut pre_final: Option<Vec<f32>> = None;
+        let mut sink = |event: PlaneEvent| {
+            if let PlaneEvent::Layer { index, trace } = event {
+                if index == last_layer {
+                    if let Plane::Rows(rows) = &trace.post_layer {
+                        pre_final = rows.last().cloned();
                     }
                 }
             }
-        }
-        if let Some(ref post_norm) = lp.post_ffn_norm {
-            let down_out = tap_out
-                .ffn_down_output
+            Ok(())
+        };
+
+        let mut kv = v3_continuation(runtime)?.build();
+        let res_pt = resume_cache
+            .and_then(|(rl, cache)| cache[gi].as_deref().map(|rows| (rl, rows)));
+        let (observed, mut tap_out) = if let Some((rl, rows)) = res_pt {
+            let rp = ResumePoint {
+                next_layer: rl,
+                hidden: Plane::Rows(rows.to_vec()),
+            };
+            execute_prepared_prefill_position_exits_resumed(
+                plan,
+                ops,
+                &grp.prompt_ids,
+                runtime.backend(),
+                &mut *kv,
+                Some(rp),
+                &[last_pos],
+                &taps,
+                &mut sink,
+            )
+            .map_err(|e| LqlError::exec("solve_head_delta resumed forward failed", e))?
+        } else {
+            execute_prepared_prefill_position_exits_with_taps(
+                plan,
+                ops,
+                &grp.prompt_ids,
+                runtime.backend(),
+                &mut *kv,
+                &[last_pos],
+                &taps,
+                &mut sink,
+            )
+            .map_err(|e| LqlError::exec("solve_head_delta forward failed", e))?
+        };
+
+        let exit = observed
+            .exits
+            .first()
+            .ok_or_else(|| LqlError::Execution("solve_head_delta: missing exit logits".into()))?;
+        let pre_final_row = pre_final.ok_or_else(|| {
+            LqlError::Execution("solve_head_delta: missing final-layer residual".into())
+        })?;
+        let hidden = pre_final_row.len();
+
+        // Compute shared per-prompt activations and pre-post_attn_norm vectors ONCE.
+        let mut act_by_head_shared: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+        let mut attn_out_by_layer: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        for &l in attn_edit_layers {
+            let lp = &plan.layers[l];
+            let attn = lp.attention.softmax().expect("validated softmax layer");
+            let head_out = tap_out
+                .attn_head_out
                 .get(&l)
                 .and_then(|v| v.last())
                 .ok_or_else(|| {
-                    LqlError::Execution(format!(
-                        "solve_head_delta: missing ffn_down_output at L{l}"
-                    ))
+                    LqlError::Execution(format!("solve_head_delta: missing attn_head_out at L{l}"))
                 })?;
-            u_l = norm_vjp(source, post_norm, down_out, &u_l)
-                .map_err(|e| LqlError::exec("solve_head_delta post_ffn_norm VJP failed", e))?;
+            let hd = attn.head_dim;
+            for &(hl, h) in heads {
+                if hl == l {
+                    act_by_head_shared.insert(
+                        (l, h),
+                        head_out[h * hd..(h + 1) * hd]
+                            .iter()
+                            .map(|&v| v as f64)
+                            .collect(),
+                    );
+                }
+            }
+            if lp.post_attention_norm.is_some() {
+                let q_rows = attn.num_q_heads * hd;
+                let w_o = &w_o_by_layer[&l];
+                let mut attn_out = vec![0.0f32; hidden];
+                for (r, out_val) in attn_out.iter_mut().enumerate() {
+                    let row = &w_o[r * q_rows..(r + 1) * q_rows];
+                    let mut s = 0.0f64;
+                    for (&w, &a) in row.iter().zip(head_out) {
+                        s += (w as f64) * (a as f64);
+                    }
+                    *out_val = s as f32;
+                }
+                if let Some(ref ob) = attn.o_bias {
+                    if let Ok(bias) = source.load(ob) {
+                        for (dst, &b) in attn_out.iter_mut().zip(&bias) {
+                            *dst += b;
+                        }
+                    }
+                }
+                attn_out_by_layer.insert(l, attn_out);
+            }
         }
-        let mask = &ffn_ballast_masks[&l];
-        let u_masked: Vec<f64> = u_l
-            .into_iter()
-            .zip(mask)
-            .map(|(v, &ok)| if ok { v as f64 } else { 0.0 })
-            .collect();
-        u_ffn_by_layer.insert(l, u_masked);
-        let acts: Vec<f64> = cols.iter().map(|&c| down_in[c] as f64).collect();
-        act_ffn_by_layer.insert(l, acts);
+
+        let mut act_ffn_shared: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        let mut down_out_by_layer: BTreeMap<usize, Vec<f32>> = BTreeMap::new();
+        for (&l, cols) in ffn_cols_by_layer {
+            let down_in = tap_out
+                .ffn_down_input
+                .get(&l)
+                .and_then(|v| v.last())
+                .ok_or_else(|| {
+                    LqlError::Execution(format!("solve_head_delta: missing ffn_down_input at L{l}"))
+                })?;
+            act_ffn_shared.insert(l, cols.iter().map(|&c| down_in[c] as f64).collect());
+            if plan.layers[l].post_ffn_norm.is_some() {
+                let down_out = tap_out
+                    .ffn_down_output
+                    .get(&l)
+                    .and_then(|v| v.last())
+                    .ok_or_else(|| {
+                        LqlError::Execution(format!(
+                            "solve_head_delta: missing ffn_down_output at L{l}"
+                        ))
+                    })?;
+                down_out_by_layer.insert(l, down_out.clone());
+            }
+        }
+
+        for &k in &grp.probe_indices {
+            let cp = &compiled[k];
+            let logit_diff = exit.logits[cp.token_id_a as usize] - exit.logits[cp.token_id_b as usize];
+            let u_eff = match &plan.final_norm {
+                Some(norm) => norm_vjp(source, norm, &pre_final_row, &cp.u_diff)
+                    .map_err(|e| LqlError::exec("solve_head_delta final_norm VJP failed", e))?,
+                None => cp.u_diff.clone(),
+            };
+
+            let mut u_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+            for &l in attn_edit_layers {
+                let lp = &plan.layers[l];
+                let mut u_l = scale_layer_u(&u_eff, lp, source);
+                if let Some(ref post_norm) = lp.post_attention_norm {
+                    u_l = norm_vjp(source, post_norm, &attn_out_by_layer[&l], &u_l)
+                        .map_err(|e| LqlError::exec("solve_head_delta post_attn_norm VJP failed", e))?;
+                }
+                let mask = &attn_ballast_masks[&l];
+                u_by_layer.insert(
+                    l,
+                    u_l.into_iter()
+                        .zip(mask)
+                        .map(|(v, &ok)| if ok { v as f64 } else { 0.0 })
+                        .collect(),
+                );
+            }
+
+            let mut u_ffn_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+            for &l in ffn_cols_by_layer.keys() {
+                let lp = &plan.layers[l];
+                let mut u_l = scale_layer_u(&u_eff, lp, source);
+                if let Some(ref post_norm) = lp.post_ffn_norm {
+                    u_l = norm_vjp(source, post_norm, &down_out_by_layer[&l], &u_l)
+                        .map_err(|e| LqlError::exec("solve_head_delta post_ffn_norm VJP failed", e))?;
+                }
+                let mask = &ffn_ballast_masks[&l];
+                u_ffn_by_layer.insert(
+                    l,
+                    u_l.into_iter()
+                        .zip(mask)
+                        .map(|(v, &ok)| if ok { v as f64 } else { 0.0 })
+                        .collect(),
+                );
+            }
+
+            states_opt[k] = Some(ProbeState {
+                logit_diff,
+                u_by_layer,
+                act_by_head: act_by_head_shared.clone(),
+                u_ffn_by_layer,
+                act_ffn_by_layer: act_ffn_shared.clone(),
+            });
+        }
+
+        captured_resumes.push(capture_resume_layer.and_then(|cl| tap_out.layer_inputs.remove(&cl)));
     }
 
-    let resume_rows = capture_resume_layer.and_then(|cl| tap_out.layer_inputs.remove(&cl));
-    Ok(ProbeState {
-        logit_diff,
-        u_by_layer,
-        act_by_head,
-        u_ffn_by_layer,
-        act_ffn_by_layer,
-        resume_rows,
-    })
+    let states = states_opt
+        .into_iter()
+        .map(|s| s.expect("every probe belongs to a prompt group"))
+        .collect();
+    Ok((states, captured_resumes))
+}
+
+fn scale_layer_u(
+    u_eff: &[f32],
+    lp: &larql_vindex::format::vindex3::opplan::LayerPlan,
+    source: &OperandSource<'_>,
+) -> Vec<f32> {
+    let mut u_l = u_eff.to_vec();
+    if let Some(scale) = lp.residual_scale {
+        for x in &mut u_l {
+            *x *= scale;
+        }
+    }
+    if let Some(ref ls) = lp.layer_scale {
+        if let Ok(vals) = source.load(ls) {
+            if let Some(&s) = vals.first() {
+                for x in &mut u_l {
+                    *x *= s;
+                }
+            }
+        }
+    }
+    u_l
 }
 
 pub(super) fn dot_slice_f64(a: &[f64], b: &[f64]) -> f64 {
@@ -504,225 +571,6 @@ fn norm_vjp(
                 .collect())
         }
     }
-}
-
-/// Constraint type for one row of the closed-form dual QP in [`solve_dual_qp`].
-#[derive(Debug, Clone, Copy)]
-pub(super) enum ConstraintKind {
-    /// One-sided lower bound `Δy_k >= lo` (`α_k >= 0`).
-    LowerBound(f64),
-    /// One-sided upper bound `Δy_k <= hi` (`α_k <= 0`).
-    UpperBound(f64),
-    /// Two-sided box `lo <= Δy_k <= hi` (`α_k > 0` at lower, `< 0` at upper, `0` strictly inside).
-    Box(f64, f64),
-    /// Hard equality `Δy_k == eq` (`α_k` unconstrained).
-    Equality(f64),
-}
-
-/// Exact non-negative constraint violation `>= 0.0` for stopping and reporting.
-pub(super) fn constraint_violation(cp: &CompiledProbe, before: f32, cur: f32) -> f32 {
-    if !cp.is_target {
-        (before - cur).abs()
-    } else {
-        match (cp.target_margin, cp.max_margin) {
-            (Some(lo), Some(hi)) => (lo - cur).max(0.0).max((cur - hi).max(0.0)),
-            (Some(lo), None) => (lo - cur).max(0.0),
-            (None, Some(hi)) => (cur - hi).max(0.0),
-            (None, None) => (before + cp.target_delta.unwrap_or(0.0) - cur).abs(),
-        }
-    }
-}
-
-/// Solve the strictly convex dual QP over SPD Gram matrix `G`:
-/// - `LowerBound(lo)`: `(G α)_k >= lo`, `α_k >= 0`, `α_k ((G α)_k - lo) == 0`
-/// - `UpperBound(hi)`: `(G α)_k <= hi`, `α_k <= 0`, `α_k ((G α)_k - hi) == 0`
-/// - `Box(lo, hi)`:    `lo <= (G α)_k <= hi`
-/// - `Equality(eq)`:   `(G α)_k == eq`, `α_k` free
-///
-/// Uses incremental Projected Gauss-Seidel followed by exact active-set linear polish so
-/// overshooting inequalities cost zero norm budget while active constraints hit machine precision.
-pub(super) fn solve_dual_qp(
-    gram: &[Vec<f64>],
-    constraints: &[ConstraintKind],
-) -> Result<Vec<f64>, LqlError> {
-    let m = constraints.len();
-    if m == 0 {
-        return Ok(Vec::new());
-    }
-    if constraints
-        .iter()
-        .all(|c| matches!(c, ConstraintKind::Equality(_)))
-    {
-        let rhs: Vec<f64> = constraints
-            .iter()
-            .map(|c| match *c {
-                ConstraintKind::Equality(v) => v,
-                _ => unreachable!(),
-            })
-            .collect();
-        return solve_linear_system(gram.to_vec(), rhs);
-    }
-
-    for (k, row) in gram.iter().enumerate() {
-        if !row[k].is_finite() || row[k] <= 1e-18 {
-            return Err(LqlError::Execution(format!(
-                "solve_head_delta: non-positive Gram diagonal G[{k}][{k}]={} (increase `ridge`)",
-                row[k]
-            )));
-        }
-    }
-
-    let mut alpha = vec![0.0f64; m];
-    let mut g_alpha = vec![0.0f64; m];
-    let run_pgs = |alpha: &mut [f64], g_alpha: &mut [f64], max_iters: usize| {
-        for _ in 0..max_iters {
-            let mut max_da = 0.0f64;
-            for (k, &c) in constraints.iter().enumerate() {
-                let diag = gram[k][k];
-                let old_a = alpha[k];
-                let s_k = g_alpha[k] - diag * old_a;
-                let new_a = match c {
-                    ConstraintKind::LowerBound(lo) => ((lo - s_k) / diag).max(0.0),
-                    ConstraintKind::UpperBound(hi) => ((hi - s_k) / diag).min(0.0),
-                    ConstraintKind::Box(lo, hi) => {
-                        if s_k < lo {
-                            (lo - s_k) / diag
-                        } else if s_k > hi {
-                            (hi - s_k) / diag
-                        } else {
-                            0.0
-                        }
-                    }
-                    ConstraintKind::Equality(eq) => (eq - s_k) / diag,
-                };
-                let da = new_a - old_a;
-                if da != 0.0 {
-                    alpha[k] = new_a;
-                    let col_k = &gram[k]; // `gram` is symmetric, so row k == col k
-                    for (ga, &g_jk) in g_alpha.iter_mut().zip(col_k) {
-                        *ga += g_jk * da;
-                    }
-                    max_da = max_da.max(da.abs());
-                }
-            }
-            if max_da < 1e-11 {
-                break;
-            }
-        }
-    };
-
-    run_pgs(&mut alpha, &mut g_alpha, 6000);
-
-    // Active-set exact linear polish on `{k : Equality || alpha[k] != 0}` for `1e-14` accuracy.
-    let mut active: Vec<(usize, f64)> = Vec::new();
-    for (k, &c) in constraints.iter().enumerate() {
-        match c {
-            ConstraintKind::Equality(eq) => active.push((k, eq)),
-            ConstraintKind::LowerBound(lo) if alpha[k] > 1e-12 => active.push((k, lo)),
-            ConstraintKind::UpperBound(hi) if alpha[k] < -1e-12 => active.push((k, hi)),
-            ConstraintKind::Box(lo, _) if alpha[k] > 1e-12 => active.push((k, lo)),
-            ConstraintKind::Box(_, hi) if alpha[k] < -1e-12 => active.push((k, hi)),
-            _ => {}
-        }
-    }
-    if !active.is_empty() {
-        let na = active.len();
-        let mut sub_g = vec![vec![0.0f64; na]; na];
-        let mut sub_b = Vec::with_capacity(na);
-        for (i, &(ki, rhs)) in active.iter().enumerate() {
-            sub_b.push(rhs);
-            for (j, &(kj, _)) in active.iter().enumerate() {
-                sub_g[i][j] = gram[ki][kj];
-            }
-        }
-        if let Ok(sol_a) = solve_linear_system(sub_g, sub_b) {
-            let mut cand = vec![0.0f64; m];
-            for (&(k, _), &v) in active.iter().zip(&sol_a) {
-                cand[k] = v;
-            }
-            let signs_ok = constraints.iter().enumerate().all(|(k, &c)| match c {
-                ConstraintKind::LowerBound(_) => cand[k] >= -1e-9,
-                ConstraintKind::UpperBound(_) => cand[k] <= 1e-9,
-                ConstraintKind::Box(_, _) | ConstraintKind::Equality(_) => true,
-            });
-            if signs_ok {
-                let mut cand_ga = vec![0.0f64; m];
-                for (i, row) in gram.iter().enumerate() {
-                    cand_ga[i] = row.iter().zip(&cand).map(|(a, b)| a * b).sum();
-                }
-                let primal_ok = constraints.iter().enumerate().all(|(k, &c)| match c {
-                    ConstraintKind::LowerBound(lo) => cand_ga[k] >= lo - 1e-7,
-                    ConstraintKind::UpperBound(hi) => cand_ga[k] <= hi + 1e-7,
-                    ConstraintKind::Box(lo, hi) => cand_ga[k] >= lo - 1e-7 && cand_ga[k] <= hi + 1e-7,
-                    ConstraintKind::Equality(eq) => (cand_ga[k] - eq).abs() <= 1e-7,
-                });
-                if primal_ok {
-                    for (k, &c) in constraints.iter().enumerate() {
-                        match c {
-                            ConstraintKind::LowerBound(_) if cand[k] < 0.0 => cand[k] = 0.0,
-                            ConstraintKind::UpperBound(_) if cand[k] > 0.0 => cand[k] = 0.0,
-                            _ => {}
-                        }
-                    }
-                    return Ok(cand);
-                }
-            }
-        }
-    }
-
-    Ok(alpha)
-}
-
-/// Solve `A x = b` via Gaussian elimination with partial pivoting in `f64`.
-pub(super) fn solve_linear_system(
-    mut a: Vec<Vec<f64>>,
-    mut b: Vec<f64>,
-) -> Result<Vec<f64>, LqlError> {
-    let n = b.len();
-    for col in 0..n {
-        let mut pivot_row = col;
-        let mut pivot_val = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
-            let v = row[col].abs();
-            if v > pivot_val {
-                pivot_val = v;
-                pivot_row = r;
-            }
-        }
-        if pivot_val < 1e-18 {
-            return Err(LqlError::Execution(
-                "solve_head_delta: singular Gram matrix (increase `ridge` or add more heads)"
-                    .into(),
-            ));
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let diag = a[col][col];
-        let (head_rows, tail_rows) = a.split_at_mut(col + 1);
-        let pivot_slice = &head_rows[col][col..n];
-        for (offset, row) in tail_rows.iter_mut().enumerate() {
-            let r = col + 1 + offset;
-            let factor = row[col] / diag;
-            if factor == 0.0 {
-                continue;
-            }
-            for (dst, &pv) in row[col..n].iter_mut().zip(pivot_slice) {
-                *dst -= factor * pv;
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-    let mut x = vec![0.0f64; n];
-    for i in (0..n).rev() {
-        let mut sum = b[i];
-        for j in (i + 1)..n {
-            sum -= a[i][j] * x[j];
-        }
-        x[i] = sum / a[i][i];
-    }
-    Ok(x)
 }
 
 /// Assemble dense `o_proj` and FFN `w2` tensor delta maps ready for `apply_dense_deltas_to_overlay`.
