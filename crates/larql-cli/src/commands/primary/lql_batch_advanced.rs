@@ -503,15 +503,41 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
                 .and_then(Value::as_u64)
                 .map(|x| x as usize),
             focal_pass: obj.get("focal_pass").and_then(Value::as_bool),
+            ridge_v: obj.get("ridge_v").and_then(Value::as_bool),
+            exclude_neg_tags: obj
+                .get("exclude_neg_tags")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default(),
+            exclude_neg_trace_indices: obj
+                .get("exclude_neg_trace_indices")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect())
+                .unwrap_or_default(),
         });
     }
-    let neg_traces = parse_nullspace_traces(
-        rec.neg_traces
-            .as_deref()
-            .or(rec.traces.as_deref())
-            .or(rec.nullspace_traces.as_deref()),
-        "neg_traces",
-    )?;
+    let raw_neg = rec
+        .neg_traces
+        .as_deref()
+        .or(rec.traces.as_deref())
+        .or(rec.nullspace_traces.as_deref());
+    let neg_traces = parse_nullspace_traces(raw_neg, "neg_traces")?;
+    let neg_trace_tags: Vec<Vec<String>> = raw_neg
+        .unwrap_or(&[])
+        .iter()
+        .map(|v| {
+            let mut tags = Vec::new();
+            if let Some(o) = v.as_object() {
+                if let Some(arr) = o.get("tags").and_then(Value::as_array) {
+                    tags.extend(arr.iter().filter_map(Value::as_str).map(str::to_string));
+                }
+                if let Some(t) = o.get("tag").and_then(Value::as_str) {
+                    tags.push(t.to_string());
+                }
+            }
+            tags
+        })
+        .collect();
     let verify_kl_traces = match rec.verify_kl_traces.as_deref() {
         Some(arr) => parse_seq_kl_items(arr, None, None)?,
         None => Vec::new(),
@@ -587,6 +613,7 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
         layer: rec.layer,
         neurons,
         neg_traces,
+        neg_trace_tags,
         pos_tgt: rec.pos_tgt.unwrap_or(d.pos_tgt),
         neg_tgt: rec.neg_tgt.unwrap_or(d.neg_tgt),
         l2: rec.l2.unwrap_or(d.l2),
@@ -602,6 +629,12 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
         focal_pass: rec.focal_pass.unwrap_or(d.focal_pass),
         focal_top_k: rec.focal_top_k.unwrap_or(d.focal_top_k),
         focal_boost: rec.focal_boost.unwrap_or(d.focal_boost),
+        cv_folds: rec.cv_folds.unwrap_or(d.cv_folds),
+        auto_l2_grid: rec.auto_l2_grid.clone().unwrap_or_default(),
+        ridge_v: rec.ridge_v.unwrap_or(d.ridge_v),
+        ridge_v_alpha: rec.ridge_v_alpha.unwrap_or(d.ridge_v_alpha),
+        ridge_v_lambda: rec.ridge_v_lambda.unwrap_or(d.ridge_v_lambda),
+        check_quant_safety: rec.check_quant_safety.unwrap_or(d.check_quant_safety),
         top_neg_leaks_k: rec.top_neg_leaks_k.unwrap_or(d.top_neg_leaks_k),
         auto_slot_ablation_top_n: rec.eval_ablation_top_n.unwrap_or(d.auto_slot_ablation_top_n),
         auto_slot_max_ablation_tokens: rec

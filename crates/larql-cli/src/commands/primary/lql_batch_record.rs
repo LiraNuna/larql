@@ -285,6 +285,18 @@ pub(super) struct ProbeRecord {
     #[serde(default)]
     pub(super) top_neg_leaks_k: Option<usize>,
     #[serde(default)]
+    pub(super) cv_folds: Option<usize>,
+    #[serde(default)]
+    pub(super) auto_l2_grid: Option<Vec<f64>>,
+    #[serde(default)]
+    pub(super) ridge_v: Option<bool>,
+    #[serde(default)]
+    pub(super) ridge_v_alpha: Option<f64>,
+    #[serde(default)]
+    pub(super) ridge_v_lambda: Option<f64>,
+    #[serde(default)]
+    pub(super) check_quant_safety: Option<bool>,
+    #[serde(default)]
     pub(super) depth: Option<usize>,
     #[serde(default)]
     pub(super) branch: Option<usize>,

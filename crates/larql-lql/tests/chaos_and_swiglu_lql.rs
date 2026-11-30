@@ -758,9 +758,7 @@ fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_v
                     pos_prompts: vec!["[18] [19] [25] [26]".into(), "[20] [21] [25] [26]".into()],
                     neg_prompts: vec!["[1] [2] [3] [25]".into()],
                     token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[15]".into()), delta: -0.15 }],
-                    pos_tgt: None, neg_tgt: None, l2: None, neg_weight: None,
-                    hard_neg_weight: None, max_iter: None, w2_ridge: None, max_w2_norm: None,
-                    jacobian_samples: None, focal_pass: None,
+                    ..SwigluNeuronSpec::default()
                 },
                 SwigluNeuronSpec {
                     id: "n2".into(),
@@ -768,9 +766,9 @@ fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_v
                     pos_prompts: vec!["[22] [23] [27] [28]".into(), "[24] [25] [27] [28]".into()],
                     neg_prompts: vec!["[4] [5] [6] [27]".into()],
                     token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[16]".into()), delta: 0.15 }],
-                    pos_tgt: None, neg_tgt: None, l2: None, neg_weight: None,
-                    hard_neg_weight: None, max_iter: None, w2_ridge: None, max_w2_norm: None,
-                    jacobian_samples: None, focal_pass: Some(true),
+                    focal_pass: Some(true),
+                    ridge_v: Some(true),
+                    ..SwigluNeuronSpec::default()
                 },
             ],
             neg_traces: vec![NullspaceTraceSpec { text: "[1] [2] [3] [4] [5] [6] [7]".into(), weight: 1.0 }],

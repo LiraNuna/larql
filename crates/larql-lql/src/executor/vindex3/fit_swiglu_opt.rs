@@ -41,6 +41,9 @@ pub(super) struct GateFitParams {
     pub focal_top_k: usize,
     pub focal_boost: f64,
     pub round_weights_bf16: bool,
+    pub ridge_v: bool,
+    pub ridge_v_alpha: f64,
+    pub ridge_v_lambda: f64,
 }
 
 pub(super) struct GateFitResult {
@@ -345,26 +348,39 @@ pub(super) fn fit_silu_gate_lbfgs(
     all_neg.extend(x_neg_prompts.iter().cloned());
     let neg_weight_sum: f64 = all_neg.iter().map(|(_, w)| *w).sum();
 
-    // Calibrate `v` along positive-class mean so `mean(X_pos @ v) = 1.0`.
-    let mut mu_p = vec![0.0f64; d];
-    let inv_p = 1.0 / x_pos.len().max(1) as f64;
-    for x in x_pos {
-        for (dst, &xi) in mu_p.iter_mut().zip(x) {
-            *dst += (xi as f64) * inv_p;
-        }
+    // Calibrate `v`: optional 1-step Woodbury-dual ridge solve `(X_pos^T X_pos + α X_hardneg^T X_hardneg + λI) v = X_pos^T 1`,
+    // falling back to positive-class mean calibration (`mean(X_pos @ v) = 1.0`).
+    let v_f32: Vec<f32> = if params.ridge_v {
+        super::fit_swiglu_cv::solve_ridge_v_dual(
+            x_pos,
+            x_neg_prompts,
+            params.ridge_v_alpha,
+            params.ridge_v_lambda,
+            params.round_weights_bf16,
+        )
+    } else {
+        None
     }
-    let mu_sq = dot_f64(&mu_p, &mu_p) + 1e-8;
-    let v_f32: Vec<f32> = mu_p
-        .iter()
-        .map(|&m| {
-            let x = (m / mu_sq) as f32;
-            if params.round_weights_bf16 {
-                round_f32_to_bf16(x)
-            } else {
-                x
+    .unwrap_or_else(|| {
+        let mut mu_p = vec![0.0f64; d];
+        let inv_p = 1.0 / x_pos.len().max(1) as f64;
+        for x in x_pos {
+            for (dst, &xi) in mu_p.iter_mut().zip(x) {
+                *dst += (xi as f64) * inv_p;
             }
-        })
-        .collect();
+        }
+        let mu_sq = dot_f64(&mu_p, &mu_p) + 1e-8;
+        mu_p.iter()
+            .map(|&m| {
+                let x = (m / mu_sq) as f32;
+                if params.round_weights_bf16 {
+                    round_f32_to_bf16(x)
+                } else {
+                    x
+                }
+            })
+            .collect()
+    });
 
     let (mut best_u_f64, mut best_iters, mut best_f, mut best_gnorm) =
         run_lbfgs_loop(vec![0.0f64; d], x_pos, &all_neg, neg_weight_sum, params);

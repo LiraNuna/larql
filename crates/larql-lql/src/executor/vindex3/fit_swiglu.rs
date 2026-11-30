@@ -343,6 +343,9 @@ impl Session {
                 focal_top_k: if opts.focal_pass { opts.focal_top_k } else { 0 },
                 focal_boost: opts.focal_boost,
                 round_weights_bf16: opts.round_weights_bf16,
+                ridge_v: false,
+                ridge_v_alpha: 0.1,
+                ridge_v_lambda: 1e-2,
             },
         );
         let u_norm = gate_fit

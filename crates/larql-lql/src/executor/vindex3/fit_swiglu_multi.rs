@@ -26,18 +26,22 @@ use super::dla_math::resolve_dla_target;
 use super::fit_swiglu::{FitSwigluTokenDelta, SwigluTokenDeltaOutcome};
 use super::fit_swiglu_capture::{
     capture_prompt_for_swiglu, capture_trace_ffn_inputs, compute_lm_head_mean_row,
-    decode_token_window, eval_target_logits_resumed, solve_ballast_w2_column, PosCapture,
+    eval_target_logits_resumed, solve_ballast_w2_column, PosCapture,
 };
-use super::fit_swiglu_opt::{collect_top_neg_leaks, fit_silu_gate_lbfgs, GateFitParams};
+use super::fit_swiglu_cv::{
+    decode_top_neg_leaks, eval_quant_safety, excluded_neg_trace_set, filter_neg_traces,
+    resolve_neuron_slots, run_kfold_cv_and_select_l2, tensor_max_abs, ResolvedSlotMeta,
+    SwigluCvReport, SwigluQuantSafety,
+};
+use super::fit_swiglu_opt::{fit_silu_gate_lbfgs, GateFitParams};
 use super::nullspace_math::NullspaceTraceSpec;
-use super::scan_ffn_slots::ScanFfnSlotsOptions;
 use super::solve_head_math::build_ballast_masks;
 use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::error::LqlError;
 use crate::executor::{Backend, Session};
 
 /// Specification for one neuron inside [`FitSwigluNeuronsOptions`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SwigluNeuronSpec {
     pub id: String,
     /// Explicit slot index (`Some(c)`), or `None` (`"auto"`) to select a `0`-flip quiet slot.
@@ -55,6 +59,9 @@ pub struct SwigluNeuronSpec {
     pub max_w2_norm: Option<f64>,
     pub jacobian_samples: Option<usize>,
     pub focal_pass: Option<bool>,
+    pub ridge_v: Option<bool>,
+    pub exclude_neg_tags: Vec<String>,
+    pub exclude_neg_trace_indices: Vec<usize>,
 }
 
 /// Options controlling [`Session::fit_swiglu_neurons`].
@@ -64,6 +71,8 @@ pub struct FitSwigluNeuronsOptions {
     pub neurons: Vec<SwigluNeuronSpec>,
     /// Shared protected negative traces captured ONCE at `layer` across all `K` neurons.
     pub neg_traces: Vec<NullspaceTraceSpec>,
+    /// Optional per-trace tag lists aligned with `neg_traces` (used by `exclude_neg_tags`).
+    pub neg_trace_tags: Vec<Vec<String>>,
     pub pos_tgt: f64,
     pub neg_tgt: f64,
     pub l2: f64,
@@ -75,24 +84,27 @@ pub struct FitSwigluNeuronsOptions {
     pub jacobian_samples: usize,
     pub center_vocab: bool,
     pub zero_ballast: bool,
-    /// Snap `(w1, w3)` to IEEE-754 `bf16`, refit `w2` on `bf16` activations, and snap `w2` to `bf16`.
     pub round_weights_bf16: bool,
-    /// Enable optional 2-pass focal L-BFGS upweighting the top-`focal_top_k` hardest negatives.
     pub focal_pass: bool,
     pub focal_top_k: usize,
     pub focal_boost: f64,
-    /// Number of worst protected-token activation leaks to decode and report per neuron.
+    /// K-fold cross-validation folds on `x_pos` (`0` = disabled; default `5`).
+    pub cv_folds: usize,
+    /// Optional `l2` grid evaluated by K-fold CV to auto-select best out-of-sample `l2`.
+    pub auto_l2_grid: Vec<f64>,
+    /// Enable 1-step Woodbury-dual ridge solver for `v` (`w3` row).
+    pub ridge_v: bool,
+    pub ridge_v_alpha: f64,
+    pub ridge_v_lambda: f64,
+    /// Run inline `<5ms` `Q8_0`/`Q4_0` block-quantization & dynamic-range safety check (default `true`).
+    pub check_quant_safety: bool,
     pub top_neg_leaks_k: usize,
     pub auto_slot_ablation_top_n: usize,
     pub auto_slot_max_ablation_tokens: usize,
-    /// Explicit slot indices to never select when `slot: None` (`"auto"`).
     pub exclude_slots: Vec<usize>,
-    /// Auto-exclude any FFN slot whose `(w1, w3, w2)` differs from untouched base (default `true`).
     pub protect_modified_slots: bool,
     pub dry_run: bool,
-    /// Optional inline `diff_seq_kl_batch` traces evaluated right after mounting all `K` neurons.
     pub verify_kl_traces: Vec<SeqKlBatchItem>,
-    /// Optional inline `diff_rollout` check evaluated right after mounting all `K` neurons.
     pub verify_rollout: Option<DiffRolloutOptions>,
 }
 
@@ -102,6 +114,7 @@ impl Default for FitSwigluNeuronsOptions {
             layer: None,
             neurons: Vec::new(),
             neg_traces: Vec::new(),
+            neg_trace_tags: Vec::new(),
             pos_tgt: 7.5,
             neg_tgt: -8.0,
             l2: 0.012,
@@ -117,6 +130,12 @@ impl Default for FitSwigluNeuronsOptions {
             focal_pass: false,
             focal_top_k: 64,
             focal_boost: 10.0,
+            cv_folds: 5,
+            auto_l2_grid: Vec::new(),
+            ridge_v: false,
+            ridge_v_alpha: 0.1,
+            ridge_v_lambda: 1e-2,
+            check_quant_safety: true,
             top_neg_leaks_k: 10,
             auto_slot_ablation_top_n: 64,
             auto_slot_max_ablation_tokens: 512,
@@ -153,6 +172,7 @@ pub struct SwigluNeuronFitOutcome {
     pub auto_slot_ablation_flips: Option<usize>,
     pub focal_pass_applied: bool,
     pub pos_samples: usize,
+    pub neg_trace_samples_used: usize,
     pub neg_prompt_samples: usize,
     pub lbfgs_iterations: usize,
     pub final_loss: f64,
@@ -164,6 +184,10 @@ pub struct SwigluNeuronFitOutcome {
     pub u_norm: f64,
     pub v_norm: f64,
     pub w2_col_norm: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cv: Option<SwigluCvReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quant_safety: Option<SwigluQuantSafety>,
     pub token_outcomes: Vec<SwigluTokenDeltaOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_neg_leaks: Vec<SwigluNegLeak>,
@@ -190,13 +214,6 @@ pub struct FitSwigluNeuronsReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify_rollout: Option<DiffRolloutReport>,
     pub elapsed_ms: f64,
-}
-
-struct ResolvedSlotMeta {
-    slot: usize,
-    auto_selected: bool,
-    ablation_kl: Option<f64>,
-    ablation_flips: Option<usize>,
 }
 
 struct PreparedNeuronData {
@@ -238,67 +255,8 @@ impl Session {
 
         // 0. Resolve any `slot: None` ("auto") specs via fast Jacobian `scan_ffn_slots` (which also
         // warms the shared prefix `layer_L` cache on `opts.neg_traces`!).
-        let need_auto = opts.neurons.iter().any(|n| n.slot.is_none());
-        let mut resolved_slots: Vec<ResolvedSlotMeta> = Vec::with_capacity(opts.neurons.len());
-        let mut auto_slots_selected = 0usize;
-        let mut protected_modified_slots = Vec::new();
-        if need_auto {
-            if opts.neg_traces.is_empty() {
-                return Err(LqlError::Execution(
-                    "fit_swiglu_neurons: `slot: \"auto\"` requires non-empty `neg_traces`".into(),
-                ));
-            }
-            let pinned: BTreeSet<usize> = opts.neurons.iter().filter_map(|n| n.slot).collect();
-            let mut excl: Vec<usize> = opts.exclude_slots.clone();
-            excl.extend(pinned.iter().copied());
-            let needed_count = opts.neurons.iter().filter(|n| n.slot.is_none()).count();
-            let top_n = opts.auto_slot_ablation_top_n.max(needed_count + excl.len() + 8);
-            let scan = self.scan_ffn_slots(&ScanFfnSlotsOptions {
-                layer: opts.layer,
-                traces: opts.neg_traces.clone(),
-                top_k: top_n,
-                eval_ablation_top_n: top_n,
-                include_slots: Vec::new(),
-                exclude_slots: excl,
-                protect_modified_slots: opts.protect_modified_slots,
-                zero_ballast: opts.zero_ballast,
-                max_ablation_tokens: opts.auto_slot_max_ablation_tokens,
-            })?;
-            protected_modified_slots = scan.protected_modified_slots;
-            let mut candidates = scan.top_slots;
-            candidates.sort_by(|a, b| {
-                a.ablation_top1_flips
-                    .unwrap_or(usize::MAX)
-                    .cmp(&b.ablation_top1_flips.unwrap_or(usize::MAX))
-                    .then_with(|| {
-                        a.ablation_mean_kl
-                            .unwrap_or(f64::INFINITY)
-                            .total_cmp(&b.ablation_mean_kl.unwrap_or(f64::INFINITY))
-                    })
-                    .then_with(|| a.rms_impact.total_cmp(&b.rms_impact))
-            });
-            let mut pick_iter = candidates.into_iter().filter(|e| !pinned.contains(&e.slot));
-            for n in &opts.neurons {
-                if let Some(s) = n.slot {
-                    resolved_slots.push(ResolvedSlotMeta { slot: s, auto_selected: false, ablation_kl: None, ablation_flips: None });
-                } else {
-                    let chosen = pick_iter.next().ok_or_else(|| {
-                        LqlError::Execution("fit_swiglu_neurons: ran out of distinct auto slots".into())
-                    })?;
-                    auto_slots_selected += 1;
-                    resolved_slots.push(ResolvedSlotMeta {
-                        slot: chosen.slot,
-                        auto_selected: true,
-                        ablation_kl: chosen.ablation_mean_kl,
-                        ablation_flips: chosen.ablation_top1_flips,
-                    });
-                }
-            }
-        } else {
-            for n in &opts.neurons {
-                resolved_slots.push(ResolvedSlotMeta { slot: n.slot.unwrap_or(0), auto_selected: false, ablation_kl: None, ablation_flips: None });
-            }
-        }
+        let (resolved_slots, auto_slots_selected, protected_modified_slots) =
+            resolve_neuron_slots(self, opts)?;
 
         let core = self.fit_swiglu_neurons_core(opts, &resolved_slots)?;
 
@@ -548,27 +506,60 @@ impl Session {
             });
         }
 
-        // 3. Fit all K L-BFGS SiLU gates in parallel (with optional focal pass & bf16 snap!).
-        let gate_fits: Vec<_> = prepared_neurons
+        // 3. Fit all K L-BFGS SiLU gates in parallel (per-neuron tag-filtered negatives, K-fold CV
+        // + optional auto-l2, optional ridge-v & focal pass, and exact bf16 weight snap!).
+        let n_neg_traces = opts.neg_traces.len();
+        let fit_results: Vec<_> = prepared_neurons
             .par_iter()
             .map(|pn| {
                 let nspec = &opts.neurons[pn.spec_idx];
+                let skip = excluded_neg_trace_set(
+                    n_neg_traces,
+                    &opts.neg_trace_tags,
+                    &nspec.exclude_neg_trace_indices,
+                    &nspec.exclude_neg_tags,
+                );
+                let (neg_rows, _) = filter_neg_traces(&x_neg_traces, &neg_trace_meta, &skip);
                 let use_focal = nspec.focal_pass.unwrap_or(opts.focal_pass);
-                fit_silu_gate_lbfgs(
-                    &pn.x_pos,
-                    &x_neg_traces,
-                    &pn.x_neg_prompts,
-                    &GateFitParams {
-                        pos_tgt: nspec.pos_tgt.unwrap_or(opts.pos_tgt),
-                        neg_tgt: nspec.neg_tgt.unwrap_or(opts.neg_tgt),
-                        l2: nspec.l2.unwrap_or(opts.l2),
-                        neg_weight: nspec.neg_weight.unwrap_or(opts.neg_weight),
-                        max_iter: nspec.max_iter.unwrap_or(opts.max_iter),
-                        focal_top_k: if use_focal { opts.focal_top_k } else { 0 },
-                        focal_boost: opts.focal_boost,
-                        round_weights_bf16: opts.round_weights_bf16,
-                    },
-                )
+                let use_ridge_v = nspec.ridge_v.unwrap_or(opts.ridge_v);
+                let mut params = GateFitParams {
+                    pos_tgt: nspec.pos_tgt.unwrap_or(opts.pos_tgt),
+                    neg_tgt: nspec.neg_tgt.unwrap_or(opts.neg_tgt),
+                    l2: nspec.l2.unwrap_or(opts.l2),
+                    neg_weight: nspec.neg_weight.unwrap_or(opts.neg_weight),
+                    max_iter: nspec.max_iter.unwrap_or(opts.max_iter),
+                    focal_top_k: if use_focal { opts.focal_top_k } else { 0 },
+                    focal_boost: opts.focal_boost,
+                    round_weights_bf16: opts.round_weights_bf16,
+                    ridge_v: use_ridge_v,
+                    ridge_v_alpha: opts.ridge_v_alpha,
+                    ridge_v_lambda: opts.ridge_v_lambda,
+                };
+                let cv = if opts.cv_folds >= 2 && pn.x_pos.len() >= 2 {
+                    let grid = if nspec.l2.is_some() {
+                        &[][..]
+                    } else {
+                        opts.auto_l2_grid.as_slice()
+                    };
+                    let rep = run_kfold_cv_and_select_l2(
+                        &pn.x_pos,
+                        &neg_rows,
+                        &pn.x_neg_prompts,
+                        &params,
+                        opts.cv_folds,
+                        grid,
+                    );
+                    if let Some(ref c) = rep {
+                        if !grid.is_empty() {
+                            params.l2 = c.selected_l2;
+                        }
+                    }
+                    rep
+                } else {
+                    None
+                };
+                let gf = fit_silu_gate_lbfgs(&pn.x_pos, &neg_rows, &pn.x_neg_prompts, &params);
+                (gf, cv, skip, neg_rows.len())
             })
             .collect();
 
@@ -597,13 +588,18 @@ impl Session {
         let cur_w2 = orig_source
             .load(&dense.down)
             .map_err(|e| LqlError::exec("fit_swiglu_neurons load w2 failed", e))?;
+        let (w1_t_max, w3_t_max, w2_t_max) = if opts.check_quant_safety {
+            (tensor_max_abs(&cur_w1), tensor_max_abs(&cur_w3), tensor_max_abs(&cur_w2))
+        } else {
+            (1.0, 1.0, 1.0)
+        };
 
         let mut dw1 = vec![0.0f64; d_ff * hidden];
         let mut dw3 = vec![0.0f64; d_ff * hidden];
         let mut dw2 = vec![0.0f64; hidden * d_ff];
-        let mut w2_norms = Vec::with_capacity(prepared_neurons.len());
+        let mut w2_cols: Vec<(Vec<f64>, f64)> = Vec::with_capacity(prepared_neurons.len());
 
-        for (pn, gf) in prepared_neurons.iter().zip(&gate_fits) {
+        for (pn, (gf, _, _, _)) in prepared_neurons.iter().zip(&fit_results) {
             let nspec = &opts.neurons[pn.spec_idx];
             let slot = resolved_slots[pn.spec_idx].slot;
             let (w2_col, w2_norm) = solve_ballast_w2_column(
@@ -625,8 +621,6 @@ impl Session {
                 nspec.max_w2_norm.or(opts.max_w2_norm),
                 opts.round_weights_bf16,
             )?;
-            w2_norms.push(w2_norm);
-
             for j in 0..hidden {
                 let idx = slot * hidden + j;
                 dw1[idx] = (gf.u[j] as f64) - (cur_w1[idx] as f64);
@@ -638,6 +632,7 @@ impl Session {
                     dw2[idx] = w2_col[r] - (cur_w2[idx] as f64);
                 }
             }
+            w2_cols.push((w2_col, w2_norm));
         }
 
         // 5. Build ONE atomic multi-neuron overlay and verify all K neurons + decode top_neg_leaks.
@@ -672,7 +667,9 @@ impl Session {
         .map_err(|e| LqlError::exec("fit_swiglu_neurons prepare cand operands failed", e))?;
 
         let mut outcomes = Vec::with_capacity(prepared_neurons.len());
-        for ((pn, gf), w2_col_norm) in prepared_neurons.iter().zip(&gate_fits).zip(w2_norms) {
+        for ((pn, (gf, cv, skip, neg_used)), (w2_col, w2_col_norm)) in
+            prepared_neurons.iter().zip(fit_results).zip(w2_cols)
+        {
             let nspec = &opts.neurons[pn.spec_idx];
             let sm = &resolved_slots[pn.spec_idx];
             let k_toks = pn.resolved_targets.len();
@@ -717,34 +714,32 @@ impl Session {
                 })
                 .collect();
 
-            let top_neg_leaks: Vec<SwigluNegLeak> = collect_top_neg_leaks(
+            let (neg_rows, neg_meta) = filter_neg_traces(&x_neg_traces, &neg_trace_meta, &skip);
+            let quant_safety = opts.check_quant_safety.then(|| {
+                eval_quant_safety(
+                    &gf.u,
+                    &gf.v,
+                    &w2_col,
+                    gf.snr,
+                    w1_t_max,
+                    w3_t_max,
+                    w2_t_max,
+                    &pn.x_pos,
+                    &neg_rows,
+                    &pn.x_neg_prompts,
+                )
+            });
+            let top_neg_leaks = decode_top_neg_leaks(
+                tokenizer,
                 &gf.u,
                 &gf.v,
-                &x_neg_traces,
+                &neg_rows,
+                &neg_meta,
+                &neg_trace_ids,
                 &pn.x_neg_prompts,
+                &pn.neg_prompt_ids,
                 opts.top_neg_leaks_k,
-            )
-            .into_iter()
-            .map(|lk| {
-                let (source, trace_index, ids, pos) = if lk.is_neg_prompt {
-                    let ids = &pn.neg_prompt_ids[lk.idx];
-                    ("neg_prompt", lk.idx, ids.as_slice(), ids.len().saturating_sub(1))
-                } else {
-                    let (ti, p) = neg_trace_meta[lk.idx];
-                    ("neg_trace", ti, neg_trace_ids[ti].as_slice(), p)
-                };
-                let (token, context) = decode_token_window(tokenizer, ids, pos);
-                SwigluNegLeak {
-                    source,
-                    trace_index,
-                    token_pos: pos,
-                    activation: lk.activation,
-                    gate_pre: lk.gate_pre,
-                    token,
-                    context,
-                }
-            })
-            .collect();
+            );
 
             let u_norm = gf.u.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
             let v_norm = gf.v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
@@ -756,6 +751,7 @@ impl Session {
                 auto_slot_ablation_flips: sm.ablation_flips,
                 focal_pass_applied: gf.focal_pass_applied,
                 pos_samples: pn.x_pos.len(),
+                neg_trace_samples_used: neg_used,
                 neg_prompt_samples: pn.x_neg_prompts.len(),
                 lbfgs_iterations: gf.iterations,
                 final_loss: gf.final_loss,
@@ -767,6 +763,8 @@ impl Session {
                 u_norm,
                 v_norm,
                 w2_col_norm,
+                cv,
+                quant_safety,
                 token_outcomes,
                 top_neg_leaks,
             });

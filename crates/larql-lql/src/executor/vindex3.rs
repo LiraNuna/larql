@@ -36,6 +36,7 @@ mod export_safetensors;
 mod export_weight;
 mod fit_swiglu;
 mod fit_swiglu_capture;
+mod fit_swiglu_cv;
 mod fit_swiglu_multi;
 mod fit_swiglu_opt;
 mod generate;
@@ -95,6 +96,7 @@ pub use export_weight::WeightRead;
 pub use fit_swiglu::{
     FitSwigluNeuronOptions, FitSwigluNeuronReport, FitSwigluTokenDelta, SwigluTokenDeltaOutcome,
 };
+pub use fit_swiglu_cv::{SwigluCvGridEntry, SwigluCvReport, SwigluQuantSafety};
 pub use fit_swiglu_multi::{
     FitSwigluNeuronsOptions, FitSwigluNeuronsReport, SwigluNegLeak, SwigluNeuronFitOutcome,
     SwigluNeuronSpec,
