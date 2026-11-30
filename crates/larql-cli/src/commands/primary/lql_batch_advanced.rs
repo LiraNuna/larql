@@ -642,6 +642,7 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
             .unwrap_or(d.auto_slot_max_ablation_tokens),
         exclude_slots: rec.exclude_slots.clone().unwrap_or_default(),
         protect_modified_slots: rec.protect_modified_slots.unwrap_or(d.protect_modified_slots),
+        capture_workers: rec.workers.unwrap_or(d.capture_workers),
         dry_run: rec.dry_run.unwrap_or(false),
         verify_kl_traces,
         verify_rollout,

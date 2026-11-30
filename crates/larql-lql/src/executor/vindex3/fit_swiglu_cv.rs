@@ -559,3 +559,108 @@ pub(super) fn resolve_neuron_slots(
     }
     Ok((resolved, auto_cnt, scan.protected_modified_slots))
 }
+
+pub(super) struct NeuronBatchMeta {
+    pub spec_idx: usize,
+    pub resolved_targets: Vec<(u32, String, f32)>,
+    pub target_ids: Vec<u32>,
+    pub jac_n: usize,
+    pub pos_range: (usize, usize),
+    pub neg_range: (usize, usize),
+    pub hnw: f64,
+}
+
+pub(super) fn validate_and_build_batch_jobs(
+    opts: &super::fit_swiglu_multi::FitSwigluNeuronsOptions,
+    resolved_slots: &[ResolvedSlotMeta],
+    tokenizer: &larql_vindex::tokenizers::Tokenizer,
+    bos_token: Option<u32>,
+    layer: usize,
+    d_ff: usize,
+    vocab_size: usize,
+) -> Result<(Vec<super::fit_swiglu_capture::BatchPromptJob>, Vec<NeuronBatchMeta>), crate::error::LqlError>
+{
+    let mut seen_slots = std::collections::BTreeSet::new();
+    for (i, (n, sm)) in opts.neurons.iter().zip(resolved_slots).enumerate() {
+        if sm.slot >= d_ff {
+            return Err(crate::error::LqlError::Execution(format!(
+                "fit_swiglu_neurons: neurons[{i}] slot {} out of range for L{layer} width {d_ff}",
+                sm.slot
+            )));
+        }
+        if !seen_slots.insert(sm.slot) {
+            return Err(crate::error::LqlError::Execution(format!(
+                "fit_swiglu_neurons: duplicate slot {} in `neurons`",
+                sm.slot
+            )));
+        }
+        if n.pos_prompts.is_empty() || n.token_deltas.is_empty() {
+            return Err(crate::error::LqlError::Execution(format!(
+                "fit_swiglu_neurons: neurons[{i}] (`{}`) requires non-empty `pos_prompts` and `token_deltas`",
+                n.id
+            )));
+        }
+        if opts.neg_traces.is_empty() && n.neg_prompts.is_empty() {
+            return Err(crate::error::LqlError::Execution(format!(
+                "fit_swiglu_neurons: neurons[{i}] (`{}`) requires shared `neg_traces` or `neg_prompts`",
+                n.id
+            )));
+        }
+    }
+
+    let mut all_jobs = Vec::new();
+    let mut metas = Vec::with_capacity(opts.neurons.len());
+    for (si, nspec) in opts.neurons.iter().enumerate() {
+        let mut resolved_targets = Vec::with_capacity(nspec.token_deltas.len());
+        for td in &nspec.token_deltas {
+            let (tid, label) =
+                super::dla_math::resolve_dla_target(tokenizer, &td.target, "token_deltas", vocab_size)?;
+            resolved_targets.push((tid, label, td.delta));
+        }
+        let target_ids: Vec<u32> = resolved_targets.iter().map(|(id, _, _)| *id).collect();
+        let jac_n = nspec
+            .jacobian_samples
+            .unwrap_or(opts.jacobian_samples)
+            .max(1)
+            .min(nspec.pos_prompts.len());
+        let pos_start = all_jobs.len();
+        for (pi, pr) in nspec.pos_prompts.iter().enumerate() {
+            let prompt_ids = super::encode_raw_prompt(tokenizer, pr, bos_token)?;
+            if prompt_ids.is_empty() {
+                return Err(crate::error::LqlError::Execution(format!(
+                    "fit_swiglu_neurons: `{}` pos_prompts[{pi}] encoded to zero tokens",
+                    nspec.id
+                )));
+            }
+            let need_jac = pi < jac_n;
+            all_jobs.push(super::fit_swiglu_capture::BatchPromptJob {
+                prompt_ids,
+                need_jac,
+                target_ids: if need_jac { target_ids.clone() } else { Vec::new() },
+            });
+        }
+        let pos_end = all_jobs.len();
+        let neg_start = all_jobs.len();
+        for pr in &nspec.neg_prompts {
+            let prompt_ids = super::encode_raw_prompt(tokenizer, pr, bos_token)?;
+            if !prompt_ids.is_empty() {
+                all_jobs.push(super::fit_swiglu_capture::BatchPromptJob {
+                    prompt_ids,
+                    need_jac: false,
+                    target_ids: Vec::new(),
+                });
+            }
+        }
+        let neg_end = all_jobs.len();
+        metas.push(NeuronBatchMeta {
+            spec_idx: si,
+            resolved_targets,
+            target_ids,
+            jac_n,
+            pos_range: (pos_start, pos_end),
+            neg_range: (neg_start, neg_end),
+            hnw: nspec.hard_neg_weight.unwrap_or(opts.hard_neg_weight).max(1e-6),
+        });
+    }
+    Ok((all_jobs, metas))
+}

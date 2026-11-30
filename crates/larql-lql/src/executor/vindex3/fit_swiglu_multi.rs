@@ -22,16 +22,15 @@ use serde::Serialize;
 use super::diff_rollout::{DiffRolloutOptions, DiffRolloutReport};
 use super::diff_seq_kl_batch::{DiffSeqKlBatchOptions, DiffSeqKlBatchReport, SeqKlBatchItem};
 use super::disk_cache::prefix_state_fingerprint;
-use super::dla_math::resolve_dla_target;
 use super::fit_swiglu::{FitSwigluTokenDelta, SwigluTokenDeltaOutcome};
 use super::fit_swiglu_capture::{
-    capture_prompt_for_swiglu, capture_trace_ffn_inputs, compute_lm_head_mean_row,
+    capture_prompts_batch_for_swiglu, capture_trace_ffn_inputs, compute_lm_head_mean_row,
     eval_target_logits_resumed, solve_ballast_w2_column, PosCapture,
 };
 use super::fit_swiglu_cv::{
     decode_top_neg_leaks, eval_quant_safety, excluded_neg_trace_set, filter_neg_traces,
-    resolve_neuron_slots, run_kfold_cv_and_select_l2, tensor_max_abs, ResolvedSlotMeta,
-    SwigluCvReport, SwigluQuantSafety,
+    resolve_neuron_slots, run_kfold_cv_and_select_l2, tensor_max_abs,
+    validate_and_build_batch_jobs, ResolvedSlotMeta, SwigluCvReport, SwigluQuantSafety,
 };
 use super::fit_swiglu_opt::{fit_silu_gate_lbfgs, GateFitParams};
 use super::nullspace_math::NullspaceTraceSpec;
@@ -103,6 +102,8 @@ pub struct FitSwigluNeuronsOptions {
     pub auto_slot_max_ablation_tokens: usize,
     pub exclude_slots: Vec<usize>,
     pub protect_modified_slots: bool,
+    /// Parallel worker threads for prompt capture & shared-prefix KV branching (default `2`).
+    pub capture_workers: usize,
     pub dry_run: bool,
     pub verify_kl_traces: Vec<SeqKlBatchItem>,
     pub verify_rollout: Option<DiffRolloutOptions>,
@@ -141,6 +142,7 @@ impl Default for FitSwigluNeuronsOptions {
             auto_slot_max_ablation_tokens: 512,
             exclude_slots: Vec::new(),
             protect_modified_slots: true,
+            capture_workers: 2,
             dry_run: false,
             verify_kl_traces: Vec::new(),
             verify_rollout: None,
@@ -204,6 +206,7 @@ pub struct FitSwigluNeuronsReport {
     pub round_weights_bf16: bool,
     pub shared_neg_trace_tokens: usize,
     pub resumed_passes: usize,
+    pub prefix_branched_prompts: usize,
     pub ballast_dims_zeroed: usize,
     pub max_ballast_drift: f64,
     pub total_overlay_frobenius_norm: f64,
@@ -231,6 +234,7 @@ struct MultiCoreResult {
     layer: usize,
     shared_neg_trace_tokens: usize,
     resumed_passes: usize,
+    prefix_branched_prompts: usize,
     ballast_dims_zeroed: usize,
     max_ballast_drift: f64,
     total_overlay_frobenius_norm: f64,
@@ -286,6 +290,7 @@ impl Session {
             round_weights_bf16: opts.round_weights_bf16,
             shared_neg_trace_tokens: core.shared_neg_trace_tokens,
             resumed_passes: core.resumed_passes,
+            prefix_branched_prompts: core.prefix_branched_prompts,
             ballast_dims_zeroed: core.ballast_dims_zeroed,
             max_ballast_drift: core.max_ballast_drift,
             total_overlay_frobenius_norm: core.total_overlay_frobenius_norm,
@@ -354,34 +359,16 @@ impl Session {
         let vocab_size = output_op.projection.shape[0];
         let logit_mult = output_op.multiplier.unwrap_or(1.0) as f32;
 
-        // Validate unique slots & non-empty prompts/deltas.
-        let mut seen_slots = BTreeSet::new();
-        for (i, (n, sm)) in opts.neurons.iter().zip(resolved_slots).enumerate() {
-            if sm.slot >= d_ff {
-                return Err(LqlError::Execution(format!(
-                    "fit_swiglu_neurons: neurons[{i}] slot {} out of range for L{layer} width {d_ff}",
-                    sm.slot
-                )));
-            }
-            if !seen_slots.insert(sm.slot) {
-                return Err(LqlError::Execution(format!(
-                    "fit_swiglu_neurons: duplicate slot {} in `neurons`",
-                    sm.slot
-                )));
-            }
-            if n.pos_prompts.is_empty() || n.token_deltas.is_empty() {
-                return Err(LqlError::Execution(format!(
-                    "fit_swiglu_neurons: neurons[{i}] (`{}`) requires non-empty `pos_prompts` and `token_deltas`",
-                    n.id
-                )));
-            }
-            if opts.neg_traces.is_empty() && n.neg_prompts.is_empty() {
-                return Err(LqlError::Execution(format!(
-                    "fit_swiglu_neurons: neurons[{i}] (`{}`) requires shared `neg_traces` or `neg_prompts`",
-                    n.id
-                )));
-            }
-        }
+        // Validate unique slots and build unified batch prompt jobs across all K neurons.
+        let (all_jobs, metas) = validate_and_build_batch_jobs(
+            opts,
+            resolved_slots,
+            tokenizer,
+            *bos_token,
+            layer,
+            d_ff,
+            vocab_size,
+        )?;
 
         let (orig_ops, orig_overrides, orig_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
@@ -424,81 +411,44 @@ impl Session {
             neg_trace_ids.push(prompt_ids);
         }
 
-        // 2. Capture per-neuron `pos_prompts` & `neg_prompts`.
-        let mut prepared_neurons: Vec<PreparedNeuronData> = Vec::with_capacity(opts.neurons.len());
-        for (si, nspec) in opts.neurons.iter().enumerate() {
-            let mut resolved_targets = Vec::with_capacity(nspec.token_deltas.len());
-            for td in &nspec.token_deltas {
-                let (tid, label) =
-                    resolve_dla_target(tokenizer, &td.target, "token_deltas", vocab_size)?;
-                resolved_targets.push((tid, label, td.delta));
-            }
-            let target_ids: Vec<u32> = resolved_targets.iter().map(|(id, _, _)| *id).collect();
-            let jac_n = nspec
-                .jacobian_samples
-                .unwrap_or(opts.jacobian_samples)
-                .max(1)
-                .min(nspec.pos_prompts.len());
+        // 2. Capture ALL `pos_prompts` + `neg_prompts` across all K neurons in ONE batch
+        //    with automatic shared-prefix KV branching + parallel capture!
 
-            let mut pos_caps = Vec::with_capacity(nspec.pos_prompts.len());
-            for (pi, pr) in nspec.pos_prompts.iter().enumerate() {
-                let prompt_ids = encode_raw_prompt(tokenizer, pr, *bos_token)?;
-                if prompt_ids.is_empty() {
-                    return Err(LqlError::Execution(format!(
-                        "fit_swiglu_neurons: `{}` pos_prompts[{pi}] encoded to zero tokens",
-                        nspec.id
-                    )));
-                }
-                let (cap, resumed) = capture_prompt_for_swiglu(
-                    runtime,
-                    &orig_ops,
-                    prepared_cache,
-                    state_fp.as_deref(),
-                    soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
-                    &prompt_ids,
-                    layer,
-                    last_layer,
-                    pi < jac_n,
-                    (pi < jac_n).then_some(target_ids.as_slice()),
-                )?;
-                if resumed {
-                    resumed_passes += 1;
-                }
-                pos_caps.push(cap);
+        let batch_cap = capture_prompts_batch_for_swiglu(
+            runtime,
+            &orig_ops,
+            prepared_cache,
+            state_fp.as_deref(),
+            soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
+            &all_jobs,
+            layer,
+            last_layer,
+            opts.capture_workers.max(1),
+        )?;
+        resumed_passes += batch_cap.resumed_passes;
+        let prefix_branched_prompts = batch_cap.prefix_branched_prompts;
+        let mut cap_slots: Vec<Option<PosCapture>> =
+            batch_cap.captures.into_iter().map(Some).collect();
+
+        let mut prepared_neurons: Vec<PreparedNeuronData> = Vec::with_capacity(metas.len());
+        for m in metas {
+            let mut pos_caps = Vec::with_capacity(m.pos_range.1 - m.pos_range.0);
+            for slot in &mut cap_slots[m.pos_range.0..m.pos_range.1] {
+                pos_caps.push(slot.take().expect("pos capture"));
             }
             let x_pos: Vec<Vec<f32>> = pos_caps.iter().map(|c| c.ffn_in_last.clone()).collect();
-
-            let hnw = nspec.hard_neg_weight.unwrap_or(opts.hard_neg_weight).max(1e-6);
-            let mut x_neg_prompts = Vec::with_capacity(nspec.neg_prompts.len());
-            let mut neg_prompt_ids = Vec::with_capacity(nspec.neg_prompts.len());
-            for pr in &nspec.neg_prompts {
-                let prompt_ids = encode_raw_prompt(tokenizer, pr, *bos_token)?;
-                if prompt_ids.is_empty() {
-                    continue;
-                }
-                let (cap, resumed) = capture_prompt_for_swiglu(
-                    runtime,
-                    &orig_ops,
-                    prepared_cache,
-                    state_fp.as_deref(),
-                    soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
-                    &prompt_ids,
-                    layer,
-                    last_layer,
-                    false,
-                    None,
-                )?;
-                if resumed {
-                    resumed_passes += 1;
-                }
-                x_neg_prompts.push((cap.ffn_in_last, hnw));
-                neg_prompt_ids.push(prompt_ids);
+            let mut x_neg_prompts = Vec::with_capacity(m.neg_range.1 - m.neg_range.0);
+            let mut neg_prompt_ids = Vec::with_capacity(m.neg_range.1 - m.neg_range.0);
+            for slot in &mut cap_slots[m.neg_range.0..m.neg_range.1] {
+                let c = slot.take().expect("neg capture");
+                x_neg_prompts.push((c.ffn_in_last, m.hnw));
+                neg_prompt_ids.push(c.prompt_ids);
             }
             prepared_neurons.push(PreparedNeuronData {
-                spec_idx: si,
-                resolved_targets,
-                target_ids,
-                jac_n,
+                spec_idx: m.spec_idx,
+                resolved_targets: m.resolved_targets,
+                target_ids: m.target_ids,
+                jac_n: m.jac_n,
                 pos_caps,
                 x_pos,
                 x_neg_prompts,
@@ -782,6 +732,7 @@ impl Session {
             layer,
             shared_neg_trace_tokens: x_neg_traces.len(),
             resumed_passes,
+            prefix_branched_prompts,
             ballast_dims_zeroed,
             max_ballast_drift,
             total_overlay_frobenius_norm,

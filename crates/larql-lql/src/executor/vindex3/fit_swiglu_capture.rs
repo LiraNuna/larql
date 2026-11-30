@@ -1,12 +1,16 @@
 //! Forward-pass activation capture, resumed verification, and vocab-mean `lm_head` centering
 //! helpers for [`super::fit_swiglu`].
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
 use larql_inference::vindex3::PlaneEvent;
+use larql_kv::CanonicalKvState;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
-    prefill_prepared_embeds, prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest,
-    Plane, ResumePoint,
+    prefill_prepared, prefill_prepared_embeds, prefill_prepared_hidden_resumed, BatchTapOutput,
+    BatchTapRequest, Plane, ResumePoint,
 };
 use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, LayerPlan};
 use larql_vindex::tokenizers::Tokenizer;
@@ -14,9 +18,12 @@ use rayon::prelude::*;
 
 use super::dla_math::load_two_rows;
 use super::fit_swiglu_opt::{round_f64_to_bf16, solve_small_linear};
+use super::prefix_cache;
 use super::solve_head_math::{norm_vjp, scale_layer_u};
 use super::v3_continuation;
 use crate::error::LqlError;
+
+const MIN_BRANCH_PREFIX_TOKENS: usize = 16;
 
 pub(super) struct PosCapture {
     pub prompt_ids: Vec<u32>,
@@ -459,4 +466,299 @@ pub(super) fn solve_ballast_w2_column(
     }
     w2_norm = w2_col.iter().map(|x| x * x).sum::<f64>().sqrt();
     Ok((w2_col, w2_norm))
+}
+
+/// One prompt job in a batched SwiGLU activation capture (spanning `pos_prompts` & `neg_prompts`).
+pub(super) struct BatchPromptJob {
+    pub prompt_ids: Vec<u32>,
+    pub need_jac: bool,
+    pub target_ids: Vec<u32>,
+}
+
+pub(super) struct BatchCaptureStats {
+    pub captures: Vec<PosCapture>,
+    pub resumed_passes: usize,
+    pub prefix_branched_prompts: usize,
+}
+
+fn lcp_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Capture `ffn_input[layer]` (plus optional Jacobian taps) for a batch of prompts using:
+/// 1. `layer_L` cache resume for cached prompts,
+/// 2. **Shared-prefix KV branching** for clusters sharing `>= 16` leading tokens (e.g. 5-shot
+///    GSM8K prompts sharing a 430-token few-shot header — prefilled ONCE, cloned per prompt!),
+/// 3. Parallel execution across `workers` threads via `std::thread::scope`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture_prompts_batch_for_swiglu(
+    runtime: &super::V3Runtime,
+    ops: &PreparedOperands,
+    prepared_cache: &super::PreparedCache,
+    state_fp: Option<&str>,
+    soft_prompt_embeds: Option<&[Vec<f32>]>,
+    jobs: &[BatchPromptJob],
+    layer: usize,
+    last_layer: usize,
+    workers: usize,
+) -> Result<BatchCaptureStats, LqlError> {
+    let n = jobs.len();
+    if n == 0 {
+        return Ok(BatchCaptureStats {
+            captures: Vec::new(),
+            resumed_passes: 0,
+            prefix_branched_prompts: 0,
+        });
+    }
+    let slots: Vec<Mutex<Option<PosCapture>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let mut cached_or_singleton: Vec<usize> = Vec::new();
+    let mut uncached: Vec<usize> = Vec::new();
+    let can_branch = prefix_cache::plan_supports_prefix_cache(runtime);
+
+    for (i, job) in jobs.iter().enumerate() {
+        let has_hit = soft_prompt_embeds.is_none()
+            && state_fp
+                .and_then(|fp| prepared_cache.get_state_layer_at_most(fp, &job.prompt_ids, layer))
+                .is_some();
+        if has_hit || !can_branch {
+            cached_or_singleton.push(i);
+        } else {
+            uncached.push(i);
+        }
+    }
+
+    // Group uncached prompts lexicographically into clusters sharing `>= MIN_BRANCH_PREFIX_TOKENS`.
+    let mut branch_clusters: Vec<(usize, Vec<usize>)> = Vec::new();
+    if uncached.len() >= 2 {
+        uncached.sort_by(|&a, &b| jobs[a].prompt_ids.cmp(&jobs[b].prompt_ids));
+        let mut cur: Vec<usize> = vec![uncached[0]];
+        for &idx in &uncached[1..] {
+            let prev = *cur.last().unwrap();
+            if lcp_len(&jobs[prev].prompt_ids, &jobs[idx].prompt_ids) >= MIN_BRANCH_PREFIX_TOKENS {
+                cur.push(idx);
+            } else {
+                flush_prefix_cluster(cur, jobs, &mut branch_clusters, &mut cached_or_singleton);
+                cur = vec![idx];
+            }
+        }
+        flush_prefix_cluster(cur, jobs, &mut branch_clusters, &mut cached_or_singleton);
+    } else {
+        cached_or_singleton.extend(uncached);
+    }
+
+    let resumed_passes = AtomicUsize::new(0);
+    let prefix_branched_prompts = AtomicUsize::new(0);
+    let plan = runtime.plan();
+
+    // 1. Run each shared-prefix cluster: prefill common prefix ONCE into `CanonicalKvState`, then
+    // run short suffixes in parallel across `workers` threads!
+    for (plen, members) in branch_clusters {
+        let prefix_ids = &jobs[members[0]].prompt_ids[..plen];
+        let mut shared_kv = CanonicalKvState::new();
+        if let Some(embeds) = soft_prompt_embeds {
+            prefill_prepared_embeds(plan, ops, embeds, runtime.backend(), &mut shared_kv)
+                .map_err(|e| LqlError::exec("fit_swiglu prefix-branch soft-prompt failed", e))?;
+        }
+        prefill_prepared(plan, ops, prefix_ids, runtime.backend(), &mut shared_kv)
+            .map_err(|e| LqlError::exec("fit_swiglu shared prefix prefill failed", e))?;
+
+        let w = workers.max(1).min(members.len());
+        let next = AtomicUsize::new(0);
+        let first_err: Mutex<Option<LqlError>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..w {
+                scope.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= members.len() || first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let ji = members[k];
+                    let job = &jobs[ji];
+                    let suffix_ids = &job.prompt_ids[plen..];
+                    match capture_suffix_from_kv(
+                        runtime,
+                        ops,
+                        &shared_kv,
+                        &job.prompt_ids,
+                        suffix_ids,
+                        layer,
+                        last_layer,
+                        job.need_jac,
+                        job.need_jac.then_some(job.target_ids.as_slice()),
+                    ) {
+                        Ok(cap) => {
+                            *slots[ji].lock().unwrap() = Some(cap);
+                            prefix_branched_prompts.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
+
+    // 2. Run cached & singleton prompts in parallel across `workers` threads.
+    if !cached_or_singleton.is_empty() {
+        let w = workers.max(1).min(cached_or_singleton.len());
+        let next = AtomicUsize::new(0);
+        let first_err: Mutex<Option<LqlError>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..w {
+                scope.spawn(|| loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= cached_or_singleton.len() || first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let ji = cached_or_singleton[k];
+                    let job = &jobs[ji];
+                    match capture_prompt_for_swiglu(
+                        runtime,
+                        ops,
+                        prepared_cache,
+                        state_fp,
+                        soft_prompt_embeds,
+                        &job.prompt_ids,
+                        layer,
+                        last_layer,
+                        job.need_jac,
+                        job.need_jac.then_some(job.target_ids.as_slice()),
+                    ) {
+                        Ok((cap, resumed)) => {
+                            if resumed {
+                                resumed_passes.fetch_add(1, Ordering::Relaxed);
+                            }
+                            *slots[ji].lock().unwrap() = Some(cap);
+                        }
+                        Err(e) => {
+                            let mut g = first_err.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(e);
+        }
+    }
+
+    let captures = slots
+        .into_iter()
+        .map(|s| s.into_inner().unwrap().expect("captured prompt slot"))
+        .collect();
+    Ok(BatchCaptureStats {
+        captures,
+        resumed_passes: resumed_passes.into_inner(),
+        prefix_branched_prompts: prefix_branched_prompts.into_inner(),
+    })
+}
+
+fn flush_prefix_cluster(
+    cur: Vec<usize>,
+    jobs: &[BatchPromptJob],
+    clusters: &mut Vec<(usize, Vec<usize>)>,
+    singletons: &mut Vec<usize>,
+) {
+    if cur.len() < 2 {
+        singletons.extend(cur);
+        return;
+    }
+    let first = &jobs[cur[0]].prompt_ids;
+    let mut min_lcp = first.len().saturating_sub(1);
+    for &idx in &cur[1..] {
+        let ids = &jobs[idx].prompt_ids;
+        let l = lcp_len(first, ids).min(ids.len().saturating_sub(1));
+        min_lcp = min_lcp.min(l);
+    }
+    if min_lcp >= MIN_BRANCH_PREFIX_TOKENS {
+        clusters.push((min_lcp, cur));
+    } else {
+        singletons.extend(cur);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_suffix_from_kv(
+    runtime: &super::V3Runtime,
+    ops: &PreparedOperands,
+    shared_kv: &CanonicalKvState,
+    full_ids: &[u32],
+    suffix_ids: &[u32],
+    layer: usize,
+    last_layer: usize,
+    need_jac: bool,
+    target_ids: Option<&[u32]>,
+) -> Result<PosCapture, LqlError> {
+    let plan = runtime.plan();
+    let mut kv = shared_kv.clone();
+    let mut tap_req = BatchTapRequest::default();
+    if need_jac && plan.layers[layer].post_ffn_norm.is_some() {
+        tap_req.ffn_down_output.insert(layer);
+    }
+    let mut tap_out = BatchTapOutput::default();
+    let mut ffn_in_last: Option<Vec<f32>> = None;
+    let mut final_pre_last: Option<Vec<f32>> = None;
+
+    let mut sink = |event: PlaneEvent| {
+        if let PlaneEvent::Layer { index, trace } = event {
+            if index == layer {
+                ffn_in_last = trace.ffn_input.last().cloned();
+            }
+            if need_jac && index == last_layer {
+                if let Plane::Rows(rows) = &trace.post_layer {
+                    final_pre_last = rows.last().cloned();
+                }
+            }
+        }
+        Ok(())
+    };
+    let taps_opt = (!tap_req.ffn_down_output.is_empty()).then_some((&tap_req, &mut tap_out));
+    prefill_prepared_hidden_resumed(
+        plan,
+        ops,
+        suffix_ids,
+        runtime.backend(),
+        &mut kv,
+        None,
+        &mut sink,
+        taps_opt,
+    )
+    .map_err(|e| LqlError::exec("fit_swiglu suffix capture failed", e))?;
+
+    let ffn_in = ffn_in_last.ok_or_else(|| {
+        LqlError::Execution(format!("fit_swiglu_neurons: missing suffix ffn_input at L{layer}"))
+    })?;
+    let down_out_last = tap_out
+        .ffn_down_output
+        .remove(&layer)
+        .and_then(|mut v| v.pop());
+    let before_logits = match (target_ids, final_pre_last.as_deref()) {
+        (Some(tids), Some(pre_fin)) => {
+            let normed = ops.apply_final_norm(runtime.backend(), pre_fin);
+            ops.head_over_normed_for_tokens(runtime.backend(), &normed, tids)
+                .map_err(|e| LqlError::exec("fit_swiglu_neurons suffix baseline logits failed", e))?
+                .ok_or_else(|| LqlError::Execution("no output head".into()))?
+        }
+        _ => Vec::new(),
+    };
+    Ok(PosCapture {
+        prompt_ids: full_ids.to_vec(),
+        ffn_in_last: ffn_in,
+        down_out_last,
+        final_pre_last,
+        resume_rows: None,
+        before_logits,
+    })
 }
