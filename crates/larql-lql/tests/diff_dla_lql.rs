@@ -1469,6 +1469,7 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         target_a: DlaTarget::Text("gamma".into()),
         target_b: DlaTarget::Text("alpha".into()),
         target_margin: Some(before_tgt.logit_diff + 0.15),
+        max_margin: None,
         target_delta: None,
     }];
     let protected = vec![SolveProtectedConstraint {
@@ -1491,7 +1492,15 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
     let rep = sess.solve_head_delta(&targets, &protected, &opts).unwrap();
     assert!(rep.applied);
     assert!(rep.edit_frobenius_norm > 0.0);
+    assert_eq!(rep.applied_delta_norm, rep.edit_frobenius_norm);
     assert_eq!(rep.max_ballast_drift, 0.0);
+    assert_eq!(rep.targets.len(), 1);
+    assert_eq!(rep.targets[0].id, "TGT_FIX");
+    assert!(rep.targets[0].satisfied);
+    assert!((rep.targets[0].target - (before_tgt.logit_diff + 0.15)).abs() < 1e-5);
+    assert_eq!(rep.protected.len(), 1);
+    assert_eq!(rep.protected[0].id, "PROT_HOLD");
+    assert!(rep.protected[0].delta.abs() < 0.01);
     assert!(
         rep.max_target_residual < 0.01,
         "expected tight target convergence, got residual {}",
@@ -1521,6 +1530,30 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
     assert!((after_tgt.logit_diff - (before_tgt.logit_diff + 0.15)).abs() < 0.01);
     assert!((after_prot.logit_diff - before_prot.logit_diff).abs() < 0.01);
     assert!((after_tgt.logit_diff - rep.probes[0].after_logit_diff).abs() < 1e-4);
+
+    // Verify `max_margin` upper-bound constraint pushes logit diff DOWNWARD cleanly!
+    let down_targets = vec![SolveTargetConstraint {
+        id: "TGT_CAP".into(),
+        prompt: "alpha beta gamma".into(),
+        target_a: DlaTarget::Text("gamma".into()),
+        target_b: DlaTarget::Text("alpha".into()),
+        target_margin: None,
+        max_margin: Some(after_tgt.logit_diff - 0.20),
+        target_delta: None,
+    }];
+    let down_rep = sess
+        .solve_head_delta(&down_targets, &protected, &opts)
+        .unwrap();
+    assert!(down_rep.applied);
+    assert!(down_rep.applied_delta_norm > 0.0);
+    assert!(down_rep.targets[0].satisfied);
+    assert!(
+        down_rep.targets[0].after <= after_tgt.logit_diff - 0.19,
+        "max_margin must drive margin down, got after={} vs before={}",
+        down_rep.targets[0].after,
+        after_tgt.logit_diff
+    );
+    assert!(down_rep.protected[0].delta.abs() < 0.01);
 
     // Must export cleanly to verified safetensors with 1 overridden tensor!
     let exp_dir = dir.path().join("solved_export");

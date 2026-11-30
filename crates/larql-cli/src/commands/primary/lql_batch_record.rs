@@ -1,0 +1,147 @@
+//! JSONL probe record schema for `larql lql --prompts-jsonl`.
+
+use larql_lql::operations::{BlendComponent, OverlayTargetSpec, SeqKlTeacher};
+use serde::Deserialize;
+use serde_json::Value;
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ProbeRecord {
+    #[serde(default)]
+    pub(super) id: Option<String>,
+    #[serde(default)]
+    pub(super) op: Option<String>,
+    #[serde(default)]
+    pub(super) prompt: Option<String>,
+    #[serde(default)]
+    pub(super) path: Option<String>,
+    #[serde(default, alias = "overlay_a", alias = "base", alias = "candidate")]
+    pub(super) path_a: Option<String>,
+    #[serde(
+        default,
+        alias = "overlay_b",
+        alias = "donor",
+        alias = "protect",
+        alias = "protected"
+    )]
+    pub(super) path_b: Option<String>,
+    #[serde(default)]
+    pub(super) weight: Option<f64>,
+    #[serde(default)]
+    pub(super) only_destructive: Option<bool>,
+    #[serde(default)]
+    pub(super) add_protected: Option<bool>,
+    #[serde(default)]
+    pub(super) output: Option<String>,
+    #[serde(default, alias = "source_checkpoint")]
+    pub(super) base_checkpoint: Option<String>,
+    #[serde(default)]
+    pub(super) overwrite: Option<bool>,
+    #[serde(default)]
+    pub(super) scale: Option<f64>,
+    #[serde(default)]
+    pub(super) statement: Option<String>,
+    #[serde(default, rename = "for", alias = "target_a")]
+    pub(super) for_target: Option<Value>,
+    #[serde(default, rename = "vs", alias = "target_b")]
+    pub(super) vs_target: Option<Value>,
+    #[serde(default)]
+    pub(super) layers: Option<Value>,
+    #[serde(default, alias = "top_neurons")]
+    pub(super) top_columns: Option<u32>,
+    #[serde(default)]
+    pub(super) top_heads: Option<u32>,
+    #[serde(default)]
+    pub(super) top_channels: Option<u32>,
+    #[serde(default)]
+    pub(super) top: Option<u32>,
+    #[serde(default)]
+    pub(super) max_tokens: Option<u32>,
+    #[serde(default)]
+    pub(super) targets: Option<Vec<OverlayTargetSpec>>,
+    #[serde(default)]
+    pub(super) layer: Option<usize>,
+    #[serde(default, alias = "neuron")]
+    pub(super) column: Option<usize>,
+    #[serde(default, alias = "neurons")]
+    pub(super) columns: Option<Vec<usize>>,
+    #[serde(default)]
+    pub(super) head: Option<usize>,
+    #[serde(default)]
+    pub(super) heads: Option<Value>,
+    #[serde(default)]
+    pub(super) matrix: Option<String>,
+    #[serde(default)]
+    pub(super) channel: Option<usize>,
+    #[serde(default)]
+    pub(super) channels: Option<Vec<usize>>,
+    #[serde(default)]
+    pub(super) tensor: Option<String>,
+    #[serde(default, alias = "overlays", alias = "components")]
+    pub(super) sources: Option<Vec<BlendComponent>>,
+    #[serde(default)]
+    pub(super) pairs: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) positions: Option<Vec<isize>>,
+    #[serde(default, alias = "query_pos")]
+    pub(super) position: Option<isize>,
+    #[serde(default, alias = "top_positions")]
+    pub(super) top_k: Option<usize>,
+    #[serde(default)]
+    pub(super) granularity: Option<String>,
+    #[serde(default)]
+    pub(super) target_probes: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) protected_probes: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) max_heads: Option<usize>,
+    #[serde(default)]
+    pub(super) collision_penalty: Option<f32>,
+    #[serde(default)]
+    pub(super) min_target_score: Option<f32>,
+    #[serde(default)]
+    pub(super) use_absolute: Option<bool>,
+    #[serde(default, alias = "mask_out")]
+    pub(super) head_mask_out: Option<String>,
+    #[serde(default)]
+    pub(super) continuous_weights: Option<bool>,
+    #[serde(default)]
+    pub(super) start_pos: Option<isize>,
+    #[serde(default)]
+    pub(super) end_pos: Option<isize>,
+    #[serde(default, alias = "teacher_side")]
+    pub(super) teacher: Option<SeqKlTeacher>,
+    #[serde(default)]
+    pub(super) top_tokens: Option<usize>,
+    #[serde(default)]
+    pub(super) buckets: Option<usize>,
+    #[serde(default)]
+    pub(super) include_per_token: Option<bool>,
+    #[serde(default)]
+    pub(super) ridge: Option<f64>,
+    #[serde(default)]
+    pub(super) protected_ridge: Option<f64>,
+    #[serde(default)]
+    pub(super) max_delta_norm: Option<f64>,
+    #[serde(default)]
+    pub(super) steps: Option<usize>,
+    #[serde(default)]
+    pub(super) tol: Option<f32>,
+    #[serde(default)]
+    pub(super) zero_ballast: Option<bool>,
+    #[serde(default)]
+    pub(super) dry_run: Option<bool>,
+    #[serde(default)]
+    pub(super) probes: Option<Vec<Value>>,
+    #[serde(default, alias = "protected_traces")]
+    pub(super) traces: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) near_flip_threshold: Option<f32>,
+    #[serde(default)]
+    pub(super) modules: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) rel_lam: Option<f64>,
+    #[serde(default)]
+    pub(super) apply_to_overlay: Option<bool>,
+    #[serde(default)]
+    pub(super) projector_out: Option<String>,
+}

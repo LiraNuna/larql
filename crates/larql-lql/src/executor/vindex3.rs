@@ -82,7 +82,7 @@ pub(crate) use session::*;
 pub use soft_prompt::{SoftPromptState, SoftPromptSummary};
 pub use solve_head_delta::{
     SolveHeadDeltaOptions, SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
-    SolvedHeadDeltaStat, SolvedProbeOutcome,
+    SolvedHeadDeltaStat, SolvedProbeOutcome, SolvedProtectedSummary, SolvedTargetSummary,
 };
 pub use superposition_audit::{
     AuditProbeSpec, AuditTraceSpec, AuditTraceSummary, MarginFlipEvent, SuperpositionAuditReport,

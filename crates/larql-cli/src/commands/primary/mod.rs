@@ -21,6 +21,7 @@ pub mod link_cmd;
 pub mod list_cmd;
 pub mod lql_batch;
 mod lql_batch_parse;
+mod lql_batch_record;
 pub mod lql_help;
 pub mod lql_session;
 pub mod model_cmd;

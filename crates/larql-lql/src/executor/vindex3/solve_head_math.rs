@@ -28,6 +28,7 @@ pub(super) struct CompiledProbe {
     pub token_id_b: u32,
     pub label_b: String,
     pub target_margin: Option<f32>,
+    pub max_margin: Option<f32>,
     pub target_delta: Option<f32>,
     pub u_diff: Vec<f32>,
 }

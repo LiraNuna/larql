@@ -41,7 +41,9 @@ pub struct SolveTargetConstraint {
     pub target_b: DlaTarget,
     /// Desired minimum margin `logit(A) - logit(B) >= target_margin`.
     pub target_margin: Option<f32>,
-    /// Explicit desired shift `Δ(logit(A) - logit(B)) == target_delta` (if `target_margin` is None).
+    /// Desired maximum margin `logit(A) - logit(B) <= max_margin`.
+    pub max_margin: Option<f32>,
+    /// Explicit desired shift `Δ(logit(A) - logit(B)) == target_delta` (if neither margin is set).
     pub target_delta: Option<f32>,
 }
 
@@ -89,12 +91,34 @@ pub struct SolvedHeadDeltaStat {
     pub delta_frobenius_norm: f64,
 }
 
+/// Concise top-level summary for one target probe (`targets[]`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SolvedTargetSummary {
+    pub id: String,
+    pub before: f32,
+    pub after: f32,
+    pub target: f32,
+    pub delta: f32,
+    pub residual: f32,
+    pub satisfied: bool,
+}
+
+/// Concise top-level summary for one protected probe (`protected[]`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SolvedProtectedSummary {
+    pub id: String,
+    pub before: f32,
+    pub after: f32,
+    pub delta: f32,
+}
+
 /// Structured output of [`Session::solve_head_delta`].
 #[derive(Debug, Clone, Serialize)]
 pub struct SolveHeadDeltaReport {
     pub heads_edited: Vec<(usize, usize)>,
     pub steps_run: usize,
     pub applied: bool,
+    pub applied_delta_norm: f64,
     pub edit_frobenius_norm: f64,
     pub total_overlay_frobenius_norm: f64,
     pub max_ballast_drift: f64,
@@ -102,6 +126,8 @@ pub struct SolveHeadDeltaReport {
     pub max_target_residual: f32,
     pub max_protected_drift: f32,
     pub per_head_norms: Vec<SolvedHeadDeltaStat>,
+    pub targets: Vec<SolvedTargetSummary>,
+    pub protected: Vec<SolvedProtectedSummary>,
     pub probes: Vec<SolvedProbeOutcome>,
     pub elapsed_ms: f64,
 }
@@ -227,11 +253,25 @@ impl Session {
         let mut compiled: Vec<CompiledProbe> = Vec::with_capacity(targets.len() + protected.len());
         let mult = output_op.multiplier.unwrap_or(1.0) as f32;
         for t in targets {
-            if t.target_margin.is_none() && t.target_delta.is_none() {
+            if t.target_margin.is_none() && t.max_margin.is_none() && t.target_delta.is_none() {
                 return Err(LqlError::Execution(format!(
-                    "solve_head_delta target `{}` must specify `target_margin` or `target_delta`",
+                    "solve_head_delta target `{}` must specify `target_margin`, `max_margin`, or `target_delta`",
                     t.id
                 )));
+            }
+            if t.target_delta.is_some() && (t.target_margin.is_some() || t.max_margin.is_some()) {
+                return Err(LqlError::Execution(format!(
+                    "solve_head_delta target `{}` cannot combine `target_delta` with `target_margin`/`max_margin`",
+                    t.id
+                )));
+            }
+            if let (Some(min_m), Some(max_m)) = (t.target_margin, t.max_margin) {
+                if min_m > max_m {
+                    return Err(LqlError::Execution(format!(
+                        "solve_head_delta target `{}` has target_margin ({min_m}) > max_margin ({max_m})",
+                        t.id
+                    )));
+                }
             }
             let prompt_ids = encode_raw_prompt(tokenizer, &t.prompt, *bos_token)?;
             if prompt_ids.is_empty() {
@@ -261,6 +301,7 @@ impl Session {
                 token_id_b: id_b,
                 label_b,
                 target_margin: t.target_margin,
+                max_margin: t.max_margin,
                 target_delta: t.target_delta,
                 u_diff,
             });
@@ -294,6 +335,7 @@ impl Session {
                 token_id_b: id_b,
                 label_b,
                 target_margin: None,
+                max_margin: None,
                 target_delta: Some(0.0),
                 u_diff,
             });
@@ -326,10 +368,13 @@ impl Session {
             .map(|(cp, &before)| {
                 if !cp.is_target {
                     before
-                } else if let Some(margin) = cp.target_margin {
-                    before.max(margin)
                 } else {
-                    before + cp.target_delta.unwrap_or(0.0)
+                    match (cp.target_margin, cp.max_margin) {
+                        (Some(min_m), Some(max_m)) => before.clamp(min_m, max_m),
+                        (Some(min_m), None) => before.max(min_m),
+                        (None, Some(max_m)) => before.min(max_m),
+                        (None, None) => before + cp.target_delta.unwrap_or(0.0),
+                    }
                 }
             })
             .collect();
@@ -528,6 +573,8 @@ impl Session {
         let mut max_target_residual = 0.0f32;
         let mut max_protected_drift = 0.0f32;
         let mut probes = Vec::with_capacity(m);
+        let mut target_summaries = Vec::with_capacity(targets.len());
+        let mut protected_summaries = Vec::with_capacity(protected.len());
         for k in 0..m {
             let before = before_lds[k];
             let desired = desired_lds[k];
@@ -536,8 +583,31 @@ impl Session {
             let residual = desired - after;
             if compiled[k].is_target {
                 max_target_residual = max_target_residual.max(residual.abs());
+                let satisfied = match (compiled[k].target_margin, compiled[k].max_margin) {
+                    (Some(min_m), Some(max_m)) => {
+                        after >= min_m - opts.tol && after <= max_m + opts.tol
+                    }
+                    (Some(min_m), None) => after >= min_m - opts.tol,
+                    (None, Some(max_m)) => after <= max_m + opts.tol,
+                    (None, None) => residual.abs() <= opts.tol,
+                };
+                target_summaries.push(SolvedTargetSummary {
+                    id: compiled[k].id.clone(),
+                    before,
+                    after,
+                    target: desired,
+                    delta: actual_delta,
+                    residual,
+                    satisfied,
+                });
             } else {
                 max_protected_drift = max_protected_drift.max(actual_delta.abs());
+                protected_summaries.push(SolvedProtectedSummary {
+                    id: compiled[k].id.clone(),
+                    before,
+                    after,
+                    delta: actual_delta,
+                });
             }
             probes.push(SolvedProbeOutcome {
                 id: compiled[k].id.clone(),
@@ -556,10 +626,12 @@ impl Session {
             });
         }
 
+        let applied_delta_norm = if applied { edit_frobenius_norm } else { 0.0 };
         Ok(SolveHeadDeltaReport {
             heads_edited: heads,
             steps_run,
             applied,
+            applied_delta_norm,
             edit_frobenius_norm,
             total_overlay_frobenius_norm,
             max_ballast_drift,
@@ -567,6 +639,8 @@ impl Session {
             max_target_residual,
             max_protected_drift,
             per_head_norms,
+            targets: target_summaries,
+            protected: protected_summaries,
             probes,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })

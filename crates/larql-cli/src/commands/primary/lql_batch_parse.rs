@@ -6,7 +6,7 @@ use larql_lql::operations::{
 };
 use serde_json::Value;
 
-use super::lql_batch::ProbeRecord;
+use super::lql_batch_record::ProbeRecord;
 
 pub(super) fn parse_optional_layer_vec(val: Option<&Value>) -> Result<Option<Vec<usize>>, String> {
     match val {
@@ -452,7 +452,13 @@ pub(super) fn parse_solve_targets(
         let fb = obj.get("vs").or_else(|| obj.get("target_b"));
         let target_margin = obj
             .get("target_margin")
+            .or_else(|| obj.get("min_margin"))
             .or_else(|| obj.get("margin"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let max_margin = obj
+            .get("max_margin")
+            .or_else(|| obj.get("upper_margin"))
             .and_then(Value::as_f64)
             .map(|v| v as f32);
         let target_delta = obj
@@ -466,6 +472,7 @@ pub(super) fn parse_solve_targets(
             target_a: parse_target(fa, &format!("target_probes[{i}].for"))?,
             target_b: parse_target(fb, &format!("target_probes[{i}].vs"))?,
             target_margin,
+            max_margin,
             target_delta,
         });
     }
