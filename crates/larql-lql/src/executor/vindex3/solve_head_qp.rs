@@ -1,5 +1,7 @@
 //! Projected Gauss-Seidel + exact active-set dual QP solver for [`super::solve_head_delta`].
 
+use std::collections::BTreeMap;
+
 use super::solve_head_math::CompiledProbe;
 use crate::error::LqlError;
 
@@ -216,4 +218,97 @@ pub(super) fn solve_linear_system(
         x[i] = sum / a[i][i];
     }
     Ok(x)
+}
+
+/// Apply optional per-column, per-group (FFN & attention), and global Frobenius norm caps
+/// in order: `max_column_norm` -> `max_ffn_norm` -> `max_attn_norm` -> `max_delta_norm`.
+pub(super) fn apply_group_norm_caps(
+    head_deltas: &mut BTreeMap<(usize, usize), Vec<f64>>,
+    ffn_deltas: &mut BTreeMap<(usize, usize), Vec<f64>>,
+    max_column_norm: Option<f64>,
+    max_ffn_norm: Option<f64>,
+    max_attn_norm: Option<f64>,
+    max_delta_norm: Option<f64>,
+) {
+    if let Some(cap) = max_column_norm.filter(|c| c.is_finite() && *c > 0.0) {
+        for col_buf in ffn_deltas.values_mut() {
+            let norm = col_buf.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm > cap {
+                let factor = cap / norm;
+                for x in col_buf {
+                    *x *= factor;
+                }
+            }
+        }
+    }
+    if let Some(cap) = max_ffn_norm.filter(|c| c.is_finite() && *c > 0.0) {
+        let norm = ffn_deltas
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|x| x * x)
+            .sum::<f64>()
+            .sqrt();
+        if norm > cap {
+            let factor = cap / norm;
+            for v in ffn_deltas.values_mut() {
+                for x in v {
+                    *x *= factor;
+                }
+            }
+        }
+    }
+    if let Some(cap) = max_attn_norm.filter(|c| c.is_finite() && *c > 0.0) {
+        let norm = head_deltas
+            .values()
+            .flat_map(|v| v.iter())
+            .map(|x| x * x)
+            .sum::<f64>()
+            .sqrt();
+        if norm > cap {
+            let factor = cap / norm;
+            for v in head_deltas.values_mut() {
+                for x in v {
+                    *x *= factor;
+                }
+            }
+        }
+    }
+    if let Some(cap) = max_delta_norm.filter(|c| c.is_finite() && *c > 0.0) {
+        let norm = head_deltas
+            .values()
+            .chain(ffn_deltas.values())
+            .flat_map(|v| v.iter())
+            .map(|x| x * x)
+            .sum::<f64>()
+            .sqrt();
+        if norm > cap {
+            let factor = cap / norm;
+            for v in head_deltas.values_mut().chain(ffn_deltas.values_mut()) {
+                for x in v {
+                    *x *= factor;
+                }
+            }
+        }
+    }
+}
+
+/// Return `(attn_delta_norm, ffn_delta_norm, max_ffn_column_norm)` for telemetry reporting.
+pub(super) fn compute_group_norms(
+    head_deltas: &BTreeMap<(usize, usize), Vec<f64>>,
+    ffn_deltas: &BTreeMap<(usize, usize), Vec<f64>>,
+) -> (f64, f64, f64) {
+    let attn_norm = head_deltas
+        .values()
+        .flat_map(|v| v.iter())
+        .map(|x| x * x)
+        .sum::<f64>()
+        .sqrt();
+    let mut ffn_sq = 0.0f64;
+    let mut max_col = 0.0f64;
+    for col in ffn_deltas.values() {
+        let csq: f64 = col.iter().map(|x| x * x).sum();
+        ffn_sq += csq;
+        max_col = max_col.max(csq.sqrt());
+    }
+    (attn_norm, ffn_sq.sqrt(), max_col)
 }

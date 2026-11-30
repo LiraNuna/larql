@@ -128,6 +128,7 @@ pub(super) fn build_solver_nullspace_projectors(
     token_weight_rules: &[NullspaceTokenWeightRule],
     nullspace_rel_lam: f64,
     block_diagonal: bool,
+    ffn_diagonal_nullspace: bool,
     projector_path: Option<&str>,
     save_projector_path: Option<&str>,
 ) -> Result<Option<SolverNullspaceBundle>, LqlError> {
@@ -147,6 +148,7 @@ pub(super) fn build_solver_nullspace_projectors(
             head_dim_by_layer,
             ffn_cols_by_layer,
             block_diagonal,
+            nullspace_rel_lam,
         )
         .map(Some);
     }
@@ -267,11 +269,19 @@ pub(super) fn build_solver_nullspace_projectors(
     }
     let mut ffn_projectors = BTreeMap::new();
     for (&l, samples) in &ffn_samples {
-        let proj = NullspaceProjector::from_weighted_activations(
-            samples,
-            &sample_weights,
-            nullspace_rel_lam,
-        )?;
+        let proj = if ffn_diagonal_nullspace {
+            NullspaceProjector::from_weighted_diagonal_rms(
+                samples,
+                &sample_weights,
+                nullspace_rel_lam,
+            )?
+        } else {
+            NullspaceProjector::from_weighted_activations(
+                samples,
+                &sample_weights,
+                nullspace_rel_lam,
+            )?
+        };
         ffn_projectors.insert(l, proj);
     }
 
@@ -378,8 +388,20 @@ fn load_projectors_from_file(
     head_dim_by_layer: &BTreeMap<usize, usize>,
     ffn_cols_by_layer: &BTreeMap<usize, Vec<usize>>,
     block_diagonal: bool,
+    nullspace_rel_lam: f64,
 ) -> Result<SolverNullspaceBundle, LqlError> {
     let (meta, loaded) = read_projectors_safetensors(Path::new(p))?;
+    if meta.get("schema").map(String::as_str) == Some("larql-protected-snr-stats/v1") {
+        return load_projectors_from_snr_stats(
+            p,
+            &meta,
+            &loaded,
+            heads_by_layer,
+            head_dim_by_layer,
+            ffn_cols_by_layer,
+            nullspace_rel_lam,
+        );
+    }
     let mut attn_projectors = BTreeMap::new();
     for (&l, hs) in heads_by_layer {
         let hd = head_dim_by_layer[&l];
@@ -554,4 +576,88 @@ fn map_head_subset_indices(
         indices.extend(pos * hd..(pos + 1) * hd);
     }
     Ok(indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_projectors_from_snr_stats(
+    p: &str,
+    meta: &BTreeMap<String, String>,
+    loaded: &BTreeMap<String, (Vec<usize>, Vec<f32>)>,
+    heads_by_layer: &BTreeMap<usize, Vec<usize>>,
+    head_dim_by_layer: &BTreeMap<usize, usize>,
+    ffn_cols_by_layer: &BTreeMap<usize, Vec<usize>>,
+    nullspace_rel_lam: f64,
+) -> Result<SolverNullspaceBundle, LqlError> {
+    let mut attn_projectors = BTreeMap::new();
+    for (&l, hs) in heads_by_layer {
+        let hd = head_dim_by_layer[&l];
+        let mut per_head = Vec::with_capacity(hs.len());
+        for &h in hs {
+            let key = format!("layers.{l}.head.{h}.cov");
+            let (shape, cov) = loaded.get(&key).ok_or_else(|| {
+                LqlError::Execution(format!(
+                    "solve_head_delta: protected stats `{p}` missing `{key}`"
+                ))
+            })?;
+            if shape.as_slice() != [hd, hd] {
+                return Err(LqlError::Execution(format!(
+                    "solve_head_delta: `{key}` expected [{hd}, {hd}], got {shape:?}"
+                )));
+            }
+            per_head.push(NullspaceProjector::from_covariance_f32(
+                cov,
+                hd,
+                nullspace_rel_lam,
+            )?);
+        }
+        attn_projectors.insert(
+            l,
+            AttnLayerProjector::BlockDiagonal {
+                head_dim: hd,
+                heads: per_head,
+            },
+        );
+    }
+    let mut ffn_projectors = BTreeMap::new();
+    for (&l, cols) in ffn_cols_by_layer {
+        let key = format!("layers.{l}.ffn.rms");
+        let (shape, rms) = loaded.get(&key).ok_or_else(|| {
+            LqlError::Execution(format!(
+                "solve_head_delta: protected stats `{p}` missing `{key}`"
+            ))
+        })?;
+        if shape.len() != 1 || rms.len() != shape[0] {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta: `{key}` expected 1D tensor, got {shape:?}"
+            )));
+        }
+        let mut rms_sq = Vec::with_capacity(cols.len());
+        for &c in cols {
+            let r = *rms.get(c).ok_or_else(|| {
+                LqlError::Execution(format!(
+                    "solve_head_delta: FFN column {c} out of range for `{key}` len {}",
+                    rms.len()
+                ))
+            })?;
+            let rf = r as f64;
+            rms_sq.push(rf * rf);
+        }
+        ffn_projectors.insert(
+            l,
+            NullspaceProjector::from_diagonal_rms_sq(&rms_sq, nullspace_rel_lam)?,
+        );
+    }
+    let tokens_collected = meta
+        .get("tokens_collected")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    Ok(SolverNullspaceBundle {
+        attn_projectors,
+        attn_samples: BTreeMap::new(),
+        ffn_projectors,
+        ffn_samples: BTreeMap::new(),
+        sample_weights: Vec::new(),
+        tokens_collected,
+        saved_projector_path: None,
+    })
 }

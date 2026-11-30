@@ -28,7 +28,9 @@ use super::solve_head_math::{
     group_unique_prompts, observe_probes_dedup, validate_solver_targets,
 };
 use super::solve_head_nullspace::build_solver_nullspace_projectors;
-use super::solve_head_qp::{constraint_violation, solve_dual_qp, ConstraintKind};
+use super::solve_head_qp::{
+    apply_group_norm_caps, compute_group_norms, constraint_violation, solve_dual_qp, ConstraintKind,
+};
 use super::prepared_operands_for_session;
 use crate::ast::DlaTarget;
 use crate::error::LqlError;
@@ -73,6 +75,9 @@ pub struct SolveHeadDeltaOptions {
     /// When true and both `heads` & `ffn_columns` are edited, auto-equalize `tr(G_attn) / tr(G_ffn)`.
     pub ffn_auto_balance: bool,
     pub max_delta_norm: Option<f64>,
+    pub max_attn_norm: Option<f64>,
+    pub max_ffn_norm: Option<f64>,
+    pub max_column_norm: Option<f64>,
     pub steps: usize,
     pub tol: f32,
     pub zero_ballast: bool,
@@ -86,6 +91,8 @@ pub struct SolveHeadDeltaOptions {
     pub nullspace_rel_lam: f64,
     /// Build/apply independent per-head `d_h × d_h` block-diagonal projectors (`~256×` faster!).
     pub nullspace_block_diagonal: bool,
+    /// Use per-column diagonal protected-RMS metric `1 / (rms_c^2 + λ)` on FFN `w2` columns (`O(K)`).
+    pub ffn_diagonal_nullspace: bool,
     /// Optional precomputed `.safetensors` projector file (from `nullspace_project_overlay` or `save_projector_path`).
     pub projector_path: Option<String>,
     /// Optional output `.safetensors` path saving projectors built from `nullspace_traces` for reuse.
@@ -153,6 +160,9 @@ pub struct SolveHeadDeltaReport {
     pub applied: bool,
     pub applied_delta_norm: f64,
     pub edit_frobenius_norm: f64,
+    pub attn_delta_norm: f64,
+    pub ffn_delta_norm: f64,
+    pub max_ffn_column_norm: f64,
     pub total_overlay_frobenius_norm: f64,
     pub max_ballast_drift: f64,
     pub ballast_rows_zeroed: usize,
@@ -318,6 +328,7 @@ impl Session {
             &opts.nullspace_token_weights,
             opts.nullspace_rel_lam,
             opts.nullspace_block_diagonal,
+            opts.ffn_diagonal_nullspace,
             opts.projector_path.as_deref(),
             opts.save_projector_path.as_deref(),
         )?;
@@ -563,25 +574,14 @@ impl Session {
                 }
             }
 
-            if let Some(cap) = opts.max_delta_norm {
-                if cap > 0.0 {
-                    let norm = head_deltas
-                        .values()
-                        .chain(ffn_deltas.values())
-                        .flat_map(|v| v.iter())
-                        .map(|x| x * x)
-                        .sum::<f64>()
-                        .sqrt();
-                    if norm > cap {
-                        let factor = cap / norm;
-                        for v in head_deltas.values_mut().chain(ffn_deltas.values_mut()) {
-                            for x in v {
-                                *x *= factor;
-                            }
-                        }
-                    }
-                }
-            }
+            apply_group_norm_caps(
+                &mut head_deltas,
+                &mut ffn_deltas,
+                opts.max_column_norm,
+                opts.max_ffn_norm,
+                opts.max_attn_norm,
+                opts.max_delta_norm,
+            );
 
             let tensor_deltas = assemble_solver_tensor_deltas(
                 hidden,
@@ -758,6 +758,8 @@ impl Session {
         let saved_projector_path = ns_bundle
             .as_ref()
             .and_then(|b| b.saved_projector_path.clone());
+        let (attn_delta_norm, ffn_delta_norm, max_ffn_column_norm) =
+            compute_group_norms(&head_deltas, &ffn_deltas);
         let applied_delta_norm = if applied { edit_frobenius_norm } else { 0.0 };
         Ok(SolveHeadDeltaReport {
             heads_edited: heads,
@@ -767,6 +769,9 @@ impl Session {
             applied,
             applied_delta_norm,
             edit_frobenius_norm,
+            attn_delta_norm,
+            ffn_delta_norm,
+            max_ffn_column_norm,
             total_overlay_frobenius_norm,
             max_ballast_drift,
             ballast_rows_zeroed,

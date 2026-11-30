@@ -143,6 +143,14 @@ pub(super) struct ProbeRecord {
     #[serde(default)]
     pub(super) max_delta_norm: Option<f64>,
     #[serde(default)]
+    pub(super) max_attn_norm: Option<f64>,
+    #[serde(default)]
+    pub(super) max_ffn_norm: Option<f64>,
+    #[serde(default)]
+    pub(super) max_column_norm: Option<f64>,
+    #[serde(default, alias = "diagonal_ffn_nullspace", alias = "ffn_sniper_metric")]
+    pub(super) ffn_diagonal_nullspace: Option<bool>,
+    #[serde(default)]
     pub(super) steps: Option<usize>,
     #[serde(default)]
     pub(super) tol: Option<f32>,

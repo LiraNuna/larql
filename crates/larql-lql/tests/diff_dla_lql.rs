@@ -1489,6 +1489,9 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         ffn_ridge: None,
         ffn_auto_balance: false,
         max_delta_norm: None,
+        max_attn_norm: None,
+        max_ffn_norm: None,
+        max_column_norm: None,
         steps: 3,
         tol: 0.005,
         zero_ballast: true,
@@ -1497,6 +1500,7 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 0.02,
         nullspace_block_diagonal: false,
+        ffn_diagonal_nullspace: false,
         projector_path: None,
         save_projector_path: None,
     };
@@ -1623,6 +1627,9 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
         ffn_ridge: None,
         ffn_auto_balance: false,
         max_delta_norm: None,
+        max_attn_norm: None,
+        max_ffn_norm: None,
+        max_column_norm: None,
         steps: 3,
         tol: 0.005,
         zero_ballast: true,
@@ -1631,6 +1638,7 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
         nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 1e-3,
         nullspace_block_diagonal: false,
+        ffn_diagonal_nullspace: false,
         projector_path: None,
         save_projector_path: None,
     };
@@ -1750,6 +1758,9 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         ffn_ridge: None,
         ffn_auto_balance: false,
         max_delta_norm: None,
+        max_attn_norm: None,
+        max_ffn_norm: None,
+        max_column_norm: None,
         steps: 3,
         tol: 0.005,
         zero_ballast: true,
@@ -1758,6 +1769,7 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 0.02,
         nullspace_block_diagonal: false,
+        ffn_diagonal_nullspace: false,
         projector_path: None,
         save_projector_path: None,
     };
@@ -1800,6 +1812,9 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         ffn_ridge: None,
         ffn_auto_balance: false,
         max_delta_norm: None,
+        max_attn_norm: None,
+        max_ffn_norm: None,
+        max_column_norm: None,
         steps: 3,
         tol: 0.005,
         zero_ballast: true,
@@ -1808,6 +1823,7 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 1e-3,
         nullspace_block_diagonal: false,
+        ffn_diagonal_nullspace: false,
         projector_path: None,
         save_projector_path: None,
     };
@@ -1889,6 +1905,9 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
         ffn_ridge: None,
         ffn_auto_balance: false,
         max_delta_norm: None,
+        max_attn_norm: None,
+        max_ffn_norm: None,
+        max_column_norm: None,
         steps: 3,
         tol: 0.005,
         zero_ballast: true,
@@ -1897,6 +1916,7 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
         nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 0.02,
         nullspace_block_diagonal: false,
+        ffn_diagonal_nullspace: false,
         projector_path: None,
         save_projector_path: None,
     };
@@ -2158,6 +2178,116 @@ fn generate_greedy_batches_short_rollouts_with_stop_tokens_in_ram() {
         .unwrap();
     assert_eq!(rep_stop.items[0].generated_ids.len(), 0);
     assert_eq!(rep_stop.items[0].stopped_reason, "stop_token");
+}
+
+#[test]
+fn solve_head_delta_per_group_norm_caps_diagonal_ffn_and_snr_stats_reuse() {
+    use larql_lql::operations::{
+        ProfileNullspaceSnrOptions, SolveHeadDeltaOptions, SolveTargetConstraint,
+    };
+    use std::collections::BTreeMap;
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    let before_tgt = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap()
+        .logit_diff;
+    let targets = vec![SolveTargetConstraint {
+        id: "TGT_CAPS".into(),
+        prompt: "alpha beta gamma".into(),
+        target_a: DlaTarget::Text("gamma".into()),
+        target_b: DlaTarget::Text("alpha".into()),
+        target_margin: Some(before_tgt + 0.25),
+        max_margin: None,
+        target_delta: None,
+    }];
+
+    // 1. Live `ffn_diagonal_nullspace: true` + tight `max_column_norm`, `max_ffn_norm`, `max_attn_norm`!
+    let opts = SolveHeadDeltaOptions {
+        heads: vec![(1, 0), (1, 1)],
+        ffn_columns: vec![(1, 0), (1, 1), (1, 2), (1, 3)],
+        ridge: 1e-5,
+        protected_ridge: 1e-6,
+        ffn_weight: None,
+        ffn_ridge: None,
+        ffn_auto_balance: true,
+        max_delta_norm: None,
+        max_attn_norm: Some(0.05),
+        max_ffn_norm: Some(0.04),
+        max_column_norm: Some(0.02),
+        steps: 2,
+        tol: 0.005,
+        zero_ballast: true,
+        dry_run: false,
+        nullspace_traces: vec!["beta alpha".into()],
+        nullspace_token_weights: Vec::new(),
+        nullspace_rel_lam: 0.02,
+        nullspace_block_diagonal: true,
+        ffn_diagonal_nullspace: true,
+        projector_path: None,
+        save_projector_path: None,
+    };
+    let rep = sess.solve_head_delta(&targets, &[], &opts).unwrap();
+    assert!(rep.applied);
+    assert!(rep.nullspace_active);
+    assert!(
+        rep.attn_delta_norm <= 0.05 + 1e-6,
+        "attn_delta_norm {} exceeded max_attn_norm 0.05",
+        rep.attn_delta_norm
+    );
+    assert!(
+        rep.ffn_delta_norm <= 0.04 + 1e-6,
+        "ffn_delta_norm {} exceeded max_ffn_norm 0.04",
+        rep.ffn_delta_norm
+    );
+    assert!(
+        rep.max_ffn_column_norm <= 0.02 + 1e-6,
+        "max_ffn_column_norm {} exceeded max_column_norm 0.02",
+        rep.max_ffn_column_norm
+    );
+
+    // 2. Direct zero-forward-pass reuse of `profile_nullspace_snr` protected stats file!
+    sess.execute(&parse("OVERLAY CLEAR;").unwrap()).unwrap();
+    let stats_file = dir.path().join("snr_stats_for_solver.safetensors");
+    sess.profile_nullspace_snr(&ProfileNullspaceSnrOptions {
+        target_prompts: vec!["alpha beta gamma".into()],
+        target_groups: BTreeMap::new(),
+        contrast_prompts: Vec::new(),
+        nullspace_traces: vec!["beta alpha".into()],
+        token_weights: Vec::new(),
+        layers: Some(vec![1]),
+        ffn_columns: Vec::new(),
+        rel_lam: 0.02,
+        top_k: 4,
+        save_protected_stats: Some(stats_file.display().to_string()),
+        protected_stats_path: None,
+    })
+    .unwrap();
+    let stats_opts = SolveHeadDeltaOptions {
+        nullspace_traces: Vec::new(),
+        projector_path: Some(stats_file.display().to_string()),
+        max_attn_norm: None,
+        max_ffn_norm: None,
+        max_column_norm: None,
+        steps: 3,
+        ..opts
+    };
+    let rep_stats = sess.solve_head_delta(&targets, &[], &stats_opts).unwrap();
+    assert!(rep_stats.applied);
+    assert!(rep_stats.nullspace_active);
+    assert!(
+        rep_stats.max_target_residual < 0.01,
+        "solve_head_delta reusing SNR protected stats should converge tightly, got residual {}",
+        rep_stats.max_target_residual
+    );
 }
 
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {

@@ -107,6 +107,14 @@ pub(super) enum NullspaceProjector {
     /// Precomputed symmetric `[d, d]` projector loaded from `.safetensors` (or a principal
     /// submatrix `P[S, S]` restricted to selected head/column indices `S`).
     Dense { d: usize, mat: Vec<f64> },
+    /// Per-column diagonal protected-RMS metric `P_⊥ = diag(sqrt(λ / (rms_c^2 + λ)))` so
+    /// `P_⊥^2 = diag(λ / (rms_c^2 + λ))` minimizes `Σ_c (rms_c^2 + λ) ||Δw_c||_2^2` in `O(d)`!
+    Diagonal {
+        d: usize,
+        diag: Vec<f64>,
+        lam: f64,
+        trace_c: f64,
+    },
 }
 
 impl NullspaceProjector {
@@ -249,6 +257,73 @@ impl NullspaceProjector {
         })
     }
 
+    /// Build a per-column diagonal protected-RMS projector `P_⊥ = diag(sqrt(λ / (rms_c^2 + λ)))`
+    /// directly from per-column mean-squared protected activations `rms_sq[c]`.
+    pub(super) fn from_diagonal_rms_sq(rms_sq: &[f64], rel_lam: f64) -> Result<Self, LqlError> {
+        let d = rms_sq.len();
+        if d == 0 {
+            return Err(LqlError::Execution(
+                "diagonal nullspace projector requires at least one column".into(),
+            ));
+        }
+        if !rel_lam.is_finite() || rel_lam <= 0.0 {
+            return Err(LqlError::Execution(format!(
+                "nullspace rel_lam must be finite and > 0, got {rel_lam}"
+            )));
+        }
+        let trace_c: f64 = rms_sq.iter().map(|&v| v.max(0.0)).sum();
+        let mean_eig = (trace_c / (d as f64)).max(1e-12);
+        let lam = (rel_lam * mean_eig).max(1e-12);
+        let diag: Vec<f64> = rms_sq
+            .iter()
+            .map(|&v| (lam / (v.max(0.0) + lam)).sqrt())
+            .collect();
+        Ok(Self::Diagonal {
+            d,
+            diag,
+            lam,
+            trace_c,
+        })
+    }
+
+    /// Build a per-column diagonal protected-RMS projector from weighted activation rows in `O(N·d)`.
+    pub(super) fn from_weighted_diagonal_rms(
+        samples: &[Vec<f32>],
+        weights: &[f64],
+        rel_lam: f64,
+    ) -> Result<Self, LqlError> {
+        let n = samples.len();
+        if n == 0 || n != weights.len() {
+            return Err(LqlError::Execution(
+                "diagonal nullspace projector requires non-empty samples matching weights".into(),
+            ));
+        }
+        let d = samples[0].len();
+        let w_sum: f64 = weights.iter().copied().sum();
+        if !w_sum.is_finite() || w_sum <= 0.0 {
+            return Err(LqlError::Execution(
+                "diagonal nullspace weights must sum to a finite positive value".into(),
+            ));
+        }
+        let mut rms_sq = vec![0.0f64; d];
+        for (row, &w) in samples.iter().zip(weights) {
+            if row.len() != d {
+                return Err(LqlError::Execution(format!(
+                    "nullspace sample width {} != expected {d}",
+                    row.len()
+                )));
+            }
+            for (acc, &x) in rms_sq.iter_mut().zip(row) {
+                let xf = x as f64;
+                *acc += w * xf * xf;
+            }
+        }
+        for acc in &mut rms_sq {
+            *acc /= w_sum;
+        }
+        Self::from_diagonal_rms_sq(&rms_sq, rel_lam)
+    }
+
     /// Build a symmetric projector from the principal submatrix `full[indices, indices]` of a
     /// precomputed `[full_dim, full_dim]` row-major `f32` projector loaded from `.safetensors`.
     pub(super) fn from_dense_submatrix(
@@ -292,20 +367,27 @@ impl NullspaceProjector {
 
     pub(super) fn dim(&self) -> usize {
         match self {
-            Self::Woodbury { d, .. } | Self::Direct { d, .. } | Self::Dense { d, .. } => *d,
+            Self::Woodbury { d, .. }
+            | Self::Direct { d, .. }
+            | Self::Dense { d, .. }
+            | Self::Diagonal { d, .. } => *d,
         }
     }
 
     pub(super) fn lam(&self) -> f64 {
         match self {
-            Self::Woodbury { lam, .. } | Self::Direct { lam, .. } => *lam,
+            Self::Woodbury { lam, .. } | Self::Direct { lam, .. } | Self::Diagonal { lam, .. } => {
+                *lam
+            }
             Self::Dense { .. } => 0.0,
         }
     }
 
     pub(super) fn trace_c(&self) -> f64 {
         match self {
-            Self::Woodbury { trace_c, .. } | Self::Direct { trace_c, .. } => *trace_c,
+            Self::Woodbury { trace_c, .. }
+            | Self::Direct { trace_c, .. }
+            | Self::Diagonal { trace_c, .. } => *trace_c,
             Self::Dense { .. } => 0.0,
         }
     }
@@ -315,6 +397,7 @@ impl NullspaceProjector {
             Self::Woodbury { .. } => "woodbury",
             Self::Direct { .. } => "direct_cholesky",
             Self::Dense { .. } => "loaded_safetensors",
+            Self::Diagonal { .. } => "diagonal_rms",
         }
     }
 
@@ -359,6 +442,7 @@ impl NullspaceProjector {
                 }
                 out
             }
+            Self::Diagonal { diag, .. } => diag.iter().zip(w).map(|(p, x)| p * x).collect(),
         }
     }
 

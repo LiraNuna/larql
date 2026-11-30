@@ -510,6 +510,9 @@ fn exec_probe(
                 ffn_ridge: rec.ffn_ridge,
                 ffn_auto_balance,
                 max_delta_norm: rec.max_delta_norm,
+                max_attn_norm: rec.max_attn_norm,
+                max_ffn_norm: rec.max_ffn_norm,
+                max_column_norm: rec.max_column_norm,
                 steps: rec.steps.unwrap_or(2),
                 tol: rec.tol.unwrap_or(0.05),
                 zero_ballast: rec.zero_ballast.unwrap_or(true),
@@ -518,7 +521,11 @@ fn exec_probe(
                 nullspace_token_weights,
                 nullspace_rel_lam: rec.nullspace_rel_lam.or(rec.rel_lam).unwrap_or(0.02),
                 nullspace_block_diagonal: rec.nullspace_block_diagonal.unwrap_or(false),
-                projector_path: rec.projector_path.clone(),
+                ffn_diagonal_nullspace: rec.ffn_diagonal_nullspace.unwrap_or(false),
+                projector_path: rec
+                    .projector_path
+                    .clone()
+                    .or_else(|| rec.protected_stats_path.clone()),
                 save_projector_path: rec
                     .save_projector_path
                     .clone()
