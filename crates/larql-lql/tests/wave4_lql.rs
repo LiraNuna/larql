@@ -225,7 +225,8 @@ fn open_session(container: &Path, ref_cache: Option<PathBuf>) -> Session {
 #[test]
 fn fit_swiglu_neurons_wave4_protect_cv_ridge_tags_quant_and_prefix_branching() {
     let fx = build_fixture();
-    let mut s = open_session(&fx.container, None);
+    let cache_dir = fx._dir.path().join("swiglu_branch_cache");
+    let mut s = open_session(&fx.container, Some(cache_dir.clone()));
     s.apply_external_overlay(&OverlayKind::Safetensors {
         path: fx.l3_cand_a.to_str().unwrap().to_string(),
     })
@@ -251,39 +252,38 @@ fn fit_swiglu_neurons_wave4_protect_cv_ridge_tags_quant_and_prefix_branching() {
     ];
     let neg_trace_tags = vec![vec!["keep".into()], vec!["gsm8k".into()]];
 
-    let rep = s
-        .fit_swiglu_neurons(&FitSwigluNeuronsOptions {
-            layer: Some(3),
-            neurons: vec![SwigluNeuronSpec {
-                id: "n_wave4".into(),
-                slot: None, // auto -> must skip modified slot 5!
-                pos_prompts,
-                neg_prompts: vec!["[27] [28] [29] [30]".into()],
-                token_deltas: vec![
-                    FitSwigluTokenDelta {
-                        target: DlaTarget::Id(10),
-                        delta: 2.0,
-                    },
-                    FitSwigluTokenDelta {
-                        target: DlaTarget::Id(11),
-                        delta: -1.5,
-                    },
-                ],
-                exclude_neg_tags: vec!["gsm8k".into()],
-                ..SwigluNeuronSpec::default()
-            }],
-            neg_traces,
-            neg_trace_tags,
-            cv_folds: 2,
-            auto_l2_grid: vec![0.005, 0.02],
-            ridge_v: true,
-            check_quant_safety: true,
-            protect_modified_slots: true,
-            capture_workers: 2,
-            dry_run: true,
-            ..FitSwigluNeuronsOptions::default()
-        })
-        .unwrap();
+    let fit_opts = FitSwigluNeuronsOptions {
+        layer: Some(3),
+        neurons: vec![SwigluNeuronSpec {
+            id: "n_wave4".into(),
+            slot: None, // auto -> must skip modified slot 5!
+            pos_prompts,
+            neg_prompts: vec!["[27] [28] [29] [30]".into()],
+            token_deltas: vec![
+                FitSwigluTokenDelta {
+                    target: DlaTarget::Id(10),
+                    delta: 2.0,
+                },
+                FitSwigluTokenDelta {
+                    target: DlaTarget::Id(11),
+                    delta: -1.5,
+                },
+            ],
+            exclude_neg_tags: vec!["gsm8k".into()],
+            ..SwigluNeuronSpec::default()
+        }],
+        neg_traces,
+        neg_trace_tags,
+        cv_folds: 2,
+        auto_l2_grid: vec![0.005, 0.02],
+        ridge_v: true,
+        check_quant_safety: true,
+        protect_modified_slots: true,
+        capture_workers: 2,
+        dry_run: true,
+        ..FitSwigluNeuronsOptions::default()
+    };
+    let rep = s.fit_swiglu_neurons(&fit_opts).unwrap();
 
     assert_eq!(rep.protected_modified_slots, vec![5]);
     assert_eq!(rep.auto_slots_selected, 1);
@@ -301,6 +301,17 @@ fn fit_swiglu_neurons_wave4_protect_cv_ridge_tags_quant_and_prefix_branching() {
     let qs = n.quant_safety.as_ref().expect("quant_safety report present");
     assert!(qs.q8_snr.is_finite() && qs.q4_snr.is_finite());
     assert!(qs.u_max_ratio_vs_tensor.is_finite());
+
+    // Session 2 (fresh process with same `--ref-cache` and a DIFFERENT L3-only edit!):
+    // All 4 previously prefix-branched prompts + neg traces/prompt MUST resume from disk `layer_3`!
+    let mut s2 = open_session(&fx.container, Some(cache_dir));
+    s2.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.l3_cand_b.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    let rep2 = s2.fit_swiglu_neurons(&fit_opts).unwrap();
+    assert_eq!(rep2.prefix_branched_prompts, 0);
+    assert!(rep2.resumed_passes >= 7, "expected all branched pos + neg prompts/traces to resume from disk L3, got {}", rep2.resumed_passes);
 }
 
 #[test]
