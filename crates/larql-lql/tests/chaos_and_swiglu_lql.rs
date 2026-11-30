@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
     DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget, FitSwigluNeuronOptions,
-    FitSwigluTokenDelta, GreedyPromptSpec, LayerChaosOptions, NullspaceTraceSpec,
-    RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher,
+    FitSwigluNeuronsOptions, FitSwigluTokenDelta, GreedyPromptSpec, LayerChaosOptions,
+    NullspaceTraceSpec, RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem,
+    SeqKlTeacher, SwigluNeuronSpec,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -172,12 +173,16 @@ fn build_hybrid_fixture() -> HybridFixture {
         let mut w1 = lcg_values(INTERMEDIATE * HIDDEN, seed + 11);
         let mut w2 = lcg_values(HIDDEN * INTERMEDIATE, seed + 12);
         let mut w3 = lcg_values(INTERMEDIATE * HIDDEN, seed + 13);
-        // Make slot 5 at L3 genuinely dormant so `scan_ffn_slots` identifies it deterministically.
+        // Make slots 5 (0.01x) and 6 (0.02x) at L3 dormant so `scan_ffn_slots` picks slot 5
+        // first and multi-neuron `fit_swiglu_neurons` has two clean dormant slots.
         if layer == 3 {
             for j in 0..HIDDEN {
                 w1[5 * HIDDEN + j] *= 0.01;
                 w3[5 * HIDDEN + j] *= 0.01;
                 w2[j * INTERMEDIATE + 5] *= 0.01;
+                w1[6 * HIDDEN + j] *= 0.02;
+                w3[6 * HIDDEN + j] *= 0.02;
+                w2[j * INTERMEDIATE + 6] *= 0.02;
             }
         }
         for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
@@ -734,4 +739,55 @@ fn diff_seq_kl_batch_parallel_workers_match_serial_bit_for_bit() {
         assert!((p.report.mean_kl - r.report.mean_kl).abs() < 1e-12);
         assert_eq!(p.report.exact_top1_flip_count, r.report.exact_top1_flip_count);
     }
+}
+
+#[test]
+fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_verify() {
+    let fx = build_hybrid_fixture();
+    let mut s = open_session(&fx.container, None);
+    let rep = s
+        .fit_swiglu_neurons(&FitSwigluNeuronsOptions {
+            layer: Some(3),
+            neurons: vec![
+                SwigluNeuronSpec {
+                    id: "n1".into(),
+                    slot: 5,
+                    pos_prompts: vec!["[18] [19] [25] [26]".into(), "[20] [21] [25] [26]".into()],
+                    neg_prompts: vec!["[1] [2] [3] [25]".into()],
+                    token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[15]".into()), delta: -0.15 }],
+                    pos_tgt: None, neg_tgt: None, l2: None, neg_weight: None,
+                    hard_neg_weight: None, max_iter: None, w2_ridge: None, max_w2_norm: None,
+                    jacobian_samples: None,
+                },
+                SwigluNeuronSpec {
+                    id: "n2".into(),
+                    slot: 6,
+                    pos_prompts: vec!["[22] [23] [27] [28]".into(), "[24] [25] [27] [28]".into()],
+                    neg_prompts: vec!["[4] [5] [6] [27]".into()],
+                    token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[16]".into()), delta: 0.15 }],
+                    pos_tgt: None, neg_tgt: None, l2: None, neg_weight: None,
+                    hard_neg_weight: None, max_iter: None, w2_ridge: None, max_w2_norm: None,
+                    jacobian_samples: None,
+                },
+            ],
+            neg_traces: vec![NullspaceTraceSpec { text: "[1] [2] [3] [4] [5] [6] [7]".into(), weight: 1.0 }],
+            max_iter: 60,
+            verify_kl_traces: vec![SeqKlBatchItem { id: "neg0".into(), prompt: "[1] [2] [3] [4] [5]".into(), start_pos: None, end_pos: None }],
+            verify_rollout: Some(DiffRolloutOptions {
+                prompts: vec![GreedyPromptSpec { id: "r0".into(), prompt: "[1] [2] [3] [4]".into() }],
+                max_new_tokens: 6,
+                include_text: false,
+                ..DiffRolloutOptions::default()
+            }),
+            ..FitSwigluNeuronsOptions::default()
+        })
+        .unwrap();
+    assert!(rep.applied);
+    assert_eq!(rep.neurons_fitted, 2);
+    assert_eq!(rep.shared_neg_trace_tokens, 7);
+    assert!(rep.max_ballast_drift < 1e-9);
+    assert!(rep.neurons[0].token_outcomes[0].actual_mean_delta < -0.05);
+    assert!(rep.neurons[1].token_outcomes[0].actual_mean_delta > 0.05);
+    assert!(rep.verify_kl.as_ref().is_some_and(|k| k.items_scored == 1));
+    assert!(rep.verify_rollout.as_ref().is_some_and(|r| r.prompts_evaluated == 1));
 }

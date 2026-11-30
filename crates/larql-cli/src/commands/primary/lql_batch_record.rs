@@ -260,6 +260,12 @@ pub(super) struct ProbeRecord {
     pub(super) source_snapshot: Option<String>,
     #[serde(default)]
     pub(super) workers: Option<usize>,
+    #[serde(default, alias = "slot_specs")]
+    pub(super) neurons_spec: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) verify_kl_traces: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) verify_rollout: Option<Value>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

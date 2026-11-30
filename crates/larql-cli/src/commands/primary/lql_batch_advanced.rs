@@ -2,8 +2,9 @@
 
 use larql_lql::operations::{
     DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget, FitSwigluNeuronOptions,
-    FitSwigluTokenDelta, LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions,
-    ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher,
+    FitSwigluNeuronsOptions, FitSwigluTokenDelta, GreedyPromptSpec, LayerChaosOptions,
+    RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher,
+    SwigluNeuronSpec,
 };
 use larql_lql::Session;
 use serde_json::Value;
@@ -21,6 +22,7 @@ pub(super) fn exec_advanced_probe(
         "layer_chaos_profile" => Some(exec_layer_chaos(session, rec)),
         "scan_ffn_slots" => Some(exec_scan_ffn_slots(session, rec)),
         "fit_swiglu_neuron" => Some(exec_fit_swiglu(session, rec)),
+        "fit_swiglu_neurons" => Some(exec_fit_swiglu_multi(session, rec)),
         "scale_overlay" | "scale_ref_delta" => Some(exec_scale_overlay(session, rec)),
         "diff_seq_kl_batch" => Some(exec_diff_seq_kl_batch(session, rec)),
         _ => None,
@@ -300,6 +302,212 @@ fn exec_diff_seq_kl_batch(session: &Session, rec: &ProbeRecord) -> Result<Value,
     };
     let rep = session
         .diff_seq_kl_batch(&opts)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn parse_seq_kl_items(
+    raw_items: &[Value],
+    def_start: Option<isize>,
+    def_end: Option<isize>,
+) -> Result<Vec<SeqKlBatchItem>, String> {
+    let mut items = Vec::with_capacity(raw_items.len());
+    for (i, v) in raw_items.iter().enumerate() {
+        if let Some(s) = v.as_str() {
+            items.push(SeqKlBatchItem {
+                id: format!("t_{i}"),
+                prompt: s.to_string(),
+                start_pos: def_start,
+                end_pos: def_end,
+            });
+        } else if let Some(obj) = v.as_object() {
+            let prompt = obj
+                .get("prompt")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("trace item [{i}] missing string `prompt`"))?;
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("t_{i}"));
+            let start_pos = obj
+                .get("start_pos")
+                .and_then(Value::as_i64)
+                .map(|x| x as isize)
+                .or(def_start);
+            let end_pos = obj
+                .get("end_pos")
+                .and_then(Value::as_i64)
+                .map(|x| x as isize)
+                .or(def_end);
+            items.push(SeqKlBatchItem {
+                id,
+                prompt: prompt.to_string(),
+                start_pos,
+                end_pos,
+            });
+        } else {
+            return Err(format!("trace item [{i}] must be string or object"));
+        }
+    }
+    Ok(items)
+}
+
+fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let raw_neurons = rec
+        .neurons_spec
+        .as_deref()
+        .ok_or_else(|| "`fit_swiglu_neurons` requires `neurons_spec` (or `slot_specs`) array".to_string())?;
+    let mut neurons = Vec::with_capacity(raw_neurons.len());
+    for (i, v) in raw_neurons.iter().enumerate() {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| format!("`neurons[{i}]` must be an object"))?;
+        let slot = obj
+            .get("slot")
+            .or_else(|| obj.get("column"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("`neurons[{i}]` missing integer `slot`"))?
+            as usize;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("n_{i}_slot_{slot}"));
+        let pos_prompts: Vec<String> = obj
+            .get("pos_prompts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("`neurons[{i}]` missing string array `pos_prompts`"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let neg_prompts: Vec<String> = obj
+            .get("neg_prompts")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let token_deltas = parse_token_deltas(obj.get("token_deltas"))?;
+        neurons.push(SwigluNeuronSpec {
+            id,
+            slot,
+            pos_prompts,
+            neg_prompts,
+            token_deltas,
+            pos_tgt: obj.get("pos_tgt").and_then(Value::as_f64),
+            neg_tgt: obj.get("neg_tgt").and_then(Value::as_f64),
+            l2: obj.get("l2").and_then(Value::as_f64),
+            neg_weight: obj.get("neg_weight").and_then(Value::as_f64),
+            hard_neg_weight: obj.get("hard_neg_weight").and_then(Value::as_f64),
+            max_iter: obj.get("max_iter").and_then(Value::as_u64).map(|x| x as usize),
+            w2_ridge: obj.get("w2_ridge").and_then(Value::as_f64),
+            max_w2_norm: obj.get("max_w2_norm").and_then(Value::as_f64),
+            jacobian_samples: obj
+                .get("jacobian_samples")
+                .and_then(Value::as_u64)
+                .map(|x| x as usize),
+        });
+    }
+    let neg_traces = parse_nullspace_traces(
+        rec.neg_traces
+            .as_deref()
+            .or(rec.traces.as_deref())
+            .or(rec.nullspace_traces.as_deref()),
+        "neg_traces",
+    )?;
+    let verify_kl_traces = match rec.verify_kl_traces.as_deref() {
+        Some(arr) => parse_seq_kl_items(arr, None, None)?,
+        None => Vec::new(),
+    };
+    let verify_rollout = match rec.verify_rollout.as_ref() {
+        Some(Value::Object(obj)) => {
+            let prompts: Vec<GreedyPromptSpec> = obj
+                .get("prompts")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "`verify_rollout` requires `prompts` array".to_string())?
+                .iter()
+                .enumerate()
+                .map(|(i, pv)| {
+                    if let Some(s) = pv.as_str() {
+                        Ok(GreedyPromptSpec {
+                            id: format!("vr_{i}"),
+                            prompt: s.to_string(),
+                        })
+                    } else if let Some(po) = pv.as_object() {
+                        let p = po
+                            .get("prompt")
+                            .or_else(|| po.get("text"))
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| format!("`verify_rollout.prompts[{i}]` missing `prompt`"))?;
+                        let id = po
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("vr_{i}"));
+                        Ok(GreedyPromptSpec {
+                            id,
+                            prompt: p.to_string(),
+                        })
+                    } else {
+                        Err(format!("`verify_rollout.prompts[{i}]` must be string or object"))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let default_start = (obj.get("start_at").is_some() || obj.get("start_anchor").is_some())
+                .then(|| RolloutStartSpec {
+                    start_at: obj.get("start_at").and_then(Value::as_i64).map(|x| x as isize),
+                    start_anchor: obj
+                        .get("start_anchor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    anchor_offset_tokens: obj
+                        .get("anchor_offset_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0) as isize,
+                });
+            Some(DiffRolloutOptions {
+                prompts,
+                default_start,
+                max_new_tokens: obj
+                    .get("max_new_tokens")
+                    .or_else(|| obj.get("max_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(32) as usize,
+                include_text: obj
+                    .get("include_text")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                sim_bf16: obj.get("sim_bf16").and_then(Value::as_bool),
+                ..DiffRolloutOptions::default()
+            })
+        }
+        Some(_) => return Err("`verify_rollout` must be a JSON object".to_string()),
+        None => None,
+    };
+
+    let d = FitSwigluNeuronsOptions::default();
+    let opts = FitSwigluNeuronsOptions {
+        layer: rec.layer,
+        neurons,
+        neg_traces,
+        pos_tgt: rec.pos_tgt.unwrap_or(d.pos_tgt),
+        neg_tgt: rec.neg_tgt.unwrap_or(d.neg_tgt),
+        l2: rec.l2.unwrap_or(d.l2),
+        neg_weight: rec.neg_weight.unwrap_or(d.neg_weight),
+        hard_neg_weight: rec.hard_neg_weight.unwrap_or(d.hard_neg_weight),
+        max_iter: rec.max_iter.unwrap_or(d.max_iter),
+        w2_ridge: rec.w2_ridge.or(rec.ridge).unwrap_or(d.w2_ridge),
+        max_w2_norm: rec.max_w2_norm.or(rec.max_column_norm),
+        jacobian_samples: rec.jacobian_samples.unwrap_or(d.jacobian_samples),
+        center_vocab: rec.center_vocab.unwrap_or(d.center_vocab),
+        zero_ballast: rec.zero_ballast.unwrap_or(d.zero_ballast),
+        dry_run: rec.dry_run.unwrap_or(false),
+        verify_kl_traces,
+        verify_rollout,
+    };
+    let rep = session
+        .fit_swiglu_neurons(&opts)
         .map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
 }

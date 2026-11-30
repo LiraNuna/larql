@@ -16,7 +16,8 @@ pub use super::vindex3::{
     DiscardedWeightEdits, DlaChannelDelta,
     DlaChannelRow, DlaColumnDelta, DlaColumnRow, DlaDiffReport, DlaHeadDelta, DlaHeadRow,
     DlaLayerDelta, DlaLayerRow, DlaReport, EditedElement, FfnColumnSnrEntry, FfnSlotScanEntry,
-    FitSwigluNeuronOptions, FitSwigluNeuronReport, FitSwigluTokenDelta, Generated,
+    FitSwigluNeuronOptions, FitSwigluNeuronReport, FitSwigluNeuronsOptions,
+    FitSwigluNeuronsReport, FitSwigluTokenDelta, Generated,
     GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken, HeadMaskEntry,
     HeadMaskProbe, HeadSnrEntry, LayerChaosEntry, LayerChaosOptions, LayerChaosReport,
     LogitDiffReport, MarginErosionEntry, MarginFlipEvent,
@@ -31,7 +32,7 @@ pub use super::vindex3::{
     SolveProtectedConstraint, SolveTargetConstraint, SolvedColumnDeltaStat, SolvedHeadDeltaStat,
     SolvedProbeOutcome, SolvedProtectedSummary, SolvedTargetSummary, StagedLowRank,
     StagedWeightDelta, SuggestHeadMaskReport, SuperpositionAuditReport, SuperpositionProbeRow,
-    SwigluTokenDeltaOutcome, TopTokenDiff, WeightRead,
+    SwigluNeuronFitOutcome, SwigluNeuronSpec, SwigluTokenDeltaOutcome, TopTokenDiff, WeightRead,
 };
 pub use crate::ast::{
     CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,

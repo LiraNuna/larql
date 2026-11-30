@@ -34,6 +34,7 @@ mod export_safetensors;
 mod export_weight;
 mod fit_swiglu;
 mod fit_swiglu_capture;
+mod fit_swiglu_multi;
 mod fit_swiglu_opt;
 mod generate;
 mod head_mask;
@@ -86,6 +87,9 @@ pub use generate::{GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, Gree
 pub use export_weight::WeightRead;
 pub use fit_swiglu::{
     FitSwigluNeuronOptions, FitSwigluNeuronReport, FitSwigluTokenDelta, SwigluTokenDeltaOutcome,
+};
+pub use fit_swiglu_multi::{
+    FitSwigluNeuronsOptions, FitSwigluNeuronsReport, SwigluNeuronFitOutcome, SwigluNeuronSpec,
 };
 pub use head_mask::{HeadMaskEntry, HeadMaskProbe, SuggestHeadMaskReport};
 pub use layer_chaos::{LayerChaosEntry, LayerChaosOptions, LayerChaosReport};
