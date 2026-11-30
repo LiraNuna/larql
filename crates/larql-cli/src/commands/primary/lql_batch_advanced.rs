@@ -169,6 +169,10 @@ fn exec_fit_swiglu(session: &mut Session, rec: &ProbeRecord) -> Result<Value, St
         jacobian_samples: rec.jacobian_samples.unwrap_or(defaults.jacobian_samples),
         center_vocab: rec.center_vocab.unwrap_or(defaults.center_vocab),
         zero_ballast: rec.zero_ballast.unwrap_or(defaults.zero_ballast),
+        round_weights_bf16: rec.round_weights_bf16.unwrap_or(defaults.round_weights_bf16),
+        focal_pass: rec.focal_pass.unwrap_or(defaults.focal_pass),
+        focal_top_k: rec.focal_top_k.unwrap_or(defaults.focal_top_k),
+        focal_boost: rec.focal_boost.unwrap_or(defaults.focal_boost),
         dry_run: rec.dry_run.unwrap_or(false),
     };
     let rep = session
@@ -364,17 +368,23 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
         let obj = v
             .as_object()
             .ok_or_else(|| format!("`neurons[{i}]` must be an object"))?;
-        let slot = obj
-            .get("slot")
-            .or_else(|| obj.get("column"))
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("`neurons[{i}]` missing integer `slot`"))?
-            as usize;
+        let slot: Option<usize> = match obj.get("slot").or_else(|| obj.get("column")) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .ok_or_else(|| format!("`neurons[{i}].slot` must be integer or \"auto\""))?
+                    as usize,
+            ),
+        };
         let id = obj
             .get("id")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .unwrap_or_else(|| format!("n_{i}_slot_{slot}"));
+            .unwrap_or_else(|| match slot {
+                Some(s) => format!("n_{i}_slot_{s}"),
+                None => format!("n_{i}_auto"),
+            });
         let pos_prompts: Vec<String> = obj
             .get("pos_prompts")
             .and_then(Value::as_array)
@@ -407,6 +417,7 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
                 .get("jacobian_samples")
                 .and_then(Value::as_u64)
                 .map(|x| x as usize),
+            focal_pass: obj.get("focal_pass").and_then(Value::as_bool),
         });
     }
     let neg_traces = parse_nullspace_traces(
@@ -502,6 +513,15 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
         jacobian_samples: rec.jacobian_samples.unwrap_or(d.jacobian_samples),
         center_vocab: rec.center_vocab.unwrap_or(d.center_vocab),
         zero_ballast: rec.zero_ballast.unwrap_or(d.zero_ballast),
+        round_weights_bf16: rec.round_weights_bf16.unwrap_or(d.round_weights_bf16),
+        focal_pass: rec.focal_pass.unwrap_or(d.focal_pass),
+        focal_top_k: rec.focal_top_k.unwrap_or(d.focal_top_k),
+        focal_boost: rec.focal_boost.unwrap_or(d.focal_boost),
+        top_neg_leaks_k: rec.top_neg_leaks_k.unwrap_or(d.top_neg_leaks_k),
+        auto_slot_ablation_top_n: rec.eval_ablation_top_n.unwrap_or(d.auto_slot_ablation_top_n),
+        auto_slot_max_ablation_tokens: rec
+            .max_ablation_tokens
+            .unwrap_or(d.auto_slot_max_ablation_tokens),
         dry_run: rec.dry_run.unwrap_or(false),
         verify_kl_traces,
         verify_rollout,

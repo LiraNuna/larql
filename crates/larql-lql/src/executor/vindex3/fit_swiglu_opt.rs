@@ -1,4 +1,5 @@
-//! L-BFGS convex max-margin SwiGLU gate optimizer and linear solver for `fit_swiglu_neuron`.
+//! L-BFGS convex max-margin SwiGLU gate optimizer, optional 2-pass focal hard-negative
+//! refinement, exact IEEE-754 `bf16` weight round-trip stats, and linear solver.
 //!
 //! Solves the strictly convex smooth max-margin objective in `u ∈ R^d`:
 //!   `L(u) = mean_{x in P} softplus_beta(pos_tgt - u·x)`
@@ -13,12 +14,33 @@ const NEG_HINGE_MARGIN: f64 = -3.0;
 const NEG_HINGE_COEFF: f64 = 0.3;
 const LBFGS_HISTORY: usize = 10;
 
+/// Exact IEEE-754 round-to-nearest-even `f32 -> bf16 -> f32`.
+#[inline]
+pub(super) fn round_f32_to_bf16(v: f32) -> f32 {
+    let bits = v.to_bits();
+    if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        return f32::from_bits((bits & 0xffff_0000) | 0x0040_0000);
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7fff + lsb) & 0xffff_0000;
+    f32::from_bits(rounded)
+}
+
+/// Exact IEEE-754 round-to-nearest-even `f64 -> bf16 -> f64`.
+#[inline]
+pub(super) fn round_f64_to_bf16(v: f64) -> f64 {
+    round_f32_to_bf16(v as f32) as f64
+}
+
 pub(super) struct GateFitParams {
     pub pos_tgt: f64,
     pub neg_tgt: f64,
     pub l2: f64,
     pub neg_weight: f64,
     pub max_iter: usize,
+    pub focal_top_k: usize,
+    pub focal_boost: f64,
+    pub round_weights_bf16: bool,
 }
 
 pub(super) struct GateFitResult {
@@ -32,6 +54,15 @@ pub(super) struct GateFitResult {
     pub act_neg_trace_max: f64,
     pub act_neg_prompt_max: f64,
     pub snr: f64,
+    pub focal_pass_applied: bool,
+}
+
+/// Raw index + score of one worst negative activation outlier (lazily decoded to text by caller).
+pub(super) struct NegLeakIdx {
+    pub is_neg_prompt: bool,
+    pub idx: usize,
+    pub activation: f64,
+    pub gate_pre: f64,
 }
 
 #[inline]
@@ -76,6 +107,15 @@ fn dot_f32_f64(x: &[f32], u: &[f64]) -> f64 {
 }
 
 #[inline]
+fn dot_f32_f32(x: &[f32], u: &[f32]) -> f64 {
+    let mut s = 0.0f64;
+    for (&xi, &ui) in x.iter().zip(u) {
+        s += (xi as f64) * (ui as f64);
+    }
+    s
+}
+
+#[inline]
 fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -101,7 +141,6 @@ fn eval_loss_and_grad(
         }
     }
 
-    // Parallel reduction across negative vectors (typically 2K–20K rows).
     let neg_scale = params.neg_weight / neg_weight_sum.max(1e-12);
     let (neg_loss, neg_grad) = x_neg
         .par_iter()
@@ -144,22 +183,15 @@ fn eval_loss_and_grad(
     (pos_loss + neg_loss + reg_loss, grad)
 }
 
-/// Fit sharp nonlinear SiLU gate `(u, v)` via two-loop L-BFGS with Armijo backtracking.
-pub(super) fn fit_silu_gate_lbfgs(
+fn run_lbfgs_loop(
+    mut u: Vec<f64>,
     x_pos: &[Vec<f32>],
-    x_neg_traces: &[(Vec<f32>, f64)],
-    x_neg_prompts: &[(Vec<f32>, f64)],
+    all_neg: &[(Vec<f32>, f64)],
+    neg_weight_sum: f64,
     params: &GateFitParams,
-) -> GateFitResult {
-    let d = x_pos[0].len();
-    let mut all_neg: Vec<(Vec<f32>, f64)> =
-        Vec::with_capacity(x_neg_traces.len() + x_neg_prompts.len());
-    all_neg.extend(x_neg_traces.iter().cloned());
-    all_neg.extend(x_neg_prompts.iter().cloned());
-    let neg_weight_sum: f64 = all_neg.iter().map(|(_, w)| *w).sum();
-
-    let mut u = vec![0.0f64; d];
-    let (mut f, mut g) = eval_loss_and_grad(&u, x_pos, &all_neg, neg_weight_sum, params);
+) -> (Vec<f64>, usize, f64, f64) {
+    let d = u.len();
+    let (mut f, mut g) = eval_loss_and_grad(&u, x_pos, all_neg, neg_weight_sum, params);
     let mut s_hist: Vec<Vec<f64>> = Vec::with_capacity(LBFGS_HISTORY);
     let mut y_hist: Vec<Vec<f64>> = Vec::with_capacity(LBFGS_HISTORY);
     let mut rho_hist: Vec<f64> = Vec::with_capacity(LBFGS_HISTORY);
@@ -173,7 +205,6 @@ pub(super) fn fit_silu_gate_lbfgs(
         if gnorm < 1e-6 {
             break;
         }
-        // Two-loop L-BFGS recursion for search direction `p = -H_k g`.
         let mut q = g.clone();
         let m = s_hist.len();
         let mut alpha = vec![0.0f64; m];
@@ -205,7 +236,6 @@ pub(super) fn fit_silu_gate_lbfgs(
         let mut p: Vec<f64> = r.into_iter().map(|v| -v).collect();
         let mut dg = dot_f64(&p, &g);
         if dg >= 0.0 {
-            // Reset direction to steepest descent if curvature drifted.
             for j in 0..d {
                 p[j] = -g[j];
             }
@@ -215,7 +245,6 @@ pub(super) fn fit_silu_gate_lbfgs(
             rho_hist.clear();
         }
 
-        // Armijo backtracking line search.
         let mut step = 1.0f64;
         let mut u_next = vec![0.0f64; d];
         let mut f_next = f;
@@ -226,7 +255,7 @@ pub(super) fn fit_silu_gate_lbfgs(
                 u_next[j] = u[j] + step * p[j];
             }
             let (fn_val, gn_val) =
-                eval_loss_and_grad(&u_next, x_pos, &all_neg, neg_weight_sum, params);
+                eval_loss_and_grad(&u_next, x_pos, all_neg, neg_weight_sum, params);
             if fn_val.is_finite() && fn_val <= f + 1e-4 * step * dg {
                 f_next = fn_val;
                 g_next = gn_val;
@@ -258,19 +287,18 @@ pub(super) fn fit_silu_gate_lbfgs(
         g = g_next;
         gnorm = dot_f64(&g, &g).sqrt();
     }
+    (u, iters, f, gnorm)
+}
 
-    // Calibrate `v` along positive-class mean so `mean(X_pos @ v) = 1.0`.
-    let mut mu_p = vec![0.0f64; d];
+fn eval_gate_metrics(
+    u: &[f32],
+    v: &[f32],
+    x_pos: &[Vec<f32>],
+    x_neg_traces: &[(Vec<f32>, f64)],
+    x_neg_prompts: &[(Vec<f32>, f64)],
+) -> (f64, f64, f64, f64, f64) {
     let inv_p = 1.0 / x_pos.len().max(1) as f64;
-    for x in x_pos {
-        for (dst, &xi) in mu_p.iter_mut().zip(x) {
-            *dst += (xi as f64) * inv_p;
-        }
-    }
-    let mu_sq = dot_f64(&mu_p, &mu_p) + 1e-8;
-    let v_f64: Vec<f64> = mu_p.iter().map(|&m| m / mu_sq).collect();
-
-    let eval_act = |x: &[f32]| -> f64 { silu_f64(dot_f32_f64(x, &u)) * dot_f32_f64(x, &v_f64) };
+    let eval_act = |x: &[f32]| -> f64 { silu_f64(dot_f32_f32(x, u)) * dot_f32_f32(x, v) };
     let mut pos_sum = 0.0f64;
     let mut pos_min = f64::INFINITY;
     for x in x_pos {
@@ -284,7 +312,6 @@ pub(super) fn fit_silu_gate_lbfgs(
     if !pos_min.is_finite() {
         pos_min = 0.0;
     }
-
     let act_neg_trace_max = x_neg_traces
         .par_iter()
         .map(|(x, _)| eval_act(x).abs())
@@ -294,19 +321,156 @@ pub(super) fn fit_silu_gate_lbfgs(
         .map(|(x, _)| eval_act(x).abs())
         .reduce(|| 0.0f64, f64::max);
     let denom = act_neg_trace_max.max(act_neg_prompt_max).max(1e-6);
-
-    GateFitResult {
-        u: u.into_iter().map(|x| x as f32).collect(),
-        v: v_f64.into_iter().map(|x| x as f32).collect(),
-        iterations: iters,
-        final_loss: f,
-        grad_norm: gnorm,
+    (
         act_pos_mean,
-        act_pos_min: pos_min,
+        pos_min,
         act_neg_trace_max,
         act_neg_prompt_max,
-        snr: act_pos_mean.abs() / denom,
+        act_pos_mean.abs() / denom,
+    )
+}
+
+/// Fit sharp nonlinear SiLU gate `(u, v)` via two-loop L-BFGS with Armijo backtracking,
+/// optional 2-pass focal hard-negative upweighting, and optional exact IEEE-754 `bf16` snapping.
+pub(super) fn fit_silu_gate_lbfgs(
+    x_pos: &[Vec<f32>],
+    x_neg_traces: &[(Vec<f32>, f64)],
+    x_neg_prompts: &[(Vec<f32>, f64)],
+    params: &GateFitParams,
+) -> GateFitResult {
+    let d = x_pos[0].len();
+    let mut all_neg: Vec<(Vec<f32>, f64)> =
+        Vec::with_capacity(x_neg_traces.len() + x_neg_prompts.len());
+    all_neg.extend(x_neg_traces.iter().cloned());
+    all_neg.extend(x_neg_prompts.iter().cloned());
+    let neg_weight_sum: f64 = all_neg.iter().map(|(_, w)| *w).sum();
+
+    // Calibrate `v` along positive-class mean so `mean(X_pos @ v) = 1.0`.
+    let mut mu_p = vec![0.0f64; d];
+    let inv_p = 1.0 / x_pos.len().max(1) as f64;
+    for x in x_pos {
+        for (dst, &xi) in mu_p.iter_mut().zip(x) {
+            *dst += (xi as f64) * inv_p;
+        }
     }
+    let mu_sq = dot_f64(&mu_p, &mu_p) + 1e-8;
+    let v_f32: Vec<f32> = mu_p
+        .iter()
+        .map(|&m| {
+            let x = (m / mu_sq) as f32;
+            if params.round_weights_bf16 {
+                round_f32_to_bf16(x)
+            } else {
+                x
+            }
+        })
+        .collect();
+
+    let (mut best_u_f64, mut best_iters, mut best_f, mut best_gnorm) =
+        run_lbfgs_loop(vec![0.0f64; d], x_pos, &all_neg, neg_weight_sum, params);
+    let to_u32 = |u64: &[f64]| -> Vec<f32> {
+        u64.iter()
+            .map(|&x| {
+                let xf = x as f32;
+                if params.round_weights_bf16 {
+                    round_f32_to_bf16(xf)
+                } else {
+                    xf
+                }
+            })
+            .collect()
+    };
+    let mut best_u = to_u32(&best_u_f64);
+    let mut best_m = eval_gate_metrics(&best_u, &v_f32, x_pos, x_neg_traces, x_neg_prompts);
+    let mut focal_applied = false;
+
+    // Optional Pass 2: focal hard-negative boost on top-K hardest negatives, keeping Pass 2 iff
+    // SNR improves without collapsing positive activations.
+    if params.focal_top_k > 0 && params.focal_boost > 1.0 && !all_neg.is_empty() {
+        let mut scores: Vec<(usize, f64)> = all_neg
+            .par_iter()
+            .enumerate()
+            .map(|(i, (x, _))| {
+                let act = (silu_f64(dot_f32_f32(x, &best_u)) * dot_f32_f32(x, &v_f32)).abs();
+                (i, act)
+            })
+            .collect();
+        let k = params.focal_top_k.min(scores.len());
+        scores.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        for &(idx, _) in &scores[..k] {
+            all_neg[idx].1 *= params.focal_boost;
+        }
+        let boosted_sum: f64 = all_neg.iter().map(|(_, w)| *w).sum();
+        let (u2_f64, it2, f2, g2) =
+            run_lbfgs_loop(best_u_f64.clone(), x_pos, &all_neg, boosted_sum, params);
+        let u2 = to_u32(&u2_f64);
+        let m2 = eval_gate_metrics(&u2, &v_f32, x_pos, x_neg_traces, x_neg_prompts);
+        if m2.4 > best_m.4 && m2.1 >= 0.5 * best_m.1 {
+            best_u_f64 = u2_f64;
+            best_u = u2;
+            best_iters += it2;
+            best_f = f2;
+            best_gnorm = g2;
+            best_m = m2;
+            focal_applied = true;
+        }
+    }
+    let _ = best_u_f64;
+
+    GateFitResult {
+        u: best_u,
+        v: v_f32,
+        iterations: best_iters,
+        final_loss: best_f,
+        grad_norm: best_gnorm,
+        act_pos_mean: best_m.0,
+        act_pos_min: best_m.1,
+        act_neg_trace_max: best_m.2,
+        act_neg_prompt_max: best_m.3,
+        snr: best_m.4,
+        focal_pass_applied: focal_applied,
+    }
+}
+
+/// Find the `top_k` protected tokens with largest `|SiLU(u·x) * (v·x)|` across both `neg_traces`
+/// and `neg_prompts` so dirty/contaminated negative banks are immediately visible.
+pub(super) fn collect_top_neg_leaks(
+    u: &[f32],
+    v: &[f32],
+    x_neg_traces: &[(Vec<f32>, f64)],
+    x_neg_prompts: &[(Vec<f32>, f64)],
+    top_k: usize,
+) -> Vec<NegLeakIdx> {
+    if top_k == 0 {
+        return Vec::new();
+    }
+    let mut rows: Vec<NegLeakIdx> = x_neg_traces
+        .par_iter()
+        .enumerate()
+        .map(|(i, (x, _))| {
+            let gp = dot_f32_f32(x, u);
+            let act = silu_f64(gp) * dot_f32_f32(x, v);
+            NegLeakIdx {
+                is_neg_prompt: false,
+                idx: i,
+                activation: act,
+                gate_pre: gp,
+            }
+        })
+        .collect();
+    rows.extend(x_neg_prompts.iter().enumerate().map(|(i, (x, _))| {
+        let gp = dot_f32_f32(x, u);
+        let act = silu_f64(gp) * dot_f32_f32(x, v);
+        NegLeakIdx {
+            is_neg_prompt: true,
+            idx: i,
+            activation: act,
+            gate_pre: gp,
+        }
+    }));
+    rows.sort_by(|a, b| b.activation.abs().total_cmp(&a.activation.abs()));
+    rows.truncate(top_k);
+    rows
 }
 
 /// Solve small dense linear system `A x = b` (`k x k`) via Gaussian elimination with partial pivoting.

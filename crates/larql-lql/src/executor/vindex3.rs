@@ -90,7 +90,8 @@ pub use fit_swiglu::{
     FitSwigluNeuronOptions, FitSwigluNeuronReport, FitSwigluTokenDelta, SwigluTokenDeltaOutcome,
 };
 pub use fit_swiglu_multi::{
-    FitSwigluNeuronsOptions, FitSwigluNeuronsReport, SwigluNeuronFitOutcome, SwigluNeuronSpec,
+    FitSwigluNeuronsOptions, FitSwigluNeuronsReport, SwigluNegLeak, SwigluNeuronFitOutcome,
+    SwigluNeuronSpec,
 };
 pub use head_mask::{HeadMaskEntry, HeadMaskProbe, SuggestHeadMaskReport};
 pub use layer_chaos::{LayerChaosEntry, LayerChaosOptions, LayerChaosReport};

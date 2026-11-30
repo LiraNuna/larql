@@ -515,6 +515,7 @@ fn fit_swiglu_neuron_synthesizes_gate_hits_token_deltas_and_preserves_ballast_an
         center_vocab: true,
         zero_ballast: true,
         dry_run: false,
+        ..FitSwigluNeuronOptions::default()
     };
 
     let rep = s.fit_swiglu_neuron(&opts).unwrap();
@@ -751,23 +752,23 @@ fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_v
             neurons: vec![
                 SwigluNeuronSpec {
                     id: "n1".into(),
-                    slot: 5,
+                    slot: Some(5),
                     pos_prompts: vec!["[18] [19] [25] [26]".into(), "[20] [21] [25] [26]".into()],
                     neg_prompts: vec!["[1] [2] [3] [25]".into()],
                     token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[15]".into()), delta: -0.15 }],
                     pos_tgt: None, neg_tgt: None, l2: None, neg_weight: None,
                     hard_neg_weight: None, max_iter: None, w2_ridge: None, max_w2_norm: None,
-                    jacobian_samples: None,
+                    jacobian_samples: None, focal_pass: None,
                 },
                 SwigluNeuronSpec {
                     id: "n2".into(),
-                    slot: 6,
+                    slot: None, // Auto-selects dormant slot 6 (0-flip quietest unused slot)!
                     pos_prompts: vec!["[22] [23] [27] [28]".into(), "[24] [25] [27] [28]".into()],
                     neg_prompts: vec!["[4] [5] [6] [27]".into()],
                     token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[16]".into()), delta: 0.15 }],
                     pos_tgt: None, neg_tgt: None, l2: None, neg_weight: None,
                     hard_neg_weight: None, max_iter: None, w2_ridge: None, max_w2_norm: None,
-                    jacobian_samples: None,
+                    jacobian_samples: None, focal_pass: Some(true),
                 },
             ],
             neg_traces: vec![NullspaceTraceSpec { text: "[1] [2] [3] [4] [5] [6] [7]".into(), weight: 1.0 }],
@@ -788,6 +789,10 @@ fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_v
     assert!(rep.max_ballast_drift < 1e-9);
     assert!(rep.neurons[0].token_outcomes[0].actual_mean_delta < -0.05);
     assert!(rep.neurons[1].token_outcomes[0].actual_mean_delta > 0.05);
+    assert!(rep.round_weights_bf16);
+    assert_eq!(rep.auto_slots_selected, 1);
+    assert_eq!(rep.neurons[1].slot, 6);
+    assert!(rep.neurons[1].auto_selected && !rep.neurons[0].top_neg_leaks.is_empty());
     assert!(rep.verify_kl.as_ref().is_some_and(|k| k.items_scored == 1));
     assert!(rep.verify_rollout.as_ref().is_some_and(|r| r.prompts_evaluated == 1));
 }

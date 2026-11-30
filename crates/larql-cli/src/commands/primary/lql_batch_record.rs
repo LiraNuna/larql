@@ -266,6 +266,16 @@ pub(super) struct ProbeRecord {
     pub(super) verify_kl_traces: Option<Vec<Value>>,
     #[serde(default)]
     pub(super) verify_rollout: Option<Value>,
+    #[serde(default)]
+    pub(super) round_weights_bf16: Option<bool>,
+    #[serde(default)]
+    pub(super) focal_pass: Option<bool>,
+    #[serde(default)]
+    pub(super) focal_top_k: Option<usize>,
+    #[serde(default)]
+    pub(super) focal_boost: Option<f64>,
+    #[serde(default)]
+    pub(super) top_neg_leaks_k: Option<usize>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

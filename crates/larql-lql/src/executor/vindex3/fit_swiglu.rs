@@ -20,7 +20,9 @@ use super::fit_swiglu_capture::{
     capture_prompt_for_swiglu, capture_trace_ffn_inputs, compute_lm_head_mean_row,
     eval_target_logits_resumed, PosCapture,
 };
-use super::fit_swiglu_opt::{fit_silu_gate_lbfgs, solve_small_linear, GateFitParams};
+use super::fit_swiglu_opt::{
+    fit_silu_gate_lbfgs, round_f64_to_bf16, solve_small_linear, GateFitParams,
+};
 use super::nullspace_math::NullspaceTraceSpec;
 use super::solve_head_math::{build_ballast_masks, norm_vjp, scale_layer_u};
 use super::{encode_raw_prompt, prepared_operands_for_session};
@@ -63,6 +65,12 @@ pub struct FitSwigluNeuronOptions {
     pub center_vocab: bool,
     /// Zero ballast rows (`|post_ffn_norm| < 1e-3` or `|final_norm| < 1e-3`) in `Δw2`.
     pub zero_ballast: bool,
+    /// Snap `(w1, w3)` to IEEE-754 `bf16`, refit `w2` on `bf16` activations, and snap `w2` to `bf16`.
+    pub round_weights_bf16: bool,
+    /// Run a 2nd L-BFGS pass upweighting the top-`focal_top_k` hardest negatives by `focal_boost`.
+    pub focal_pass: bool,
+    pub focal_top_k: usize,
+    pub focal_boost: f64,
     pub dry_run: bool,
 }
 
@@ -86,6 +94,10 @@ impl Default for FitSwigluNeuronOptions {
             jacobian_samples: 6,
             center_vocab: true,
             zero_ballast: true,
+            round_weights_bf16: true,
+            focal_pass: false,
+            focal_top_k: 64,
+            focal_boost: 10.0,
             dry_run: false,
         }
     }
@@ -328,6 +340,9 @@ impl Session {
                 l2: opts.l2,
                 neg_weight: opts.neg_weight,
                 max_iter: opts.max_iter,
+                focal_top_k: if opts.focal_pass { opts.focal_top_k } else { 0 },
+                focal_boost: opts.focal_boost,
+                round_weights_bf16: opts.round_weights_bf16,
             },
         );
         let u_norm = gate_fit
@@ -450,9 +465,14 @@ impl Session {
                 for v in &mut w2_col {
                     *v *= sc;
                 }
-                w2_col_norm = cap_norm;
             }
         }
+        if opts.round_weights_bf16 {
+            for v in &mut w2_col {
+                *v = round_f64_to_bf16(*v);
+            }
+        }
+        w2_col_norm = w2_col.iter().map(|x| x * x).sum::<f64>().sqrt();
 
         // 5. Build sparse tensor deltas relative to current weights (zeroing ballast rows of `Δw2`).
         let cur_w1 = orig_source

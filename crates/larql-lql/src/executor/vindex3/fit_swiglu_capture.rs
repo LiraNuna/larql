@@ -8,8 +8,13 @@ use larql_vindex::format::vindex3::opplan::exec::{
     prefill_prepared_embeds, prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest,
     Plane, ResumePoint,
 };
+use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, LayerPlan};
+use larql_vindex::tokenizers::Tokenizer;
 use rayon::prelude::*;
 
+use super::dla_math::load_two_rows;
+use super::fit_swiglu_opt::{round_f64_to_bf16, solve_small_linear};
+use super::solve_head_math::{norm_vjp, scale_layer_u};
 use super::v3_continuation;
 use crate::error::LqlError;
 
@@ -308,4 +313,150 @@ pub(super) fn compute_lm_head_mean_row(
         })
         .collect();
     Ok(mean)
+}
+
+/// Decode a single token and its surrounding `[pos-6..=pos+2]` context window for leak diagnostics.
+pub(super) fn decode_token_window(
+    tokenizer: &Tokenizer,
+    ids: &[u32],
+    pos: usize,
+) -> (String, String) {
+    if ids.is_empty() || pos >= ids.len() {
+        return (String::new(), String::new());
+    }
+    let tok = tokenizer
+        .decode(&[ids[pos]], false)
+        .unwrap_or_else(|_| format!("<id:{}>", ids[pos]));
+    let lo = pos.saturating_sub(6);
+    let hi = (pos + 3).min(ids.len());
+    let ctx = tokenizer
+        .decode(&ids[lo..hi], false)
+        .unwrap_or_else(|_| format!("[{lo}..{hi}]"));
+    (tok, ctx)
+}
+
+/// Solve minimum-norm ballast-zeroed `w2` column for one neuron through the exact
+/// `post_ffn_norm → final_norm → lm_head` Jacobian, optionally capping norm and snapping to `bf16`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_ballast_w2_column(
+    neuron_id: &str,
+    plan: &ComponentOpPlan,
+    lp: &LayerPlan,
+    orig_ops: &PreparedOperands,
+    orig_source: &OperandSource<'_>,
+    resolved_targets: &[(u32, String, f32)],
+    pos_caps: &[PosCapture],
+    jac_n: usize,
+    mean_head_row: Option<&[f32]>,
+    vocab_size: usize,
+    hidden: usize,
+    logit_mult: f32,
+    bmask: &[bool],
+    act_pos_mean: f64,
+    ridge: f64,
+    max_w2_norm: Option<f64>,
+    round_weights_bf16: bool,
+) -> Result<(Vec<f64>, f64), LqlError> {
+    let output_op = plan.output.as_ref().ok_or_else(|| {
+        LqlError::Execution("fit_swiglu_neurons: component carries no output head".into())
+    })?;
+    let k_toks = resolved_targets.len();
+    let mut u_rows = Vec::with_capacity(k_toks);
+    for &(tid, _, _) in resolved_targets {
+        let mut row = orig_ops
+            .select_output_head(&[tid])
+            .and_then(|h| h.row_f32(0))
+            .or_else(|_| {
+                load_two_rows(
+                    orig_source,
+                    &output_op.projection,
+                    tid as usize,
+                    tid as usize,
+                    vocab_size,
+                    hidden,
+                )
+                .map(|(r, _)| r)
+            })
+            .map_err(|e| LqlError::exec("fit_swiglu_neurons load lm_head row failed", e))?;
+        if let Some(mean_r) = mean_head_row {
+            for (dst, &m) in row.iter_mut().zip(mean_r) {
+                *dst -= m;
+            }
+        }
+        if logit_mult != 1.0 {
+            for dst in &mut row {
+                *dst *= logit_mult;
+            }
+        }
+        u_rows.push(row);
+    }
+
+    let mut g_rows = vec![vec![0.0f64; hidden]; k_toks];
+    let inv_jac = 1.0 / jac_n.max(1) as f64;
+    for cap in pos_caps.iter().take(jac_n) {
+        let pre_final = cap.final_pre_last.as_ref().expect("captured final_pre_last");
+        let down_out = cap.down_out_last.as_ref();
+        for (ki, u_tok) in u_rows.iter().enumerate() {
+            let u_eff = match &plan.final_norm {
+                Some(norm) => norm_vjp(orig_source, norm, pre_final, u_tok)
+                    .map_err(|e| LqlError::exec("fit_swiglu_neurons final_norm VJP", e))?,
+                None => u_tok.clone(),
+            };
+            let mut u_l = scale_layer_u(&u_eff, lp, orig_source);
+            if let (Some(post_norm), Some(dout)) = (&lp.post_ffn_norm, down_out) {
+                u_l = norm_vjp(orig_source, post_norm, dout, &u_l)
+                    .map_err(|e| LqlError::exec("fit_swiglu_neurons post_ffn_norm VJP", e))?;
+            }
+            for r in 0..hidden {
+                if bmask[r] {
+                    g_rows[ki][r] += (u_l[r] as f64) * inv_jac;
+                }
+            }
+        }
+    }
+
+    let mut ggt = vec![vec![0.0f64; k_toks]; k_toks];
+    for i in 0..k_toks {
+        for j in i..k_toks {
+            let mut s: f64 = g_rows[i].iter().zip(&g_rows[j]).map(|(a, b)| a * b).sum();
+            if i == j {
+                s += ridge.max(1e-12);
+            }
+            ggt[i][j] = s;
+            ggt[j][i] = s;
+        }
+    }
+    let act_denom = act_pos_mean.abs().max(1e-4);
+    let sign = if act_pos_mean < 0.0 { -1.0 } else { 1.0 };
+    let rhs: Vec<f64> = resolved_targets
+        .iter()
+        .map(|&(_, _, d)| sign * (d as f64) / act_denom)
+        .collect();
+    let coeff = solve_small_linear(ggt, rhs)
+        .map_err(|e| LqlError::Execution(format!("fit_swiglu_neurons `{neuron_id}`: {e}")))?;
+
+    let mut w2_col = vec![0.0f64; hidden];
+    for (ki, &c) in coeff.iter().enumerate() {
+        for r in 0..hidden {
+            if bmask[r] {
+                w2_col[r] += c * g_rows[ki][r];
+            }
+        }
+    }
+    let mut w2_norm = w2_col.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if let Some(cap_norm) = max_w2_norm {
+        if cap_norm > 0.0 && w2_norm > cap_norm {
+            let sc = cap_norm / w2_norm;
+            for v in &mut w2_col {
+                *v *= sc;
+            }
+        }
+    }
+    if round_weights_bf16 {
+        for v in &mut w2_col {
+            *v = round_f64_to_bf16(*v);
+        }
+    }
+    w2_norm = w2_col.iter().map(|x| x * x).sum::<f64>().sqrt();
+    Ok((w2_col, w2_norm))
 }
