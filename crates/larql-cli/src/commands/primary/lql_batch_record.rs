@@ -190,6 +190,12 @@ pub(super) struct ProbeRecord {
     pub(super) name: Option<String>,
     #[serde(default, alias = "delta")]
     pub(super) delta_file: Option<String>,
+    #[serde(default)]
+    pub(super) borderline_margin: Option<f32>,
+    #[serde(default)]
+    pub(super) closure_token: Option<String>,
+    #[serde(default)]
+    pub(super) include_text: Option<bool>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

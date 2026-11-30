@@ -758,8 +758,13 @@ fn exec_probe(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&gen).map_err(|e| e.to_string())
         }
-        other => Err(format!(
-            "unknown probe op `{other}` (expected logit_diff, diff_logit_diff, dla, diff_dla, diff_attn, causal_sweep, export_overlay_safetensors, infer, generate, overlay_safetensors, overlay_lora, overlay_clear, set_ref_overlay, clear_ref_overlay, blend_overlays, load_soft_prompt, clear_soft_prompt, discard_weight_edits, restore_from_base, scale_delta, reset_patches, or lql)"
-        )),
+        other => {
+            if let Some(res) = super::lql_batch_advanced::exec_advanced_probe(session, other, rec) {
+                return res;
+            }
+            Err(format!(
+                "unknown probe op `{other}` (expected logit_diff, diff_logit_diff, dla, diff_dla, diff_attn, diff_seq_kl, diff_rollout, layer_chaos_profile, scan_ffn_slots, fit_swiglu_neuron, causal_sweep, export_overlay_safetensors, infer, generate, generate_greedy, overlay_safetensors, overlay_lora, overlay_clear, set_ref_overlay, clear_ref_overlay, blend_overlays, load_soft_prompt, clear_soft_prompt, discard_weight_edits, restore_from_base, scale_delta, reset_patches, or lql)"
+            ))
+        }
     }
 }

@@ -82,11 +82,12 @@ type OverlayBankMap = std::collections::HashMap<String, Arc<ExternalWeightOverla
 type OverlaySnapshotMap = std::collections::HashMap<String, Option<Arc<ExternalWeightOverlay>>>;
 type SeqKlRefKey = (String, Vec<u32>, usize, usize);
 type SeqKlRefLogitsMap = std::collections::HashMap<SeqKlRefKey, Arc<Vec<Vec<f32>>>>;
+type RolloutRefMap = std::collections::HashMap<String, Arc<super::diff_rollout::CachedRefRollout>>;
 
 /// Session-resident cache of lowered `PreparedOperands`, active soft-prompt embeddings,
 /// persistent state-keyed (Base + any overlay/soft-prompt fingerprint) hidden-state / DLA /
 /// layer-boundary caches, pre-loaded overlay bank for zero-I/O `blend_overlays`, named in-RAM
-/// overlay snapshots, cached Reference `diff_seq_kl` logits, and shared-prefix snapshots.
+/// overlay snapshots, cached Reference `diff_seq_kl` / `diff_rollout` results, and prefix states.
 #[derive(Default)]
 pub(crate) struct PreparedCache {
     base: Mutex<Option<Arc<PreparedOperands>>>,
@@ -96,6 +97,7 @@ pub(crate) struct PreparedCache {
     state_dla_cache: Mutex<StateDlaMap>,
     state_layer_cache: Mutex<StateLayerMap>,
     seq_kl_ref_logits: Mutex<SeqKlRefLogitsMap>,
+    rollout_ref_cache: Mutex<RolloutRefMap>,
     overlay_bank: Mutex<OverlayBankMap>,
     overlay_snapshots: Mutex<OverlaySnapshotMap>,
     ref_overlay: Mutex<Option<Arc<super::ref_overlay::RefOverlaySlot>>>,
@@ -227,6 +229,57 @@ impl PreparedCache {
                 dc.put_seq_kl_normed(state_fp, prompt_ids, s_pos, e_pos, rows);
             }
         }
+    }
+
+    pub(crate) fn get_rollout_ref(
+        &self,
+        state_fp: &str,
+        cache_key: &str,
+    ) -> Option<Arc<super::diff_rollout::CachedRefRollout>> {
+        if let Some(hit) = self
+            .rollout_ref_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(cache_key).cloned())
+        {
+            return Some(hit);
+        }
+        let disk_hit: super::diff_rollout::CachedRefRollout =
+            self.disk_cache.lock().ok().and_then(|g| {
+                let dc = g.as_ref()?;
+                let fname = format!("rollout_{}_{cache_key}.json", dc.fingerprint());
+                dc.get_json(state_fp, &fname)
+            })?;
+        let arc = Arc::new(disk_hit);
+        if let Ok(mut guard) = self.rollout_ref_cache.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(cache_key.to_string(), Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
+    pub(crate) fn put_rollout_ref(
+        &self,
+        state_fp: &str,
+        cache_key: String,
+        val: super::diff_rollout::CachedRefRollout,
+    ) -> Arc<super::diff_rollout::CachedRefRollout> {
+        if let Ok(guard) = self.disk_cache.lock() {
+            if let Some(dc) = guard.as_ref() {
+                let fname = format!("rollout_{}_{cache_key}.json", dc.fingerprint());
+                dc.put_json(state_fp, &fname, &val);
+            }
+        }
+        let arc = Arc::new(val);
+        if let Ok(mut guard) = self.rollout_ref_cache.lock() {
+            if guard.len() >= 128 && !guard.contains_key(&cache_key) {
+                guard.clear();
+            }
+            guard.insert(cache_key, Arc::clone(&arc));
+        }
+        arc
     }
 
     pub(crate) fn get_state_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {

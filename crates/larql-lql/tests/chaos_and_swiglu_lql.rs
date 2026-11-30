@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::SeqKlTeacher;
+use larql_lql::operations::{DiffRolloutOptions, GreedyPromptSpec, SeqKlTeacher};
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
 use larql_vindex::format::vindex3::fixtures::{lcg_values, norm_values, ShardBuilder};
@@ -306,4 +306,67 @@ fn diff_seq_kl_persists_ref_cache_on_disk_and_reports_margin_erosion() {
         assert!((got.top[0].probability - exp.top[0].probability).abs() < 1e-5);
     }
     let _ = fx.ckpt;
+}
+
+#[test]
+fn diff_rollout_detects_first_flip_closure_drift_and_persists_ref_cache() {
+    let fx = build_hybrid_fixture();
+    let cache_dir = fx._dir.path().join("rollout_cache");
+    let prompts = vec![
+        GreedyPromptSpec {
+            id: "p0".into(),
+            prompt: "[1] [2] [3] [4]".into(),
+        },
+        GreedyPromptSpec {
+            id: "p1".into(),
+            prompt: "[1] [2] [3] [4] [9] [10]".into(),
+        },
+    ];
+    let opts = DiffRolloutOptions {
+        prompts,
+        max_new_tokens: 12,
+        stop_tokens: Vec::new(),
+        borderline_margin: 0.3,
+        closure_token: Some("</think>".into()),
+        include_text: true,
+    };
+
+    // 1. Identical Ref == Cand must report 100% exact_match and 0.0 closure drift.
+    let mut s1 = open_session(&fx.container, Some(&cache_dir));
+    s1.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s1.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.ref_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    let id_rep = s1.diff_rollout(&opts).unwrap();
+    assert_eq!(id_rep.exact_match_count, 2);
+    assert!((id_rep.exact_match_rate - 1.0).abs() < 1e-6);
+    assert_eq!(id_rep.flipped_count, 0);
+    assert_eq!(id_rep.ref_cached_count, 0);
+    assert!(id_rep.max_abs_closure_drift.unwrap_or(1.0) < 1e-5);
+
+    // 2. Switching to shifted Cand in a FRESH session hits disk Ref rollout cache (2/2 cached)
+    //    and detects first_flip_pos + non-zero closure logit drift!
+    let mut s2 = open_session(&fx.container, Some(&cache_dir));
+    s2.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s2.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.cand_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    let diff_rep = s2.diff_rollout(&opts).unwrap();
+    assert_eq!(diff_rep.ref_cached_count, 2);
+    assert_eq!(diff_rep.prompts_evaluated, 2);
+    assert!(
+        diff_rep.flipped_count > 0 || diff_rep.max_abs_closure_drift.unwrap_or(0.0) > 1e-4,
+        "expected shifted overlay to cause flip or closure drift: {diff_rep:?}"
+    );
+    for it in &diff_rep.items {
+        if !it.exact_match {
+            assert!(it.first_flip_pos.is_some());
+            assert!(it.first_flip_ref_token.is_some());
+            assert!(it.first_flip_cand_token.is_some());
+            assert!(it.first_flip_ref_margin.is_some());
+        }
+        assert!(it.mean_closure_drift.is_some());
+    }
 }

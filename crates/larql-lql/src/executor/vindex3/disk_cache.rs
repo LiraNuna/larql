@@ -277,6 +277,34 @@ impl DiskBaseCache {
         let _ = write_atomic(dir, &path, &buf);
     }
 
+    pub(crate) fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        state_fp: &str,
+        file_name: &str,
+    ) -> Option<T> {
+        let dir = self.dir_for_state(state_fp)?;
+        let raw = fs::read_to_string(dir.join(file_name)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub(crate) fn put_json<T: serde::Serialize>(
+        &self,
+        state_fp: &str,
+        file_name: &str,
+        val: &T,
+    ) {
+        let Some(dir) = self.dir_for_state(state_fp) else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec(val) {
+            let _ = write_atomic(dir, &dir.join(file_name), &bytes);
+        }
+    }
+
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     fn hidden_path(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<PathBuf> {
         Some(self.dir_for_state(state_fp)?.join(format!(
             "hidden_{}{}_{}.bin",
