@@ -214,12 +214,15 @@ impl Session {
             }
         };
         let cached_ckpt = if max_res > 0 {
-            prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, max_res)
+            prepared_cache.get_prefix_layer_at_most(plan, Some(&ref_state.key), None, &prompt_ids, max_res)
         } else {
             None
         };
         let want_cap = (max_res > 0 && cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < max_res))
             .then_some(max_res);
+        let cap_pfp = want_cap
+            .and_then(|l| super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, l))
+            .unwrap_or_else(|| ref_state.state_fp.clone());
 
         let (ref_layers, cap_rows) = with_sim_bf16_residual(sim_bf16_ref, || {
             capture_layer_range(
@@ -229,7 +232,7 @@ impl Session {
                 None,
                 cached_ckpt.as_ref().map(|(cl, ck)| (*cl, ck.rows.as_slice())),
                 want_cap,
-                want_cap.map(|_| (prepared_cache, ref_state.state_fp.as_str())),
+                want_cap.map(|_| (prepared_cache, cap_pfp.as_str())),
                 start_l,
                 end_l,
             )

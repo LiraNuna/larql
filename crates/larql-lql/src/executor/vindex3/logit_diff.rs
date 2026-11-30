@@ -379,6 +379,9 @@ impl Session {
             })
             .flatten();
 
+        let dirty_pfp = dirty_layer.and_then(|l| {
+            super::disk_cache::prefix_state_fingerprint(runtime.plan(), Some(&ref_state.key), None, l)
+        });
         let (base_hidden, base_cached) = if let Some(cached) =
             prepared_cache.get_state_hidden(&ref_state.state_fp, &prompt_ids)
         {
@@ -391,7 +394,7 @@ impl Session {
                 Some(&ref_state.key),
                 None,
                 &prompt_ids,
-                dirty_layer.map(|l| (l, ref_state.state_fp.as_str())),
+                dirty_layer.zip(dirty_pfp.as_deref()),
             )?;
             prepared_cache.put_state_hidden(&ref_state.state_fp, prompt_ids.clone(), h.clone());
             (h, false)
@@ -434,18 +437,14 @@ impl Session {
                 cached
             } else {
                 let h = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
-                    prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, max_l)
+                    prepared_cache.get_prefix_layer_at_most(runtime.plan(), Some(&ref_state.key), None, &prompt_ids, max_l)
                 }) {
                     resume_layer = Some(rl);
                     forward_final_hidden_resumed(runtime, &cand_ops, &prompt_ids, rl, &ckpt.rows)?
                 } else {
-                    forward_final_hidden(
-                        runtime,
-                        &cand_ops,
-                        prepared_cache,
-                        cand_key.as_ref(),
-                        soft_prompt.as_deref(),
-                        &prompt_ids,
+                    forward_final_hidden_capturing(
+                        runtime, &cand_ops, prepared_cache, cand_key.as_ref(),
+                        soft_prompt.as_deref(), &prompt_ids, dirty_layer.zip(dirty_pfp.as_deref()),
                     )?
                 };
                 if let Some(fp) = cand_fp.as_deref() {

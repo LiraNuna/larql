@@ -187,6 +187,9 @@ impl Session {
             .min()
             .unwrap_or(plan.layers.len());
         let target_resume = dirty_layer.map(|d| d.min(min_tap_layer)).filter(|&l| l > 0);
+        let resume_pfp = target_resume
+            .and_then(|l| super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, l))
+            .unwrap_or_else(|| ref_state.state_fp.clone());
 
         // 1. Run Reference (Base or mounted Ref overlay) via state-keyed DLA cache.
         let (base_report, base_cached) = if let Some(cached) =
@@ -196,7 +199,7 @@ impl Session {
         } else {
             let base_ckpt_opts = DlaCheckpointOpts {
                 capture_layer: target_resume,
-                capture_state_fp: ref_state.state_fp.clone(),
+                capture_state_fp: resume_pfp.clone(),
                 resume_from: None,
             };
             let report = compute_dla_on(
@@ -235,8 +238,10 @@ impl Session {
         } else {
             let resume_from = target_resume
                 .and_then(|max_l| {
-                    prepared_cache.get_state_layer_at_most(
-                        &ref_state.state_fp,
+                    prepared_cache.get_prefix_layer_at_most(
+                        plan,
+                        Some(&ref_state.key),
+                        None,
                         &prompt_ids_for_key,
                         max_l,
                     )
@@ -247,8 +252,8 @@ impl Session {
                 });
             let rl = resume_from.as_ref().map(|(rl, _)| *rl);
             let cand_ckpt_opts = DlaCheckpointOpts {
-                capture_layer: None,
-                capture_state_fp: String::new(),
+                capture_layer: if resume_from.is_none() { target_resume } else { None },
+                capture_state_fp: if resume_from.is_none() { resume_pfp } else { String::new() },
                 resume_from,
             };
             let report = compute_dla_on(

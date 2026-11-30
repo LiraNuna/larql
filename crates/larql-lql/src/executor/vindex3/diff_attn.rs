@@ -126,12 +126,18 @@ impl Session {
             )
         };
 
+        let plan = runtime.plan();
         // Determine whether Reference and Candidate share a provably identical prefix up to `rl <= layer`.
         let (ref_row, cand_row, resume_layer) =
             if soft_prompt.is_none() && dirty_layer.is_some_and(|l| l > layer) {
                 // Layers `0..=layer` are provably bit-identical between Ref and Cand; one Ref pass suffices.
-                let cached =
-                    prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, layer);
+                let cached = prepared_cache.get_prefix_layer_at_most(
+                    plan,
+                    Some(&ref_state.key),
+                    None,
+                    &prompt_ids,
+                    layer,
+                );
                 let (resume_opt, used_l) = match &cached {
                     Some((cl, ckpt)) => (Some((*cl, ckpt.rows.as_slice())), Some(*cl)),
                     None => (None, None),
@@ -149,10 +155,21 @@ impl Session {
                 )?;
                 (row.clone(), row, used_l)
             } else if let Some(rl) = dirty_layer.filter(|&l| l <= layer && soft_prompt.is_none()) {
+                let rl_pfp = super::disk_cache::prefix_state_fingerprint(
+                    plan,
+                    Some(&ref_state.key),
+                    None,
+                    rl,
+                )
+                .unwrap_or_else(|| ref_state.state_fp.clone());
                 // Reuse a cached Ref layer checkpoint `<= rl` when available so BOTH Ref and Cand skip `0..cl`.
-                if let Some((cl, ckpt)) =
-                    prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, rl)
-                {
+                if let Some((cl, ckpt)) = prepared_cache.get_prefix_layer_at_most(
+                    plan,
+                    Some(&ref_state.key),
+                    None,
+                    &prompt_ids,
+                    rl,
+                ) {
                     let want_rl = (cl < rl).then_some(rl);
                     let (ref_w, captured_rl) = forward_attn_weights(
                         runtime,
@@ -163,7 +180,7 @@ impl Session {
                         None,
                         Some((cl, ckpt.rows.as_slice())),
                         want_rl,
-                        None,
+                        want_rl.map(|_| (prepared_cache, rl_pfp.as_str())),
                     )?;
                     let (cand_resume_l, cand_rows) = match captured_rl {
                         Some(rows) => (rl, rows),
@@ -192,7 +209,7 @@ impl Session {
                         None,
                         None,
                         Some(rl),
-                        Some((prepared_cache, ref_state.state_fp.as_str())),
+                        Some((prepared_cache, rl_pfp.as_str())),
                     )?;
                     let cand_resume = captured_rl.as_deref().map(|rows| (rl, rows));
                     let used_rl = cand_resume.map(|(l, _)| l);

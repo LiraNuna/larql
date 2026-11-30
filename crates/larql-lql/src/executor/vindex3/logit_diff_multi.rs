@@ -234,6 +234,9 @@ impl Session {
             })
             .flatten();
 
+        let dirty_pfp = dirty_layer.and_then(|l| {
+            super::disk_cache::prefix_state_fingerprint(runtime.plan(), Some(&ref_state.key), None, l)
+        });
         let (base_hiddens, base_cached) = forward_hiddens_at_positions(
             runtime,
             &ref_state.ops,
@@ -243,7 +246,7 @@ impl Session {
             None,
             &prompt_ids,
             &resolved_pos,
-            dirty_layer.map(|l| (l, ref_state.state_fp.as_str())),
+            dirty_layer.zip(dirty_pfp.as_deref()),
             None,
         )?;
 
@@ -255,8 +258,19 @@ impl Session {
             (base_hiddens.clone(), base_cached)
         } else {
             let resume_ckpt = dirty_layer.and_then(|max_l| {
-                prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, max_l)
+                prepared_cache.get_prefix_layer_at_most(
+                    runtime.plan(),
+                    Some(&ref_state.key),
+                    None,
+                    &prompt_ids,
+                    max_l,
+                )
             });
+            let cand_cap = if resume_ckpt.is_none() {
+                dirty_layer.zip(dirty_pfp.as_deref())
+            } else {
+                None
+            };
             let res = forward_hiddens_at_positions(
                 runtime,
                 &cand_ops,
@@ -266,7 +280,7 @@ impl Session {
                 soft_prompt.as_deref(),
                 &prompt_ids,
                 &resolved_pos,
-                None,
+                cand_cap,
                 resume_ckpt.as_ref().map(|(rl, c)| (*rl, c.rows.as_slice())),
             )?;
             if !res.1 {
