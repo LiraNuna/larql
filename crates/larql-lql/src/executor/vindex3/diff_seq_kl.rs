@@ -224,14 +224,22 @@ impl Session {
             (Some(ref_rows), cand_res)
         };
         let resume_layer = cand_resume_buf.as_ref().map(|(l, _)| *l);
+        // When `ref_cached` skipped Reference forward before a `dirty_layer` checkpoint existed,
+        // Candidate's `0..dirty_layer` prefix is bit-identical to Reference — persist it for free!
+        let cand_want_rl = if ref_cached {
+            dirty_layer.filter(|&rl| resume_layer.is_none_or(|cl| cl < rl))
+        } else {
+            None
+        };
+        let cand_warm = cand_want_rl.map(|_| (prepared_cache, ref_state.state_fp.as_str()));
         let (cand_all, _) = forward_all_post_layer(
             runtime,
             &cand_ops,
             &prompt_ids,
             soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
             cand_resume_buf.as_ref().map(|(l, r)| (*l, r.as_slice())),
-            None,
-            None,
+            cand_want_rl,
+            cand_warm,
         )?;
 
         // Normalize the scored span `[s_pos..e_pos]` in parallel.

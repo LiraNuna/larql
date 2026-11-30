@@ -1388,7 +1388,7 @@ fn diff_seq_kl_profiles_full_sequence_kl_with_batched_lm_head_and_resume() {
             true,
         )
         .unwrap();
-    assert_eq!(shifted.resume_layer, Some(1));
+    assert!(shifted.ref_cached);
     assert!(
         shifted.mean_kl > 1e-5,
         "expected positive KL, got {}",
@@ -1420,6 +1420,8 @@ fn diff_seq_kl_profiles_full_sequence_kl_with_batched_lm_head_and_resume() {
             true,
         )
         .unwrap();
+    assert!(flipped.ref_cached);
+    assert_eq!(flipped.resume_layer, Some(1));
     for (a, b) in shifted.per_token.iter().zip(&flipped.per_token) {
         assert!((a.kl - b.reverse_kl).abs() < 1e-5);
         assert!((a.reverse_kl - b.kl).abs() < 1e-5);
