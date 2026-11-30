@@ -53,6 +53,7 @@ mod patch_unit;
 mod prefix_cache;
 mod project_out;
 mod ref_overlay;
+mod scan_ffn_slots;
 mod session;
 mod soft_prompt;
 mod solve_head_delta;
@@ -95,6 +96,7 @@ pub use nullspace_snr::{
 pub use overlay_ops::{BlendComponent, OverlayTargetSpec};
 pub(crate) use overrides::*;
 pub use project_out::ProjectOutSummary;
+pub use scan_ffn_slots::{FfnSlotScanEntry, ScanFfnSlotsOptions, ScanFfnSlotsReport};
 pub(crate) use session::*;
 pub use soft_prompt::{SoftPromptState, SoftPromptSummary};
 pub use solve_head_delta::{

@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
-    DiffRolloutOptions, GreedyPromptSpec, LayerChaosOptions, SeqKlTeacher,
+    DiffRolloutOptions, GreedyPromptSpec, LayerChaosOptions, NullspaceTraceSpec,
+    ScanFfnSlotsOptions, SeqKlTeacher,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -407,4 +408,49 @@ fn layer_chaos_profile_tracks_downstream_shortconv_amplification_and_logit_kl() 
     assert!(rep.layers[2].amplification_ratio.is_some());
     assert!(rep.layers[3].logit_kl_mean.unwrap_or(0.0) > 1e-6);
     assert!(rep.final_logit_kl_mean.unwrap_or(0.0) > 1e-6);
+}
+
+#[test]
+fn scan_ffn_slots_finds_dormant_slot_with_exact_ballast_masked_ablation_kl() {
+    let fx = build_hybrid_fixture();
+    let s = open_session(&fx.container, None);
+    let traces = vec![
+        NullspaceTraceSpec {
+            text: "[1] [2] [3] [4] [5] [6] [7] [8]".into(),
+            weight: 1.0,
+        },
+        NullspaceTraceSpec {
+            text: "[9] [10] [11] [12] [13] [14]".into(),
+            weight: 1.0,
+        },
+    ];
+    let opts = ScanFfnSlotsOptions {
+        layer: Some(3),
+        traces,
+        top_k: 5,
+        eval_ablation_top_n: 8,
+        include_slots: vec![5, 0],
+        zero_ballast: true,
+        max_ablation_tokens: 0,
+    };
+
+    // First scan warms L3 layer checkpoint; second scan resumes directly from L3!
+    let r1 = s.scan_ffn_slots(&opts).unwrap();
+    assert_eq!(r1.layer, 3);
+    assert_eq!(r1.total_slots, INTERMEDIATE);
+    assert_eq!(r1.ballast_dims_zeroed, 2); // L3 post_ffn_norm has dims 0 and 15 zeroed!
+    assert_eq!(r1.ablation_mode, "exact_last_layer");
+    assert_eq!(r1.resumed_traces, 0);
+    // Dormant slot 5 must rank #1 quietest with strictly smaller ablation KL than active slot 0!
+    assert_eq!(r1.top_slots[0].slot, 5);
+    let slot5 = &r1.requested_slots[0];
+    let slot0 = &r1.requested_slots[1];
+    assert_eq!(slot5.slot, 5);
+    assert_eq!(slot0.slot, 0);
+    assert!(slot5.rms_impact < slot0.rms_impact * 0.01);
+    assert!(slot5.ablation_mean_kl.unwrap() < slot0.ablation_mean_kl.unwrap() * 0.01);
+
+    let r2 = s.scan_ffn_slots(&opts).unwrap();
+    assert_eq!(r2.resumed_traces, 2);
+    assert!((r2.top_slots[0].ablation_mean_kl.unwrap() - r1.top_slots[0].ablation_mean_kl.unwrap()).abs() < 1e-12);
 }

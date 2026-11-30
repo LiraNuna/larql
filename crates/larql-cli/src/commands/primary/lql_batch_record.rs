@@ -204,6 +204,12 @@ pub(super) struct ProbeRecord {
     pub(super) include_logit_kl: Option<bool>,
     #[serde(default)]
     pub(super) max_logit_positions: Option<usize>,
+    #[serde(default)]
+    pub(super) eval_ablation_top_n: Option<usize>,
+    #[serde(default, alias = "slots")]
+    pub(super) include_slots: Option<Vec<usize>>,
+    #[serde(default)]
+    pub(super) max_ablation_tokens: Option<usize>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(
