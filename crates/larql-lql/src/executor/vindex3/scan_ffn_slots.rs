@@ -178,12 +178,25 @@ impl Session {
             .load(&dense.down)
             .map_err(|e| LqlError::exec("scan_ffn_slots load w2 failed", e))?;
 
-        // Auto-detect FFN slots modified vs untouched base so `slot: "auto"` never overwrites
-        // previously installed surgical neurons (e.g. Wart-1 / Wart-3 on a stacked anchor).
+        // Auto-detect sparsely modified FFN slots vs active Ref overlay (when mounted) or untouched
+        // Base so `slot: "auto"` never overwrites previously installed surgical neurons (e.g. Wart-1 /
+        // Wart-3 on a stacked Tier-2 anchor whose dense `w2` LoRA diff touches all `d_ff` columns).
         let protected_modified_slots: Vec<usize> = if opts.protect_modified_slots && overrides.is_some()
         {
+            let ref_ov_overrides = prepared_cache
+                .ref_overlay()
+                .map(|slot| {
+                    slot.overlay
+                        .clone_overrides()
+                        .map_err(|e| LqlError::exec("scan_ffn_slots clone ref overrides failed", e))
+                })
+                .transpose()?;
+            let baseline_source = match &ref_ov_overrides {
+                Some(rov) => OperandSource::overlaid(runtime.store(), rov),
+                None => runtime.operands(),
+            };
             detect_modified_ffn_slots(
-                &runtime.operands(),
+                &baseline_source,
                 &source,
                 &dense.down,
                 &dense.up,
@@ -513,7 +526,10 @@ impl Session {
     }
 }
 
-/// Detect every FFN slot `c` whose `(w1[c,:], w3[c,:], w2[:,c])` differs from untouched base.
+/// Detect sparsely modified FFN slots whose `(w1[c,:], w3[c,:])` or `w2[:,c]` differs from
+/// `baseline_source`. Any matrix modified densely across `> 50%` of slots (e.g. a Tier-2 LoRA
+/// update on `w2`) is excluded from per-slot blacklisting so sparse surgical neurons in `(w1, w3)`
+/// are still protected without exhausting all `d_ff` candidate slots.
 #[allow(clippy::too_many_arguments)]
 fn detect_modified_ffn_slots(
     base_source: &OperandSource<'_>,
@@ -547,30 +563,49 @@ fn detect_modified_ffn_slots(
         None => None,
     };
 
-    let modified: Vec<usize> = (0..d_ff)
+    let flags: Vec<(bool, bool)> = (0..d_ff)
         .into_par_iter()
-        .filter(|&c| {
+        .map(|c| {
+            let mut down_changed = false;
             for r in 0..hidden {
                 let idx = r * d_ff + c;
                 if (cur_w2[idx] - base_w2[idx]).abs() > DIFF_EPS {
-                    return true;
+                    down_changed = true;
+                    break;
                 }
             }
             let row_off = c * hidden;
+            let mut gate_up_changed = false;
             for j in 0..hidden {
                 if (cur_w3[row_off + j] - base_w3[row_off + j]).abs() > DIFF_EPS {
-                    return true;
+                    gate_up_changed = true;
+                    break;
                 }
             }
-            if let Some((ref bw1, ref cw1)) = gate_pair {
-                for j in 0..hidden {
-                    if (cw1[row_off + j] - bw1[row_off + j]).abs() > DIFF_EPS {
-                        return true;
+            if !gate_up_changed {
+                if let Some((ref bw1, ref cw1)) = gate_pair {
+                    for j in 0..hidden {
+                        if (cw1[row_off + j] - bw1[row_off + j]).abs() > DIFF_EPS {
+                            gate_up_changed = true;
+                            break;
+                        }
                     }
                 }
             }
-            false
+            (down_changed, gate_up_changed)
         })
+        .collect();
+
+    let sparse_cap = d_ff / 2;
+    let down_count = flags.iter().filter(|&&(d, _)| d).count();
+    let gu_count = flags.iter().filter(|&&(_, g)| g).count();
+    let use_down = down_count <= sparse_cap;
+    let use_gu = gu_count <= sparse_cap;
+
+    let modified: Vec<usize> = flags
+        .into_iter()
+        .enumerate()
+        .filter_map(|(c, (d, g))| ((use_down && d) || (use_gu && g)).then_some(c))
         .collect();
     Ok(modified)
 }
