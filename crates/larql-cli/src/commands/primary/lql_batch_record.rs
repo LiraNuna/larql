@@ -172,6 +172,8 @@ pub(super) struct ProbeRecord {
     pub(super) save_projector_path: Option<String>,
     #[serde(default)]
     pub(super) diff_ref: Option<bool>,
+    #[serde(default, alias = "snapshot")]
+    pub(super) name: Option<String>,
     #[serde(default, alias = "delta")]
     pub(super) delta_file: Option<String>,
 }

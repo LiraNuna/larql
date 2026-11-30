@@ -110,6 +110,87 @@ impl Session {
         };
         Ok(prepared_cache.clear_ref_overlay())
     }
+
+    /// Instantly restore the active candidate overlay back to the mounted `set_ref_overlay` in RAM
+    /// (`< 1 ms`, zero disk I/O, reusing `Ref`'s already-lowered `PreparedOperands`!).
+    pub fn restore_ref_overlay(&mut self) -> Result<ExternalOverlaySummary, LqlError> {
+        let Backend::Vindex3 {
+            overlay,
+            prepared_cache,
+            ..
+        } = &mut self.backend
+        else {
+            return Err(LqlError::Execution(
+                "restore_ref_overlay requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let slot = prepared_cache.ref_overlay().ok_or_else(|| {
+            LqlError::Execution(
+                "restore_ref_overlay requires an active `set_ref_overlay` baseline".into(),
+            )
+        })?;
+        let summary = slot.overlay.summary();
+        overlay.set_external_overlay((*slot.overlay).clone());
+        prepared_cache.set_patched_direct(slot.key.clone(), Arc::clone(&slot.operands));
+        Ok(summary)
+    }
+
+    /// Save the active candidate overlay (or untouched Base) under a named in-RAM snapshot for
+    /// instant [`Session::restore_overlay`] resets during hyperparameter sweeps.
+    pub fn snapshot_overlay(&mut self, name: &str) -> Result<Option<ExternalOverlaySummary>, LqlError> {
+        let Backend::Vindex3 {
+            overlay,
+            prepared_cache,
+            ..
+        } = &self.backend
+        else {
+            return Err(LqlError::Execution(
+                "snapshot_overlay requires a bound VINDEX3 container".into(),
+            ));
+        };
+        if name.trim().is_empty() {
+            return Err(LqlError::Execution(
+                "snapshot_overlay requires a non-empty snapshot `name`".into(),
+            ));
+        }
+        let ov_opt = overlay.external_overlay().cloned().map(Arc::new);
+        let summary = ov_opt.as_ref().map(|o| o.summary());
+        prepared_cache.save_overlay_snapshot(name.to_string(), ov_opt);
+        Ok(summary)
+    }
+
+    /// Restore a previously saved named in-RAM overlay snapshot (or Base if snapshotted unpatched).
+    pub fn restore_overlay(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<ExternalOverlaySummary>, LqlError> {
+        let Backend::Vindex3 {
+            overlay,
+            prepared_cache,
+            ..
+        } = &mut self.backend
+        else {
+            return Err(LqlError::Execution(
+                "restore_overlay requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let snap = prepared_cache.get_overlay_snapshot(name).ok_or_else(|| {
+            LqlError::Execution(format!("restore_overlay: unknown snapshot `{name}`"))
+        })?;
+        match snap {
+            Some(arc_ov) => {
+                let summary = arc_ov.summary();
+                overlay.set_external_overlay((*arc_ov).clone());
+                prepared_cache.clear_patched();
+                Ok(Some(summary))
+            }
+            None => {
+                overlay.clear_external_overlay();
+                prepared_cache.clear_patched();
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Resolve the active reference side (`Ref` overlay if mounted, otherwise untouched Base).

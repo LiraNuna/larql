@@ -46,7 +46,7 @@ pub struct ExternalOverlaySummary {
 }
 
 /// Active external weight overlay mounted over a read-only VINDEX3 container.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExternalWeightOverlay {
     pub kind: &'static str,
     pub source: String,

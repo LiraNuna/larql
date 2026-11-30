@@ -254,6 +254,27 @@ fn exec_probe(
             let summary = session.set_ref_overlay(path).map_err(|e| e.to_string())?;
             serde_json::to_value(&summary).map_err(|e| e.to_string())
         }
+        "restore_ref_overlay" => {
+            let summary = session.restore_ref_overlay().map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
+        }
+        "snapshot_overlay" => {
+            let name = rec
+                .name
+                .as_deref()
+                .or(rec.id.as_deref())
+                .ok_or_else(|| "`snapshot_overlay` requires `name`".to_string())?;
+            let summary = session.snapshot_overlay(name).map_err(|e| e.to_string())?;
+            Ok(json!({ "snapshot": name, "overlay": summary }))
+        }
+        "restore_overlay" => {
+            let name = rec
+                .name
+                .as_deref()
+                .ok_or_else(|| "`restore_overlay` requires `name`".to_string())?;
+            let summary = session.restore_overlay(name).map_err(|e| e.to_string())?;
+            Ok(json!({ "restored": name, "overlay": summary }))
+        }
         "clear_ref_overlay" => {
             let cleared = session.clear_ref_overlay().map_err(|e| e.to_string())?;
             Ok(json!({ "cleared": cleared }))

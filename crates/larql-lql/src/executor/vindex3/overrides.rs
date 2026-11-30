@@ -59,6 +59,7 @@ pub(crate) struct BaseDlaCacheKey {
 const MAX_BASE_HIDDEN_ENTRIES: usize = 512;
 const MAX_BASE_DLA_ENTRIES: usize = 128;
 const MAX_BASE_LAYER_ENTRIES: usize = 48;
+const MAX_SEQ_KL_REF_ENTRIES: usize = 12;
 
 /// Cached residual entering a layer boundary `L` for Base (or a Reference overlay), allowing
 /// sparse overlays whose `first_dirty_layer >= L` to resume directly at `L` with bit-exact parity.
@@ -78,11 +79,14 @@ type StateHiddenMap = std::collections::HashMap<(String, Vec<u32>), Vec<f32>>;
 type StateDlaMap = std::collections::HashMap<(String, BaseDlaCacheKey), super::DlaReport>;
 type StateLayerMap = std::collections::HashMap<(String, Vec<u32>, usize), Arc<BaseLayerCheckpoint>>;
 type OverlayBankMap = std::collections::HashMap<String, Arc<ExternalWeightOverlay>>;
+type OverlaySnapshotMap = std::collections::HashMap<String, Option<Arc<ExternalWeightOverlay>>>;
+type SeqKlRefKey = (String, Vec<u32>, usize, usize);
+type SeqKlRefLogitsMap = std::collections::HashMap<SeqKlRefKey, Arc<Vec<Vec<f32>>>>;
 
 /// Session-resident cache of lowered `PreparedOperands`, active soft-prompt embeddings,
 /// persistent state-keyed (Base + any overlay/soft-prompt fingerprint) hidden-state / DLA /
-/// layer-boundary caches, pre-loaded overlay bank for zero-I/O `blend_overlays`, and shared-prefix
-/// continuation snapshots.
+/// layer-boundary caches, pre-loaded overlay bank for zero-I/O `blend_overlays`, named in-RAM
+/// overlay snapshots, cached Reference `diff_seq_kl` logits, and shared-prefix snapshots.
 #[derive(Default)]
 pub(crate) struct PreparedCache {
     base: Mutex<Option<Arc<PreparedOperands>>>,
@@ -91,7 +95,9 @@ pub(crate) struct PreparedCache {
     state_hidden_cache: Mutex<StateHiddenMap>,
     state_dla_cache: Mutex<StateDlaMap>,
     state_layer_cache: Mutex<StateLayerMap>,
+    seq_kl_ref_logits: Mutex<SeqKlRefLogitsMap>,
     overlay_bank: Mutex<OverlayBankMap>,
+    overlay_snapshots: Mutex<OverlaySnapshotMap>,
     ref_overlay: Mutex<Option<Arc<super::ref_overlay::RefOverlaySlot>>>,
     disk_cache: Mutex<Option<super::disk_cache::DiskBaseCache>>,
     prefix: super::prefix_cache::PrefixStateCache,
@@ -118,6 +124,72 @@ impl PreparedCache {
             *guard = None;
         }
         self.prefix.clear();
+    }
+
+    /// Install an already-prepared `PreparedOperands` directly as the active patched image
+    /// (used by `restore_ref_overlay` for `< 1 ms` zero-relowering RAM resets).
+    pub(crate) fn set_patched_direct(
+        &self,
+        key: PreparedCacheKey,
+        operands: Arc<PreparedOperands>,
+    ) {
+        if let Ok(mut guard) = self.patched.lock() {
+            *guard = Some(CachedPrepared { key, operands });
+        }
+        self.prefix.clear();
+    }
+
+    pub(crate) fn save_overlay_snapshot(
+        &self,
+        name: String,
+        ov: Option<Arc<ExternalWeightOverlay>>,
+    ) {
+        if let Ok(mut guard) = self.overlay_snapshots.lock() {
+            guard.insert(name, ov);
+        }
+    }
+
+    pub(crate) fn get_overlay_snapshot(
+        &self,
+        name: &str,
+    ) -> Option<Option<Arc<ExternalWeightOverlay>>> {
+        self.overlay_snapshots
+            .lock()
+            .ok()
+            .and_then(|g| g.get(name).cloned())
+    }
+
+    pub(crate) fn get_seq_kl_ref_logits(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        s_pos: usize,
+        e_pos: usize,
+    ) -> Option<Arc<Vec<Vec<f32>>>> {
+        let key = (state_fp.to_string(), prompt_ids.to_vec(), s_pos, e_pos);
+        self.seq_kl_ref_logits
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+    }
+
+    pub(crate) fn put_seq_kl_ref_logits(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        s_pos: usize,
+        e_pos: usize,
+        logits: Vec<Vec<f32>>,
+    ) -> Arc<Vec<Vec<f32>>> {
+        let arc = Arc::new(logits);
+        if let Ok(mut guard) = self.seq_kl_ref_logits.lock() {
+            let key = (state_fp.to_string(), prompt_ids.to_vec(), s_pos, e_pos);
+            if guard.len() >= MAX_SEQ_KL_REF_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&arc));
+        }
+        arc
     }
 
     pub(crate) fn get_state_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {

@@ -81,6 +81,9 @@ pub(super) fn format_progress_meta(data: &Value) -> String {
     {
         tags.push("cand_cached=true".to_string());
     }
+    if data.get("ref_cached").and_then(Value::as_bool).unwrap_or(false) {
+        tags.push("ref_cached=true".to_string());
+    }
     if let Some(rl) = data.get("resume_layer").and_then(Value::as_u64) {
         tags.push(format!("resume=L{rl}"));
     }

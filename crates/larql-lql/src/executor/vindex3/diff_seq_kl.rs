@@ -107,6 +107,7 @@ pub struct DiffSeqKlReport {
     pub teacher_side: SeqKlTeacher,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_source: Option<String>,
+    pub ref_cached: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
     pub mean_kl: f32,
@@ -188,140 +189,132 @@ impl Session {
             )
         };
 
-        // Capture ALL final-layer residual rows `[seq_len, hidden]` on Reference and Candidate,
-        // reusing cached layer checkpoints and `first_dirty_layer` resume whenever provably exact.
-        let (ref_all, cand_all, resume_layer) = if let Some(rl) = dirty_layer {
-            if let Some((cl, ckpt)) =
-                prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, rl)
-            {
-                let want_rl = (cl < rl).then_some(rl);
-                let (ref_rows, cap_rl) = forward_all_post_layer(
-                    runtime,
-                    &ref_state.ops,
-                    &prompt_ids,
-                    None,
-                    Some((cl, ckpt.rows.as_slice())),
-                    want_rl,
-                    None,
-                )?;
-                let (cand_rl, cand_in) = match cap_rl {
-                    Some(r) => (rl, r),
-                    None => (cl, ckpt.rows.clone()),
-                };
-                let (cand_rows, _) = forward_all_post_layer(
-                    runtime,
-                    &cand_ops,
-                    &prompt_ids,
-                    None,
-                    Some((cand_rl, cand_in.as_slice())),
-                    None,
-                    None,
-                )?;
-                (ref_rows, cand_rows, Some(cand_rl))
-            } else {
-                let (ref_rows, cap_rl) = forward_all_post_layer(
-                    runtime,
-                    &ref_state.ops,
-                    &prompt_ids,
-                    None,
-                    None,
-                    Some(rl),
-                    Some((prepared_cache, ref_state.state_fp.as_str())),
-                )?;
-                let cand_resume = cap_rl.as_deref().map(|r| (rl, r));
-                let used_rl = cand_resume.map(|(l, _)| l);
-                let (cand_rows, _) = forward_all_post_layer(
-                    runtime,
-                    &cand_ops,
-                    &prompt_ids,
-                    None,
-                    cand_resume,
-                    None,
-                    None,
-                )?;
-                (ref_rows, cand_rows, used_rl)
-            }
+        let cached_ref_logits =
+            prepared_cache.get_seq_kl_ref_logits(&ref_state.state_fp, &prompt_ids, s_pos, e_pos);
+        let ref_cached = cached_ref_logits.is_some();
+
+        // Capture final-layer residual rows `[seq_len, hidden]`:
+        // - On `ref_cached` hit: skip 100% of Reference forward AND Reference `lm_head`, resuming
+        //   Candidate directly from the highest cached `Ref` layer checkpoint `<= dirty_layer`!
+        // - On miss: run Reference once (persisting layer checkpoint at `dirty_layer`), then cache
+        //   Reference's scored-span logits so every subsequent sweep candidate skips Reference.
+        let cached_ckpt = dirty_layer.and_then(|rl| {
+            prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, rl)
+        });
+        let (ref_all_opt, cand_resume_buf) = if ref_cached {
+            (None, cached_ckpt.map(|(cl, ckpt)| (cl, ckpt.rows.clone())))
         } else {
-            let (ref_rows, _) = forward_all_post_layer(
+            let ref_res = cached_ckpt.as_ref().map(|(cl, ckpt)| (*cl, ckpt.rows.as_slice()));
+            let want_rl = dirty_layer.filter(|&rl| cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < rl));
+            let warm = want_rl.map(|_| (prepared_cache, ref_state.state_fp.as_str()));
+            let (ref_rows, cap_rl) = forward_all_post_layer(
                 runtime,
                 &ref_state.ops,
                 &prompt_ids,
                 None,
-                None,
-                None,
-                None,
+                ref_res,
+                want_rl,
+                warm,
             )?;
-            let (cand_rows, _) = forward_all_post_layer(
-                runtime,
-                &cand_ops,
-                &prompt_ids,
-                soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
-                None,
-                None,
-                None,
-            )?;
-            (ref_rows, cand_rows, None)
+            let cand_res = match (dirty_layer, cap_rl, cached_ckpt) {
+                (Some(rl), Some(r), _) => Some((rl, r)),
+                (_, None, Some((cl, ckpt))) => Some((cl, ckpt.rows.clone())),
+                _ => None,
+            };
+            (Some(ref_rows), cand_res)
         };
+        let resume_layer = cand_resume_buf.as_ref().map(|(l, _)| *l);
+        let (cand_all, _) = forward_all_post_layer(
+            runtime,
+            &cand_ops,
+            &prompt_ids,
+            soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
+            cand_resume_buf.as_ref().map(|(l, r)| (*l, r.as_slice())),
+            None,
+            None,
+        )?;
 
         // Normalize the scored span `[s_pos..e_pos]` in parallel.
         let positions_scored = e_pos - s_pos;
-        let ref_normed: Vec<Vec<f32>> = (s_pos..e_pos)
-            .into_par_iter()
-            .map(|p| {
-                ref_state
-                    .ops
-                    .apply_final_norm(runtime.backend(), &ref_all[p])
-            })
-            .collect();
+        let ref_normed_opt: Option<Vec<Vec<f32>>> = ref_all_opt.as_ref().map(|ref_all| {
+            (s_pos..e_pos)
+                .into_par_iter()
+                .map(|p| {
+                    ref_state
+                        .ops
+                        .apply_final_norm(runtime.backend(), &ref_all[p])
+                })
+                .collect()
+        });
         let cand_normed: Vec<Vec<f32>> = (s_pos..e_pos)
             .into_par_iter()
             .map(|p| cand_ops.apply_final_norm(runtime.backend(), &cand_all[p]))
             .collect();
 
         // Project chunks of `LM_HEAD_CHUNK` positions via weight-stationary batched `output_head_many`
-        // and score exact KL / reverse KL / JSD / competing tokens in parallel per chunk.
+        // (skipping Reference `lm_head` completely when `cached_ref_logits` is present!).
         let shared_head = ref_state.ops.shares_output_head(&cand_ops);
         let top_tokens = top_tokens.max(1);
         let mut raw_stats: Vec<RawPosStats> = Vec::with_capacity(positions_scored);
+        let mut newly_computed_ref_logits: Option<Vec<Vec<f32>>> =
+            (!ref_cached).then(|| Vec::with_capacity(positions_scored));
 
         for chunk_start in (0..positions_scored).step_by(LM_HEAD_CHUNK) {
             let chunk_end = (chunk_start + LM_HEAD_CHUNK).min(positions_scored);
             let c_len = chunk_end - chunk_start;
-            let (ref_logits_chunk, cand_logits_chunk) = if shared_head {
-                let mut combined: Vec<&[f32]> = Vec::with_capacity(c_len * 2);
-                for row in &ref_normed[chunk_start..chunk_end] {
-                    combined.push(row.as_slice());
-                }
-                for row in &cand_normed[chunk_start..chunk_end] {
-                    combined.push(row.as_slice());
-                }
-                let mut all = ref_state
-                    .ops
-                    .head_over_normed_many(runtime.backend(), &combined)
-                    .map_err(|e| LqlError::exec("diff_seq_kl batched lm_head failed", e))?
-                    .ok_or_else(|| LqlError::Execution("component has no output head".into()))?;
-                let cand_part = all.split_off(c_len);
-                (all, cand_part)
-            } else {
-                let r_refs: Vec<&[f32]> = ref_normed[chunk_start..chunk_end]
-                    .iter()
-                    .map(Vec::as_slice)
-                    .collect();
+            let (ref_cow, cand_logits_chunk) = if let Some(ref cached_ref) = cached_ref_logits {
                 let c_refs: Vec<&[f32]> = cand_normed[chunk_start..chunk_end]
                     .iter()
                     .map(Vec::as_slice)
                     .collect();
-                let r_log = ref_state
-                    .ops
-                    .head_over_normed_many(runtime.backend(), &r_refs)
-                    .map_err(|e| LqlError::exec("diff_seq_kl ref lm_head failed", e))?
-                    .ok_or_else(|| LqlError::Execution("component has no output head".into()))?;
                 let c_log = cand_ops
                     .head_over_normed_many(runtime.backend(), &c_refs)
                     .map_err(|e| LqlError::exec("diff_seq_kl cand lm_head failed", e))?
                     .ok_or_else(|| LqlError::Execution("component has no output head".into()))?;
-                (r_log, c_log)
+                (std::borrow::Cow::Borrowed(&cached_ref[chunk_start..chunk_end]), c_log)
+            } else {
+                let ref_normed = ref_normed_opt.as_ref().expect("ref_normed on cache miss");
+                let (r_log, c_log) = if shared_head {
+                    let mut combined: Vec<&[f32]> = Vec::with_capacity(c_len * 2);
+                    for row in &ref_normed[chunk_start..chunk_end] {
+                        combined.push(row.as_slice());
+                    }
+                    for row in &cand_normed[chunk_start..chunk_end] {
+                        combined.push(row.as_slice());
+                    }
+                    let mut all = ref_state
+                        .ops
+                        .head_over_normed_many(runtime.backend(), &combined)
+                        .map_err(|e| LqlError::exec("diff_seq_kl batched lm_head failed", e))?
+                        .ok_or_else(|| LqlError::Execution("component has no output head".into()))?;
+                    let cand_part = all.split_off(c_len);
+                    (all, cand_part)
+                } else {
+                    let r_refs: Vec<&[f32]> = ref_normed[chunk_start..chunk_end]
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect();
+                    let c_refs: Vec<&[f32]> = cand_normed[chunk_start..chunk_end]
+                        .iter()
+                        .map(Vec::as_slice)
+                        .collect();
+                    let r_log = ref_state
+                        .ops
+                        .head_over_normed_many(runtime.backend(), &r_refs)
+                        .map_err(|e| LqlError::exec("diff_seq_kl ref lm_head failed", e))?
+                        .ok_or_else(|| LqlError::Execution("component has no output head".into()))?;
+                    let c_log = cand_ops
+                        .head_over_normed_many(runtime.backend(), &c_refs)
+                        .map_err(|e| LqlError::exec("diff_seq_kl cand lm_head failed", e))?
+                        .ok_or_else(|| LqlError::Execution("component has no output head".into()))?;
+                    (r_log, c_log)
+                };
+                if let Some(ref mut acc) = newly_computed_ref_logits {
+                    acc.extend(r_log.iter().cloned());
+                }
+                (std::borrow::Cow::Owned(r_log), c_log)
             };
+            let ref_logits_chunk: &[Vec<f32>] = ref_cow.as_ref();
 
             let chunk_stats: Vec<RawPosStats> = (0..c_len)
                 .into_par_iter()
@@ -335,6 +328,15 @@ impl Session {
                 })
                 .collect();
             raw_stats.extend(chunk_stats);
+        }
+        if let Some(ref_logits) = newly_computed_ref_logits {
+            prepared_cache.put_seq_kl_ref_logits(
+                &ref_state.state_fp,
+                &prompt_ids,
+                s_pos,
+                e_pos,
+                ref_logits,
+            );
         }
 
         // Decode tokens and assemble summary metrics, buckets, and top divergences.
@@ -459,6 +461,7 @@ impl Session {
             positions_scored,
             teacher_side,
             ref_source: ref_state.ref_source,
+            ref_cached,
             resume_layer,
             mean_kl,
             max_kl,
@@ -719,6 +722,18 @@ fn forward_all_post_layer(
                 emb_last,
                 &post_attn,
                 &post_layer,
+            );
+        } else {
+            cache.put_state_layer(
+                fp,
+                prompt_ids.to_vec(),
+                cl,
+                super::BaseLayerCheckpoint {
+                    rows: rows.clone(),
+                    emb_last: None,
+                    post_attn_last: Vec::new(),
+                    post_layer_last: Vec::new(),
+                },
             );
         }
     }

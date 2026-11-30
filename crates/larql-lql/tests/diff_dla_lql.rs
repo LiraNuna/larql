@@ -2056,6 +2056,73 @@ fn profile_nullspace_snr_ranks_heads_and_profiles_ffn_columns() {
     );
 }
 
+#[test]
+fn restore_ref_overlay_snapshots_and_cached_ref_diff_seq_kl_work_in_ram() {
+    use larql_lql::operations::{OverlayTargetSpec, SeqKlTeacher};
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let ref_ckpt = dir.path().join("ref_ckpt");
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    sess.stage_weight_delta("1.self_attn.o_proj.weight", 0, &[0], 0.08)
+        .unwrap();
+    sess.export_safetensors(&ref_ckpt.display().to_string(), None)
+        .unwrap();
+    sess.discard_weight_edits().unwrap();
+
+    // Mount `ref_ckpt` as Ref, restore Candidate directly from Ref (`< 1ms`), snapshot, mutate,
+    // verify 1st diff_seq_kl populates Ref cache & 2nd diff_seq_kl hits `ref_cached=true` bit-identically!
+    sess.set_ref_overlay(&ref_ckpt.display().to_string()).unwrap();
+    let restored = sess.restore_ref_overlay().unwrap();
+    assert_eq!(restored.overlaid_tensors, 1);
+    sess.snapshot_overlay("champ").unwrap();
+
+    // Mutate Candidate at L1.o_proj -> diff_seq_kl #1 (cold Ref cache, warms Ref logits + L1 ckpt).
+    sess.scale_delta(
+        &[OverlayTargetSpec {
+            layer: Some(1),
+            head: Some(0),
+            ..Default::default()
+        }],
+        0.5,
+    )
+    .unwrap();
+    let kl1 = sess
+        .diff_seq_kl("alpha beta gamma", None, None, SeqKlTeacher::Reference, 5, 3, 2, false)
+        .unwrap();
+    assert!(!kl1.ref_cached);
+    assert_eq!(kl1.resume_layer, Some(1));
+    assert!(kl1.mean_kl > 0.0);
+
+    // Restore Ref in RAM -> mutate identically -> diff_seq_kl #2 MUST hit `ref_cached=true` & match bit-for-bit!
+    sess.restore_ref_overlay().unwrap();
+    sess.scale_delta(
+        &[OverlayTargetSpec {
+            layer: Some(1),
+            head: Some(0),
+            ..Default::default()
+        }],
+        0.5,
+    )
+    .unwrap();
+    let kl2 = sess
+        .diff_seq_kl("alpha beta gamma", None, None, SeqKlTeacher::Reference, 5, 3, 2, false)
+        .unwrap();
+    assert!(kl2.ref_cached, "second diff_seq_kl must hit cached Ref logits");
+    assert_eq!(kl2.resume_layer, Some(1));
+    assert_eq!(kl2.mean_kl.to_bits(), kl1.mean_kl.to_bits());
+    assert_eq!(kl2.max_kl.to_bits(), kl1.max_kl.to_bits());
+
+    // Restore named snapshot -> KL vs Ref must drop back to exact 0.0!
+    sess.restore_overlay("champ").unwrap();
+    let kl0 = sess
+        .diff_seq_kl("alpha beta gamma", None, None, SeqKlTeacher::Reference, 5, 3, 2, false)
+        .unwrap();
+    assert!(kl0.ref_cached);
+    assert!(kl0.mean_kl < 1e-7);
+}
+
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {

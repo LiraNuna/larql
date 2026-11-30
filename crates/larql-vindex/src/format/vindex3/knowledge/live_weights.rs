@@ -130,7 +130,7 @@ impl std::fmt::Debug for LiveTensor {
 }
 
 /// The stored-weight ops in effect, as bytes execution loads.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LiveWeightView {
     tensors: Vec<LiveTensor>,
     overrides: OperandOverrides,
