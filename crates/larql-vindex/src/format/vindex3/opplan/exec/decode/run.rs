@@ -648,6 +648,11 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     }
                 }
             }
+            if super::super::controls::sim_bf16_residual_enabled() {
+                if let Carrier::Single(h) = &mut carrier {
+                    super::super::controls::round_f32_to_bf16_inplace(h);
+                }
+            }
             observer.event(StepEvent::FfnDone { layer: index });
         }
 

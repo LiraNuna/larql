@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 
 use larql_inference::vindex3::PlaneEvent;
+use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
     prefill_prepared_embeds, prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest,
@@ -44,6 +45,10 @@ pub struct LayerChaosOptions {
     pub include_logit_kl: bool,
     /// Cap on positions projected through `lm_head` per layer (takes trailing positions of span).
     pub max_logit_positions: usize,
+    /// Emulate GPU `bf16` residual rounding between layers on Candidate (`None` = session default).
+    pub sim_bf16: Option<bool>,
+    /// Also apply `bf16` rounding on Reference (default `false` so `sim_bf16` exposes 1-ULP floor).
+    pub sim_bf16_ref: bool,
 }
 
 impl Default for LayerChaosOptions {
@@ -56,6 +61,8 @@ impl Default for LayerChaosOptions {
             end_pos: None,
             include_logit_kl: true,
             max_logit_positions: DEFAULT_MAX_LOGIT_POSITIONS,
+            sim_bf16: None,
+            sim_bf16_ref: false,
         }
     }
 }
@@ -95,6 +102,8 @@ pub struct LayerChaosReport {
     pub end_pos: usize,
     pub start_layer: usize,
     pub end_layer: usize,
+    pub sim_bf16: bool,
+    pub sim_bf16_ref: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,9 +188,13 @@ impl Session {
             edited_layers_between(plan, cand_key.as_ref(), &ref_state)
         };
 
+        let sim_bf16 = opts.sim_bf16.unwrap_or(self.sim_bf16);
+        let sim_bf16_ref = opts.sim_bf16_ref;
+        let bf16_asymmetric = sim_bf16 != sim_bf16_ref;
+
         let start_l = opts
             .start_layer
-            .unwrap_or_else(|| dirty_layer.unwrap_or(0))
+            .unwrap_or_else(|| if bf16_asymmetric { 0 } else { dirty_layer.unwrap_or(0) })
             .min(num_layers - 1);
         let end_l = opts.end_layer.unwrap_or(num_layers - 1).min(num_layers - 1);
         if end_l < start_l {
@@ -190,10 +203,15 @@ impl Session {
             )));
         }
 
-        // Reuse highest cached Ref checkpoint `<= min(start_l, dirty_layer)` when valid.
-        let max_res = match dirty_layer {
-            Some(dl) => dl.min(start_l),
-            None => 0,
+        // Reuse highest cached Ref checkpoint `<= min(start_l, dirty_layer)` when valid (skip when
+        // `sim_bf16` differs between Ref and Cand so layers `0..end_l` accumulate real 1-ULP drift).
+        let max_res = if sim_bf16 || sim_bf16_ref {
+            0
+        } else {
+            match dirty_layer {
+                Some(dl) => dl.min(start_l),
+                None => 0,
+            }
         };
         let cached_ckpt = if max_res > 0 {
             prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, max_res)
@@ -203,17 +221,19 @@ impl Session {
         let want_cap = (max_res > 0 && cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < max_res))
             .then_some(max_res);
 
-        let (ref_layers, cap_rows) = capture_layer_range(
-            runtime,
-            &ref_state.ops,
-            &prompt_ids,
-            None,
-            cached_ckpt.as_ref().map(|(cl, ck)| (*cl, ck.rows.as_slice())),
-            want_cap,
-            want_cap.map(|_| (prepared_cache, ref_state.state_fp.as_str())),
-            start_l,
-            end_l,
-        )?;
+        let (ref_layers, cap_rows) = with_sim_bf16_residual(sim_bf16_ref, || {
+            capture_layer_range(
+                runtime,
+                &ref_state.ops,
+                &prompt_ids,
+                None,
+                cached_ckpt.as_ref().map(|(cl, ck)| (*cl, ck.rows.as_slice())),
+                want_cap,
+                want_cap.map(|_| (prepared_cache, ref_state.state_fp.as_str())),
+                start_l,
+                end_l,
+            )
+        })?;
 
         let cand_resume = match (max_res, cap_rows, cached_ckpt) {
             (rl, Some(rows), _) if rl > 0 => Some((rl, rows)),
@@ -222,17 +242,19 @@ impl Session {
         };
         let resume_layer = cand_resume.as_ref().map(|(l, _)| *l);
 
-        let (cand_layers, _) = capture_layer_range(
-            runtime,
-            &cand_ops,
-            &prompt_ids,
-            soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
-            cand_resume.as_ref().map(|(l, r)| (*l, r.as_slice())),
-            None,
-            None,
-            start_l,
-            end_l,
-        )?;
+        let (cand_layers, _) = with_sim_bf16_residual(sim_bf16, || {
+            capture_layer_range(
+                runtime,
+                &cand_ops,
+                &prompt_ids,
+                soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
+                cand_resume.as_ref().map(|(l, r)| (*l, r.as_slice())),
+                None,
+                None,
+                start_l,
+                end_l,
+            )
+        })?;
 
         let span_len = e_pos - s_pos;
         let logit_cap = opts.max_logit_positions.max(1).min(span_len);
@@ -420,6 +442,8 @@ impl Session {
             end_pos: e_pos,
             start_layer: start_l,
             end_layer: end_l,
+            sim_bf16,
+            sim_bf16_ref,
             ref_source: ref_state.ref_source,
             first_dirty_layer: dirty_layer,
             resume_layer,

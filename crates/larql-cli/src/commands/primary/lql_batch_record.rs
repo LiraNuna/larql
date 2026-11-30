@@ -240,6 +240,18 @@ pub(super) struct ProbeRecord {
     pub(super) jacobian_samples: Option<usize>,
     #[serde(default)]
     pub(super) center_vocab: Option<bool>,
+    #[serde(default)]
+    pub(super) start_at: Option<isize>,
+    #[serde(default)]
+    pub(super) start_anchor: Option<String>,
+    #[serde(default)]
+    pub(super) anchor_offset_tokens: Option<isize>,
+    #[serde(default)]
+    pub(super) low_margin_threshold: Option<f32>,
+    #[serde(default)]
+    pub(super) sim_bf16: Option<bool>,
+    #[serde(default)]
+    pub(super) sim_bf16_ref: Option<bool>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

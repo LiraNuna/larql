@@ -109,6 +109,8 @@ pub struct Session {
     pub(crate) base_cache_dir: Option<PathBuf>,
     /// Optional persistent on-disk Reference-overlay cache directory (`--ref-cache <DIR>`).
     pub(crate) ref_cache_dir: Option<PathBuf>,
+    /// Optional per-layer `bf16` residual rounding emulation (`--sim-bf16`) for fragility audits.
+    pub(crate) sim_bf16: bool,
 }
 
 /// Where a VINDEX3 execution representation may come from, as the session's binding policy.
@@ -148,7 +150,18 @@ impl Session {
             representation_source: DEFAULT_REPRESENTATION_SOURCE,
             base_cache_dir: None,
             ref_cache_dir: None,
+            sim_bf16: false,
         }
+    }
+
+    /// Enable or disable per-layer `bf16` residual-stream rounding emulation (`--sim-bf16`).
+    pub fn set_sim_bf16(&mut self, enabled: bool) {
+        self.sim_bf16 = enabled;
+    }
+
+    /// Whether per-layer `bf16` residual rounding emulation is enabled on this session.
+    pub fn sim_bf16(&self) -> bool {
+        self.sim_bf16
     }
 
     /// Configure an optional on-disk Base cache directory (`--base-cache <DIR>`) that persists
@@ -245,6 +258,7 @@ impl Session {
             representation_source: _,
             base_cache_dir: _,
             ref_cache_dir: _,
+            sim_bf16: _,
             // Reset: everything the previous binding's statements built.
             patch_recording,
             auto_patch,

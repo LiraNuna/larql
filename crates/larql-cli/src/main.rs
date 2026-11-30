@@ -430,6 +430,11 @@ struct LqlArgs {
     /// from `nullspace_project_overlay` ops in `--prompts-jsonl` mode.
     #[arg(long, value_name = "FILE")]
     projector_out: Option<std::path::PathBuf>,
+
+    /// Emulate GPU `bf16` residual-stream rounding between layers during `diff_rollout` and
+    /// `layer_chaos_profile` to measure real 1-ULP `ShortConv` fragility on CPU.
+    #[arg(long)]
+    sim_bf16: bool,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -594,6 +599,9 @@ fn real_main() -> i32 {
             }
             if let Some(ref ref_dir) = args.ref_cache {
                 session.set_ref_cache_dir(Some(ref_dir.clone()));
+            }
+            if args.sim_bf16 {
+                session.set_sim_bf16(true);
             }
             if let Some(ref jsonl_path) = args.prompts_jsonl {
                 return lql_batch::run_prompts_jsonl(

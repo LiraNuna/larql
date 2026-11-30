@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
     DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, GreedyPromptSpec,
-    LayerChaosOptions, NullspaceTraceSpec, ScanFfnSlotsOptions, SeqKlTeacher,
+    LayerChaosOptions, NullspaceTraceSpec, RolloutStartSpec, ScanFfnSlotsOptions, SeqKlTeacher,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -332,6 +332,7 @@ fn diff_rollout_detects_first_flip_closure_drift_and_persists_ref_cache() {
         borderline_margin: 0.3,
         closure_token: Some("</think>".into()),
         include_text: true,
+        ..DiffRolloutOptions::default()
     };
 
     // 1. Identical Ref == Cand must report 100% exact_match and 0.0 closure drift.
@@ -394,6 +395,7 @@ fn layer_chaos_profile_tracks_downstream_shortconv_amplification_and_logit_kl() 
             end_pos: None,
             include_logit_kl: true,
             max_logit_positions: 8,
+            ..LayerChaosOptions::default()
         })
         .unwrap();
 
@@ -560,4 +562,62 @@ fn fit_swiglu_neuron_synthesizes_gate_hits_token_deltas_and_preserves_ballast_an
         "expected near-zero KL on negative trace after L3 SwiGLU graft, got {}",
         kl.mean_kl
     );
+}
+
+#[test]
+fn diff_rollout_anchor_slicing_and_sim_bf16_fragility_work() {
+    let fx = build_hybrid_fixture();
+    let mut s = open_session(&fx.container, None);
+    s.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.ref_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+
+    // 1. Mid-trace anchor slicing right before `</think>` (`anchor_offset_tokens = -2`).
+    let full_trace = "[1] [2] [3] [4] [5] [6] </think> [10] [11] [12]";
+    let ro_anchor = s
+        .diff_rollout(&DiffRolloutOptions {
+            prompts: vec![GreedyPromptSpec {
+                id: "t0".into(),
+                prompt: full_trace.into(),
+            }],
+            default_start: Some(RolloutStartSpec {
+                start_at: None,
+                start_anchor: Some("</think>".into()),
+                anchor_offset_tokens: -2,
+            }),
+            max_new_tokens: 8,
+            low_margin_threshold: 0.15,
+            sim_bf16: Some(true),
+            sim_bf16_ref: false,
+            ..DiffRolloutOptions::default()
+        })
+        .unwrap();
+    assert!(ro_anchor.sim_bf16);
+    assert!(!ro_anchor.sim_bf16_ref);
+    assert_eq!(ro_anchor.items[0].full_prompt_tokens, 10);
+    assert_eq!(ro_anchor.items[0].prompt_tokens, 4); // 6 tokens before `</think>` minus 2 = 4!
+    assert!(ro_anchor.items[0].anchor_matched);
+    assert!(ro_anchor.bf16_fragility_score >= 0.0 && ro_anchor.bf16_fragility_score <= 1.0);
+
+    // 2. Identical Ref == Cand under `sim_bf16 = true` vs `f32` Ref in `layer_chaos_profile`
+    //    must expose a non-zero 1-ULP `bf16` rounding floor starting at layer 0!
+    let ch_bf16 = s
+        .layer_chaos_profile(&LayerChaosOptions {
+            prompt: "[1] [2] [3] [4] [5] [6]".into(),
+            sim_bf16: Some(true),
+            sim_bf16_ref: false,
+            include_logit_kl: true,
+            ..LayerChaosOptions::default()
+        })
+        .unwrap();
+    assert!(ch_bf16.sim_bf16);
+    assert_eq!(ch_bf16.start_layer, 0);
+    assert!(
+        ch_bf16.layers[0].rel_hidden_delta_mean > 0.0,
+        "expected non-zero bf16 ULP delta at L0, got {}",
+        ch_bf16.layers[0].rel_hidden_delta_mean
+    );
+    assert!(ch_bf16.final_rel_hidden_delta_mean > 0.0);
 }

@@ -7,6 +7,56 @@
 //! value exists so a witness can be made to FAIL, which is the only
 //! thing that makes its passing evidence.
 
+use std::cell::Cell;
+
+thread_local! {
+    static SIM_BF16_RESIDUAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether residual-stream `bf16` rounding emulation is active on the current thread.
+#[inline]
+pub fn sim_bf16_residual_enabled() -> bool {
+    SIM_BF16_RESIDUAL.with(Cell::get)
+}
+
+/// Exact IEEE-754 round-to-nearest-even `f32 -> bf16 -> f32` conversion for one scalar.
+#[inline]
+pub fn round_f32_to_bf16(v: f32) -> f32 {
+    if !v.is_finite() {
+        return v;
+    }
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
+    f32::from_bits(rounded)
+}
+
+/// Round every finite element in `slice` to `bf16` precision in-place (exact RNE).
+#[inline]
+pub fn round_f32_to_bf16_inplace(slice: &mut [f32]) {
+    for v in slice.iter_mut() {
+        *v = round_f32_to_bf16(*v);
+    }
+}
+
+/// Run `f` with per-layer residual-stream `bf16` rounding emulation set to `enabled` on the
+/// current thread, restoring the previous setting on return or unwind.
+pub fn with_sim_bf16_residual<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SIM_BF16_RESIDUAL.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SIM_BF16_RESIDUAL.with(|c| {
+        let old = c.get();
+        c.set(enabled);
+        old
+    });
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Deliberate defects, for the negative controls of every residual
 /// topology this build traverses.
 ///

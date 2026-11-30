@@ -2,7 +2,7 @@
 
 use larql_lql::operations::{
     DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, LayerChaosOptions,
-    ScanFfnSlotsOptions,
+    RolloutStartSpec, ScanFfnSlotsOptions,
 };
 use larql_lql::Session;
 use serde_json::Value;
@@ -26,6 +26,38 @@ pub(super) fn exec_advanced_probe(
 
 fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
     let (prompts, stop_tokens) = parse_greedy_prompts_and_stops(rec)?;
+    let prompt_starts: Vec<Option<RolloutStartSpec>> = rec
+        .prompts
+        .as_deref()
+        .map(|arr| {
+            arr.iter()
+                .map(|v| {
+                    let obj = v.as_object()?;
+                    let start_at = obj.get("start_at").and_then(Value::as_i64).map(|x| x as isize);
+                    let start_anchor = obj
+                        .get("start_anchor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let anchor_offset_tokens = obj
+                        .get("anchor_offset_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0) as isize;
+                    (start_at.is_some() || start_anchor.is_some()).then_some(RolloutStartSpec {
+                        start_at,
+                        start_anchor,
+                        anchor_offset_tokens,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let default_start = (rec.start_at.is_some() || rec.start_anchor.is_some()).then(|| {
+        RolloutStartSpec {
+            start_at: rec.start_at,
+            start_anchor: rec.start_anchor.clone(),
+            anchor_offset_tokens: rec.anchor_offset_tokens.unwrap_or(0),
+        }
+    });
     let closure_token = match rec.closure_token.as_deref() {
         Some("") => None,
         Some(s) => Some(s.to_string()),
@@ -33,11 +65,16 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
     };
     let opts = DiffRolloutOptions {
         prompts,
+        prompt_starts,
+        default_start,
         max_new_tokens: rec.max_tokens.unwrap_or(64) as usize,
         stop_tokens,
         borderline_margin: rec.borderline_margin.unwrap_or(0.3),
+        low_margin_threshold: rec.low_margin_threshold.unwrap_or(0.15),
         closure_token,
         include_text: rec.include_text.unwrap_or(true),
+        sim_bf16: rec.sim_bf16,
+        sim_bf16_ref: rec.sim_bf16_ref.unwrap_or(false),
     };
     let rep = session.diff_rollout(&opts).map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
@@ -56,6 +93,8 @@ fn exec_layer_chaos(session: &Session, rec: &ProbeRecord) -> Result<Value, Strin
         end_pos: rec.end_pos,
         include_logit_kl: rec.include_logit_kl.unwrap_or(true),
         max_logit_positions: rec.max_logit_positions.unwrap_or(32),
+        sim_bf16: rec.sim_bf16,
+        sim_bf16_ref: rec.sim_bf16_ref.unwrap_or(false),
     };
     let rep = session
         .layer_chaos_profile(&opts)

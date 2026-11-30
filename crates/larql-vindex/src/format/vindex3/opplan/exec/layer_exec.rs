@@ -487,6 +487,13 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
     // decode path's note. A post-norm layer has no pre-FFN norm and must
     // still run its FFN, over the raw residual.
     let (Some(ffn), Some(ffn_op)) = (&prepared.ffn, &layer.ffn) else {
+        if controls::sim_bf16_residual_enabled() {
+            if let Plane::Rows(rows) = h {
+                for row in rows.iter_mut() {
+                    controls::round_f32_to_bf16_inplace(row);
+                }
+            }
+        }
         let post_layer = {
             let _t = timing::timed(timing::OpClass::PlaneTrace);
             h.clone()
@@ -643,6 +650,13 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
                     "layer {index} carries a layer scale on a component whose residual is not \
                      one vector; preparation should have refused it"
                 )))
+            }
+        }
+    }
+    if controls::sim_bf16_residual_enabled() {
+        if let Plane::Rows(rows) = h {
+            for row in rows.iter_mut() {
+                controls::round_f32_to_bf16_inplace(row);
             }
         }
     }
