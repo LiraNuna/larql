@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
-    DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, GreedyPromptSpec,
-    LayerChaosOptions, NullspaceTraceSpec, RolloutStartSpec, ScaleOverlayOptions,
-    ScanFfnSlotsOptions, SeqKlTeacher,
+    DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget, FitSwigluNeuronOptions,
+    FitSwigluTokenDelta, GreedyPromptSpec, LayerChaosOptions, NullspaceTraceSpec,
+    RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -680,4 +680,58 @@ fn scale_overlay_sweeps_alpha_relative_to_ref_in_ram_with_zero_disk_io() {
         kl_half.mean_kl,
         kl_full.mean_kl
     );
+}
+
+#[test]
+fn diff_seq_kl_batch_parallel_workers_match_serial_bit_for_bit() {
+    let fx = build_hybrid_fixture();
+    let mut s = open_session(&fx.container, None);
+    s.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.cand_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    let items = vec![
+        SeqKlBatchItem {
+            id: "a".into(),
+            prompt: "[1] [2] [3] [4] [5] [6]".into(),
+            start_pos: Some(1),
+            end_pos: None,
+        },
+        SeqKlBatchItem {
+            id: "b".into(),
+            prompt: "[7] [8] [9] [10] [11] [12]".into(),
+            start_pos: Some(1),
+            end_pos: None,
+        },
+        SeqKlBatchItem {
+            id: "c".into(),
+            prompt: "[13] [14] [15] [16] [17] [18]".into(),
+            start_pos: Some(1),
+            end_pos: None,
+        },
+    ];
+    let serial = s
+        .diff_seq_kl_batch(&DiffSeqKlBatchOptions {
+            items: items.clone(),
+            workers: 1,
+            ..DiffSeqKlBatchOptions::default()
+        })
+        .unwrap();
+    let parallel = s
+        .diff_seq_kl_batch(&DiffSeqKlBatchOptions {
+            items,
+            workers: 3,
+            ..DiffSeqKlBatchOptions::default()
+        })
+        .unwrap();
+    assert_eq!(parallel.workers_used, 3);
+    assert_eq!(parallel.items_scored, 3);
+    assert_eq!(parallel.ref_ram_hits, 3);
+    assert!((parallel.mean_kl_weighted - serial.mean_kl_weighted).abs() < 1e-12);
+    for (p, r) in parallel.results.iter().zip(&serial.results) {
+        assert_eq!(p.id, r.id);
+        assert!((p.report.mean_kl - r.report.mean_kl).abs() < 1e-12);
+        assert_eq!(p.report.exact_top1_flip_count, r.report.exact_top1_flip_count);
+    }
 }

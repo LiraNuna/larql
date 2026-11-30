@@ -258,6 +258,8 @@ pub(super) struct ProbeRecord {
     pub(super) relative_to_ref: Option<bool>,
     #[serde(default, alias = "from_snapshot")]
     pub(super) source_snapshot: Option<String>,
+    #[serde(default)]
+    pub(super) workers: Option<usize>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

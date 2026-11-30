@@ -1,8 +1,9 @@
 //! Extended batch op dispatch for `larql lql --prompts-jsonl` (keeps `lql_batch.rs` < 800 lines).
 
 use larql_lql::operations::{
-    DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, LayerChaosOptions,
-    RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions,
+    DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget, FitSwigluNeuronOptions,
+    FitSwigluTokenDelta, LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions,
+    ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher,
 };
 use larql_lql::Session;
 use serde_json::Value;
@@ -21,6 +22,7 @@ pub(super) fn exec_advanced_probe(
         "scan_ffn_slots" => Some(exec_scan_ffn_slots(session, rec)),
         "fit_swiglu_neuron" => Some(exec_fit_swiglu(session, rec)),
         "scale_overlay" | "scale_ref_delta" => Some(exec_scale_overlay(session, rec)),
+        "diff_seq_kl_batch" => Some(exec_diff_seq_kl_batch(session, rec)),
         _ => None,
     }
 }
@@ -236,5 +238,68 @@ fn exec_scale_overlay(session: &mut Session, rec: &ProbeRecord) -> Result<Value,
         source_snapshot: rec.source_snapshot.clone(),
     };
     let rep = session.scale_overlay(&opts).map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn exec_diff_seq_kl_batch(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let raw_items = rec
+        .traces
+        .as_deref()
+        .or(rec.prompts.as_deref())
+        .ok_or_else(|| "`diff_seq_kl_batch` requires `traces` (or `prompts`) array".to_string())?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    for (i, v) in raw_items.iter().enumerate() {
+        if let Some(s) = v.as_str() {
+            items.push(SeqKlBatchItem {
+                id: format!("t_{i}"),
+                prompt: s.to_string(),
+                start_pos: rec.start_pos,
+                end_pos: rec.end_pos,
+            });
+        } else if let Some(obj) = v.as_object() {
+            let prompt = obj
+                .get("prompt")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("`diff_seq_kl_batch.traces[{i}]` missing string `prompt`"))?;
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("t_{i}"));
+            let start_pos = obj
+                .get("start_pos")
+                .and_then(Value::as_i64)
+                .map(|x| x as isize)
+                .or(rec.start_pos);
+            let end_pos = obj
+                .get("end_pos")
+                .and_then(Value::as_i64)
+                .map(|x| x as isize)
+                .or(rec.end_pos);
+            items.push(SeqKlBatchItem {
+                id,
+                prompt: prompt.to_string(),
+                start_pos,
+                end_pos,
+            });
+        } else {
+            return Err(format!(
+                "`diff_seq_kl_batch.traces[{i}]` must be string or object"
+            ));
+        }
+    }
+    let opts = DiffSeqKlBatchOptions {
+        items,
+        teacher_side: rec.teacher.unwrap_or(SeqKlTeacher::Reference),
+        top_k: rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(3),
+        top_tokens: rec.top_tokens.unwrap_or(3),
+        buckets: rec.buckets.unwrap_or(4),
+        include_per_token: rec.include_per_token.unwrap_or(false),
+        workers: rec.workers.unwrap_or(2),
+    };
+    let rep = session
+        .diff_seq_kl_batch(&opts)
+        .map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
 }

@@ -435,6 +435,11 @@ struct LqlArgs {
     /// `layer_chaos_profile` to measure real 1-ULP `ShortConv` fragility on CPU.
     #[arg(long)]
     sim_bf16: bool,
+
+    /// In `--prompts-jsonl` mode, flush one compact NDJSON line to stdout immediately as each
+    /// probe finishes (enables live per-trace progress and `--fail-fast` early termination).
+    #[arg(long)]
+    stream_jsonl: bool,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -610,6 +615,7 @@ fn real_main() -> i32 {
                     jsonl_path,
                     args.head_mask_out.as_deref(),
                     args.projector_out.as_deref(),
+                    args.stream_jsonl,
                 );
             }
             let stmt = args.statement.as_deref().unwrap_or_default();

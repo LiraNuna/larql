@@ -24,6 +24,7 @@ mod causal_sweep;
 mod diff_attn;
 mod diff_rollout;
 mod diff_seq_kl;
+mod diff_seq_kl_batch;
 mod diff_seq_kl_math;
 mod disk_cache;
 mod dla;
@@ -74,6 +75,9 @@ pub use diff_attn::{AttnPositionDiff, DiffAttnHeadReport, DiffAttnReport};
 pub use diff_rollout::{DiffRolloutItem, DiffRolloutOptions, DiffRolloutReport, RolloutStartSpec};
 pub use diff_seq_kl::{
     CompetingToken, DiffSeqKlReport, SeqKlBucket, SeqKlPosition, SeqKlTeacher, TopTokenDiff,
+};
+pub use diff_seq_kl_batch::{
+    DiffSeqKlBatchEntry, DiffSeqKlBatchOptions, DiffSeqKlBatchReport, SeqKlBatchItem,
 };
 pub use diff_seq_kl_math::MarginErosionEntry;
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};

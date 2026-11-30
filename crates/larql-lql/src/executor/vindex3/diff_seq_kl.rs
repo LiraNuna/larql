@@ -169,6 +169,65 @@ impl Session {
     ) -> Result<DiffSeqKlReport, LqlError> {
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
             self.v3_text_program("DIFF SEQ KL")?;
+        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+        let (cand_ops, cand_overrides, cand_key) =
+            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+        let soft_prompt = prepared_cache.soft_prompt();
+        let dirty_layer = if soft_prompt.is_some() {
+            None
+        } else {
+            first_dirty_layer_between(
+                runtime,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            )
+        };
+        diff_seq_kl_with_resolved(
+            runtime,
+            tokenizer,
+            bos_token,
+            prepared_cache,
+            &ref_state,
+            &cand_ops,
+            cand_key.as_ref(),
+            soft_prompt.as_deref(),
+            dirty_layer,
+            prompt,
+            start_pos,
+            end_pos,
+            teacher_side,
+            top_k,
+            top_tokens,
+            buckets,
+            include_per_token,
+        )
+    }
+}
+
+/// Core `diff_seq_kl` execution over already-resolved, thread-safe (`Sync`) runtime & operand
+/// handles — shared by [`Session::diff_seq_kl`] and parallel [`Session::diff_seq_kl_batch`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn diff_seq_kl_with_resolved(
+    runtime: &V3Runtime,
+    tokenizer: &larql_vindex::tokenizers::Tokenizer,
+    bos_token: Option<u32>,
+    prepared_cache: &super::PreparedCache,
+    ref_state: &super::ref_overlay::DiffRefState,
+    cand_ops: &PreparedOperands,
+    cand_key: Option<&PreparedCacheKey>,
+    soft_prompt: Option<&super::SoftPromptState>,
+    dirty_layer: Option<usize>,
+    prompt: &str,
+    start_pos: Option<isize>,
+    end_pos: Option<isize>,
+    teacher_side: SeqKlTeacher,
+    top_k: usize,
+    top_tokens: usize,
+    buckets: usize,
+    include_per_token: bool,
+) -> Result<DiffSeqKlReport, LqlError> {
         let plan = runtime.plan();
         if !plan.residual_topology.is_single_stream() {
             return Err(LqlError::Execution(
@@ -197,23 +256,7 @@ impl Session {
         }
 
         let start = std::time::Instant::now();
-        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
-        let (cand_ops, cand_overrides, cand_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
         let positions_scored = e_pos - s_pos;
-
-        let dirty_layer = if soft_prompt.is_some() {
-            None
-        } else {
-            first_dirty_layer_between(
-                runtime,
-                &cand_ops,
-                cand_overrides.as_ref(),
-                cand_key.as_ref(),
-                &ref_state,
-            )
-        };
 
         // 2-tier Reference cache:
         // 1. RAM `seq_kl_ref_logits` (zero Ref forward, zero Ref lm_head)
@@ -294,17 +337,15 @@ impl Session {
         };
         let cand_warm = cand_want_rl.map(|_| (prepared_cache, ref_state.state_fp.as_str()));
         let cand_prefix = if cand_want_rl.is_none() && cand_resume_buf.is_none() {
-            cand_key
-                .as_ref()
-                .map(|k| (prepared_cache, k, s_pos))
+            cand_key.map(|k| (prepared_cache, k, s_pos))
         } else {
             None
         };
         let (cand_all, _, cand_offset) = forward_all_post_layer(
             runtime,
-            &cand_ops,
+            cand_ops,
             &prompt_ids,
-            soft_prompt.as_deref().map(|sp| sp.embeds.as_slice()),
+            soft_prompt.map(|sp| sp.embeds.as_slice()),
             cand_resume_buf.as_ref().map(|(l, r)| (*l, r.as_slice())),
             cand_want_rl,
             cand_warm,
@@ -318,7 +359,7 @@ impl Session {
 
         // Project chunks of `LM_HEAD_CHUNK` positions via weight-stationary batched `output_head_many`
         // (skipping Reference `lm_head` completely when RAM `cached_ref_logits` is present!).
-        let shared_head = ref_state.ops.shares_output_head(&cand_ops);
+        let shared_head = ref_state.ops.shares_output_head(cand_ops);
         let top_tokens = top_tokens.max(1);
         let mut raw_stats: Vec<RawPosStats> = Vec::with_capacity(positions_scored);
         let mut newly_computed_ref_logits: Option<Vec<Vec<f32>>> =
@@ -570,7 +611,7 @@ impl Session {
             end_pos: e_pos,
             positions_scored,
             teacher_side,
-            ref_source: ref_state.ref_source,
+            ref_source: ref_state.ref_source.clone(),
             ref_cached,
             ref_cache_tier,
             resume_layer,
@@ -590,7 +631,6 @@ impl Session {
             per_token,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
-    }
 }
 
 type AllHiddenOut = (Vec<Vec<f32>>, Option<Vec<Vec<f32>>>, usize);

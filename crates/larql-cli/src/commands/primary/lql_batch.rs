@@ -4,6 +4,7 @@
 //! or `LOAD SOFT_PROMPT "sp16.pt";`) and then streams raw prompts directly into typed `Session`
 //! methods (`dla`, `diff_dla`, `predict`, `generate`) with zero shell or LQL string escaping.
 
+use std::io::Write;
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
@@ -28,6 +29,7 @@ pub fn run_prompts_jsonl(
     prompts_path: &Path,
     default_head_mask_out: Option<&Path>,
     default_projector_out: Option<&Path>,
+    stream_jsonl: bool,
 ) -> i32 {
     let mut setup_results = Vec::new();
     if let Some(stmt) = setup_statement.map(str::trim).filter(|s| !s.is_empty()) {
@@ -113,7 +115,7 @@ pub fn run_prompts_jsonl(
             });
 
         let t0 = std::time::Instant::now();
-        match exec_probe(
+        let rec_json = match exec_probe(
             session,
             &op_name,
             &rec,
@@ -124,34 +126,57 @@ pub fn run_prompts_jsonl(
                 let elapsed_s = t0.elapsed().as_secs_f64();
                 let meta = format_progress_meta(&data);
                 eprintln!("[larql {step}/{total}] {id} ({op_name}) {elapsed_s:.2}s{meta}");
-                probes.push(json!({
+                json!({
                     "id": id,
                     "op": op_name,
                     "ok": true,
+                    "step": step,
+                    "total": total,
+                    "elapsed_ms": elapsed_s * 1000.0,
                     "data": data,
-                }));
+                })
             }
             Err(err) => {
                 let elapsed_s = t0.elapsed().as_secs_f64();
                 eprintln!("[larql {step}/{total}] {id} ({op_name}) {elapsed_s:.2}s ERROR: {err}");
                 errors += 1;
-                probes.push(json!({
+                json!({
                     "id": id,
                     "op": op_name,
                     "ok": false,
+                    "step": step,
+                    "total": total,
+                    "elapsed_ms": elapsed_s * 1000.0,
                     "error": err,
-                }));
+                })
             }
+        };
+        if stream_jsonl {
+            println!("{}", serde_json::to_string(&rec_json).unwrap());
+            let _ = std::io::stdout().flush();
+        } else {
+            probes.push(rec_json);
         }
     }
 
-    let doc = json!({
-        "ok": errors == 0,
-        "errors": errors,
-        "setup": setup_results,
-        "probes": probes,
-    });
-    println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    if stream_jsonl {
+        let summary = json!({
+            "_summary": true,
+            "ok": errors == 0,
+            "errors": errors,
+            "total": total,
+        });
+        println!("{}", serde_json::to_string(&summary).unwrap());
+        let _ = std::io::stdout().flush();
+    } else {
+        let doc = json!({
+            "ok": errors == 0,
+            "errors": errors,
+            "setup": setup_results,
+            "probes": probes,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+    }
     if errors > 0 {
         EXIT_ERROR
     } else {
