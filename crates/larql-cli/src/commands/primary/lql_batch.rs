@@ -16,8 +16,8 @@ use serde_json::{json, Value};
 use super::lql_batch_parse::{
     extract_overlay_targets, format_progress_meta, parse_audit_probes, parse_audit_traces,
     parse_head_mask_probes, parse_layers, parse_nullspace_options, parse_optional_layer_vec,
-    parse_optional_usize_vec, parse_pairs, parse_solve_heads, parse_solve_protected,
-    parse_solve_targets, parse_string_traces, parse_target,
+    parse_optional_usize_vec, parse_pairs, parse_solve_ffn_columns, parse_solve_heads,
+    parse_solve_protected, parse_solve_targets, parse_string_traces, parse_target,
 };
 use super::lql_batch_record::ProbeRecord;
 
@@ -445,8 +445,9 @@ fn exec_probe(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&rep).map_err(|e| e.to_string())
         }
-        "solve_head_delta" => {
+        "solve_head_delta" | "solve_w2_delta" => {
             let heads = parse_solve_heads(rec.heads.as_ref())?;
+            let ffn_columns = parse_solve_ffn_columns(rec.ffn_columns.as_ref())?;
             let targets = parse_solve_targets(rec.target_probes.as_deref())?;
             let protected = parse_solve_protected(rec.protected_probes.as_deref())?;
             let nullspace_traces = parse_string_traces(
@@ -457,6 +458,7 @@ fn exec_probe(
             )?;
             let opts = SolveHeadDeltaOptions {
                 heads,
+                ffn_columns,
                 ridge: rec.ridge.unwrap_or(1e-3),
                 protected_ridge: rec.protected_ridge.unwrap_or(1e-6),
                 max_delta_norm: rec.max_delta_norm,

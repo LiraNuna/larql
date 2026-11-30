@@ -51,6 +51,7 @@ mod session;
 mod soft_prompt;
 mod solve_head_delta;
 mod solve_head_math;
+mod solve_head_nullspace;
 mod superposition_audit;
 mod tensors;
 mod weights;
@@ -82,7 +83,8 @@ pub(crate) use session::*;
 pub use soft_prompt::{SoftPromptState, SoftPromptSummary};
 pub use solve_head_delta::{
     SolveHeadDeltaOptions, SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
-    SolvedHeadDeltaStat, SolvedProbeOutcome, SolvedProtectedSummary, SolvedTargetSummary,
+    SolvedColumnDeltaStat, SolvedHeadDeltaStat, SolvedProbeOutcome, SolvedProtectedSummary,
+    SolvedTargetSummary,
 };
 pub use superposition_audit::{
     AuditProbeSpec, AuditTraceSpec, AuditTraceSummary, MarginFlipEvent, SuperpositionAuditReport,

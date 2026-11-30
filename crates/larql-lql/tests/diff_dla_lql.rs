@@ -1480,6 +1480,7 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
     }];
     let opts = SolveHeadDeltaOptions {
         heads: (0..Q_HEADS).map(|h| (1, h)).collect(),
+        ffn_columns: Vec::new(),
         ridge: 1e-4,
         protected_ridge: 1e-6,
         max_delta_norm: None,
@@ -1607,6 +1608,7 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
     }];
     let ns_opts = SolveHeadDeltaOptions {
         heads: (0..Q_HEADS).map(|h| (1, h)).collect(),
+        ffn_columns: Vec::new(),
         ridge: 1e-5,
         protected_ridge: 1e-6,
         max_delta_norm: None,
@@ -1679,6 +1681,132 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
     assert!(
         (after_prot_file.logit_diff - before_prot.logit_diff).abs() < 0.015,
         "loaded projector must match live nullspace protection"
+    );
+}
+
+#[test]
+fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
+    use larql_lql::operations::{
+        SolveHeadDeltaOptions, SolveProtectedConstraint, SolveTargetConstraint,
+    };
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    let before_tgt = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    let before_prot = sess
+        .logit_diff(
+            "beta alpha",
+            DlaTarget::Text("beta".into()),
+            DlaTarget::Text("gamma".into()),
+        )
+        .unwrap();
+
+    // 1. Pure existing-FFN `w2` column strike (`heads = []`, `ffn_columns = L1 cols 0..4`)!
+    let targets = vec![SolveTargetConstraint {
+        id: "TGT_W2".into(),
+        prompt: "alpha beta gamma".into(),
+        target_a: DlaTarget::Text("gamma".into()),
+        target_b: DlaTarget::Text("alpha".into()),
+        target_margin: Some(before_tgt.logit_diff + 0.15),
+        max_margin: None,
+        target_delta: None,
+    }];
+    let protected = vec![SolveProtectedConstraint {
+        id: "PROT_W2".into(),
+        prompt: "beta alpha".into(),
+        target_a: DlaTarget::Text("beta".into()),
+        target_b: DlaTarget::Text("gamma".into()),
+    }];
+    let w2_opts = SolveHeadDeltaOptions {
+        heads: Vec::new(),
+        ffn_columns: vec![(1, 0), (1, 1), (1, 2), (1, 3)],
+        ridge: 1e-4,
+        protected_ridge: 1e-6,
+        max_delta_norm: None,
+        steps: 3,
+        tol: 0.005,
+        zero_ballast: true,
+        dry_run: false,
+        nullspace_traces: Vec::new(),
+        nullspace_rel_lam: 0.02,
+        projector_path: None,
+    };
+
+    let rep = sess.solve_head_delta(&targets, &protected, &w2_opts).unwrap();
+    assert!(rep.applied);
+    assert!(rep.heads_edited.is_empty());
+    assert_eq!(rep.ffn_columns_edited.len(), 4);
+    assert_eq!(rep.per_column_norms.len(), 4);
+    assert!(rep.applied_delta_norm > 0.0);
+    assert_eq!(rep.max_ballast_drift, 0.0);
+    assert!(rep.targets[0].satisfied);
+    assert!(
+        rep.max_target_residual < 0.01,
+        "w2 column strike should converge tightly, got residual {}",
+        rep.max_target_residual
+    );
+    assert!(
+        rep.max_protected_drift < 0.01,
+        "w2 column strike should preserve protected probe, got drift {}",
+        rep.max_protected_drift
+    );
+
+    // Export must show exactly 1 overridden tensor (`1.feed_forward.w2.weight`)!
+    let exp_dir = dir.path().join("w2_export");
+    let exp = sess
+        .export_safetensors(&exp_dir.display().to_string(), None)
+        .unwrap();
+    assert!(exp.verified);
+    assert_eq!(exp.live_overridden_tensors, 1);
+
+    // 2. Joint `(heads + ffn_columns)` solve WITH live `nullspace_traces`!
+    sess.execute(&parse("OVERLAY CLEAR;").unwrap()).unwrap();
+    let joint_opts = SolveHeadDeltaOptions {
+        heads: vec![(1, 0), (1, 1)],
+        ffn_columns: vec![(1, 0), (1, 1), (1, 2), (1, 3)],
+        ridge: 1e-5,
+        protected_ridge: 1e-6,
+        max_delta_norm: None,
+        steps: 3,
+        tol: 0.005,
+        zero_ballast: true,
+        dry_run: false,
+        nullspace_traces: vec!["beta alpha".into()],
+        nullspace_rel_lam: 1e-3,
+        projector_path: None,
+    };
+    let rep_joint = sess.solve_head_delta(&targets, &[], &joint_opts).unwrap();
+    assert!(rep_joint.applied);
+    assert!(rep_joint.nullspace_active);
+    assert!(rep_joint.nullspace_protected_rms.is_some());
+    assert_eq!(rep_joint.heads_edited.len(), 2);
+    assert_eq!(rep_joint.ffn_columns_edited.len(), 4);
+    assert_eq!(rep_joint.max_ballast_drift, 0.0);
+    assert!(
+        rep_joint.max_target_residual < 0.01,
+        "joint nullspace solve should hit target margin, got residual {}",
+        rep_joint.max_target_residual
+    );
+    let after_prot = sess
+        .logit_diff(
+            "beta alpha",
+            DlaTarget::Text("beta".into()),
+            DlaTarget::Text("gamma".into()),
+        )
+        .unwrap();
+    assert!(
+        (after_prot.logit_diff - before_prot.logit_diff).abs() < 0.015,
+        "joint nullspace solve should protect unseen trace, got drift {}",
+        (after_prot.logit_diff - before_prot.logit_diff).abs()
     );
 }
 

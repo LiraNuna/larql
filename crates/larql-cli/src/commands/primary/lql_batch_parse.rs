@@ -370,63 +370,84 @@ pub(super) fn parse_optional_usize_vec(
     Ok(Some(out))
 }
 
-/// Parse `solve_head_delta` heads from `[[layer, head], ...]`, `[{"layer": L, "head": H}, ...]`,
-/// or a per-layer map `{"22": [2, 11], "20": [6]}` (matching `suggest_head_mask.train_heads`).
-pub(super) fn parse_solve_heads(val: Option<&Value>) -> Result<Vec<(usize, usize)>, String> {
-    let v = val.ok_or_else(|| "`solve_head_delta` requires `heads`".to_string())?;
+/// Parse `(layer, index)` pairs from `[[layer, idx], ...]`, `[{"layer": L, "<key>": I}, ...]`,
+/// or a per-layer map `{"22": [2, 11], "20": [6]}` (used for both `heads` and `ffn_columns`).
+pub(super) fn parse_layer_index_pairs(
+    val: Option<&Value>,
+    field: &str,
+    item_keys: &[&str],
+) -> Result<Vec<(usize, usize)>, String> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     if let Some(obj) = v.as_object() {
         for (k, hs_val) in obj {
             let layer: usize = k
                 .parse()
-                .map_err(|_| format!("`heads` map key `{k}` must be a layer integer"))?;
+                .map_err(|_| format!("`{field}` map key `{k}` must be a layer integer"))?;
             let arr = hs_val
                 .as_array()
-                .ok_or_else(|| format!("`heads.{k}` must be an array of head indices"))?;
+                .ok_or_else(|| format!("`{field}.{k}` must be an array of indices"))?;
             for item in arr {
-                let h = item
+                let idx = item
                     .as_u64()
-                    .ok_or_else(|| format!("`heads.{k}` entry must be integer, got {item}"))?;
-                out.push((layer, h as usize));
+                    .ok_or_else(|| format!("`{field}.{k}` entry must be integer, got {item}"))?;
+                out.push((layer, idx as usize));
             }
         }
         return Ok(out);
     }
     let arr = v.as_array().ok_or_else(|| {
-        "`heads` must be [[layer, head], ...], [{layer, head}, ...], or {\"layer\": [heads...]}"
-            .to_string()
+        format!("`{field}` must be [[layer, idx], ...], [{{layer, idx}}, ...], or {{\"layer\": [idxs...]}}")
     })?;
     for (i, item) in arr.iter().enumerate() {
         if let Some(pair) = item.as_array() {
             if pair.len() != 2 {
                 return Err(format!(
-                    "`heads[{i}]` must be a [layer, head] 2-element array"
+                    "`{field}[{i}]` must be a [layer, idx] 2-element array"
                 ));
             }
             let l = pair[0]
                 .as_u64()
-                .ok_or_else(|| format!("`heads[{i}][0]` must be layer integer"))?;
-            let h = pair[1]
+                .ok_or_else(|| format!("`{field}[{i}][0]` must be layer integer"))?;
+            let idx = pair[1]
                 .as_u64()
-                .ok_or_else(|| format!("`heads[{i}][1]` must be head integer"))?;
-            out.push((l as usize, h as usize));
+                .ok_or_else(|| format!("`{field}[{i}][1]` must be index integer"))?;
+            out.push((l as usize, idx as usize));
         } else if let Some(obj) = item.as_object() {
             let l = obj
                 .get("layer")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| format!("`heads[{i}]` missing integer `layer`"))?;
-            let h = obj
-                .get("head")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| format!("`heads[{i}]` missing integer `head`"))?;
-            out.push((l as usize, h as usize));
+                .ok_or_else(|| format!("`{field}[{i}]` missing integer `layer`"))?;
+            let idx = item_keys
+                .iter()
+                .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+                .ok_or_else(|| {
+                    format!(
+                        "`{field}[{i}]` missing integer index (expected one of {:?})",
+                        item_keys
+                    )
+                })?;
+            out.push((l as usize, idx as usize));
         } else {
             return Err(format!(
-                "`heads[{i}]` must be [layer, head] or {{layer, head}}"
+                "`{field}[{i}]` must be [layer, idx] or {{layer, ...}}"
             ));
         }
     }
     Ok(out)
+}
+
+pub(super) fn parse_solve_heads(val: Option<&Value>) -> Result<Vec<(usize, usize)>, String> {
+    parse_layer_index_pairs(val, "heads", &["head"])
+}
+
+pub(super) fn parse_solve_ffn_columns(val: Option<&Value>) -> Result<Vec<(usize, usize)>, String> {
+    parse_layer_index_pairs(val, "ffn_columns", &["column", "col", "neuron"])
 }
 
 pub(super) fn parse_solve_targets(

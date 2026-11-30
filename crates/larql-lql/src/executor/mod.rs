@@ -66,8 +66,9 @@ pub mod operations {
         NullspaceModuleStat, NullspaceProjectOptions, NullspaceProjectReport, NullspaceSpaceStat,
         OperandValues, OverlayTargetSpec, Prediction, Predictions, ProjectOutSummary, SeqKlBucket,
         SeqKlPosition, SeqKlTeacher, SoftPromptSummary, SolveHeadDeltaOptions,
-        SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint, SolvedHeadDeltaStat,
-        SolvedProbeOutcome, SolvedProtectedSummary, SolvedTargetSummary, StagedLowRank, StagedWeightDelta, SuggestHeadMaskReport,
+        SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
+        SolvedColumnDeltaStat, SolvedHeadDeltaStat, SolvedProbeOutcome, SolvedProtectedSummary,
+        SolvedTargetSummary, StagedLowRank, StagedWeightDelta, SuggestHeadMaskReport,
         SuperpositionAuditReport, SuperpositionProbeRow, TopTokenDiff, WeightRead,
     };
     pub use crate::ast::{

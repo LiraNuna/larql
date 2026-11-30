@@ -20,15 +20,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use larql_vindex::format::vindex3::knowledge::apply_dense_deltas_to_overlay;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, PreparedOperands};
+use larql_vindex::format::vindex3::opplan::LayerFfn;
 use serde::Serialize;
 
-use super::dla_math::resolve_dla_target;
-use super::nullspace_math::protected_output_rms;
 use super::solve_head_math::{
-    build_ballast_masks, build_head_nullspace_projectors, dot_slice_f64, load_u_diff,
-    observe_probe, solve_linear_system, CompiledProbe, ProbeState,
+    assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes, dot_slice_f64,
+    observe_probe, solve_linear_system, ProbeState,
 };
-use super::{encode_raw_prompt, prepared_operands_for_session};
+use super::solve_head_nullspace::build_solver_nullspace_projectors;
+use super::prepared_operands_for_session;
 use crate::ast::DlaTarget;
 use crate::error::LqlError;
 use crate::executor::{Backend, Session};
@@ -61,6 +61,8 @@ pub struct SolveProtectedConstraint {
 #[derive(Debug, Clone)]
 pub struct SolveHeadDeltaOptions {
     pub heads: Vec<(usize, usize)>,
+    /// Existing dense FFN `w2` down-projection columns `(layer, col)` to edit jointly or alone.
+    pub ffn_columns: Vec<(usize, usize)>,
     pub ridge: f64,
     pub protected_ridge: f64,
     pub max_delta_norm: Option<f64>,
@@ -99,6 +101,14 @@ pub struct SolvedHeadDeltaStat {
     pub delta_frobenius_norm: f64,
 }
 
+/// Per-column L2 norm of the solved dense FFN `Δw2[:, col]` edit.
+#[derive(Debug, Clone, Serialize)]
+pub struct SolvedColumnDeltaStat {
+    pub layer: usize,
+    pub column: usize,
+    pub delta_l2_norm: f64,
+}
+
 /// Concise top-level summary for one target probe (`targets[]`).
 #[derive(Debug, Clone, Serialize)]
 pub struct SolvedTargetSummary {
@@ -124,6 +134,7 @@ pub struct SolvedProtectedSummary {
 #[derive(Debug, Clone, Serialize)]
 pub struct SolveHeadDeltaReport {
     pub heads_edited: Vec<(usize, usize)>,
+    pub ffn_columns_edited: Vec<(usize, usize)>,
     pub steps_run: usize,
     pub applied: bool,
     pub applied_delta_norm: f64,
@@ -138,6 +149,7 @@ pub struct SolveHeadDeltaReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nullspace_protected_rms: Option<f64>,
     pub per_head_norms: Vec<SolvedHeadDeltaStat>,
+    pub per_column_norms: Vec<SolvedColumnDeltaStat>,
     pub targets: Vec<SolvedTargetSummary>,
     pub protected: Vec<SolvedProtectedSummary>,
     pub probes: Vec<SolvedProbeOutcome>,
@@ -159,9 +171,10 @@ impl Session {
                 "solve_head_delta requires at least one target constraint".into(),
             ));
         }
-        if opts.heads.is_empty() {
+        if opts.heads.is_empty() && opts.ffn_columns.is_empty() {
             return Err(LqlError::Execution(
-                "solve_head_delta requires at least one (layer, head) pair".into(),
+                "solve_head_delta requires at least one (layer, head) or (layer, ffn_column) target"
+                    .into(),
             ));
         }
         if !opts.ridge.is_finite() || opts.ridge < 0.0 {
@@ -217,9 +230,9 @@ impl Session {
         let vocab_size = output_op.projection.shape[0];
         let hidden = output_op.projection.shape[1];
 
-        // 1. Validate & deduplicate selected `(layer, head)` pairs.
+        // 1. Validate & deduplicate selected `(layer, head)` pairs and `(layer, ffn_column)` pairs.
         let mut heads: Vec<(usize, usize)> = Vec::new();
-        let mut edit_layers: BTreeSet<usize> = BTreeSet::new();
+        let mut attn_edit_layers: BTreeSet<usize> = BTreeSet::new();
         let mut head_dim_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
         let mut q_rows_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
         let mut o_key_by_layer: BTreeMap<usize, (String, String)> = BTreeMap::new();
@@ -244,15 +257,57 @@ impl Session {
             if !heads.contains(&(l, h)) {
                 heads.push((l, h));
             }
-            edit_layers.insert(l);
+            attn_edit_layers.insert(l);
             head_dim_by_layer.insert(l, attn.head_dim);
             q_rows_by_layer.insert(l, attn.num_q_heads * attn.head_dim);
             o_key_by_layer.insert(l, (attn.o.object.clone(), attn.o.tensor.clone()));
         }
-        let min_edit_layer = *edit_layers.iter().next().expect("non-empty edit_layers");
+        let mut ffn_columns: Vec<(usize, usize)> = Vec::new();
+        let mut ffn_edit_layers: BTreeSet<usize> = BTreeSet::new();
+        let mut inter_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut w2_key_by_layer: BTreeMap<usize, (String, String)> = BTreeMap::new();
+        for &(l, c) in &opts.ffn_columns {
+            if l >= plan.layers.len() {
+                return Err(LqlError::Execution(format!(
+                    "solve_head_delta: FFN layer {l} out of range (model has {} layers)",
+                    plan.layers.len()
+                )));
+            }
+            let dense = plan.layers[l]
+                .ffn
+                .as_ref()
+                .and_then(LayerFfn::dense)
+                .ok_or_else(|| {
+                    LqlError::Execution(format!(
+                        "solve_head_delta: layer {l} does not have a dense FFN"
+                    ))
+                })?;
+            let inter = dense.down.shape[1];
+            if c >= inter {
+                return Err(LqlError::Execution(format!(
+                    "solve_head_delta: FFN column {c} out of range for layer {l} (width {inter})"
+                )));
+            }
+            if !ffn_columns.contains(&(l, c)) {
+                ffn_columns.push((l, c));
+            }
+            ffn_edit_layers.insert(l);
+            inter_by_layer.insert(l, inter);
+            w2_key_by_layer.insert(l, (dense.down.object.clone(), dense.down.tensor.clone()));
+        }
+        let min_edit_layer = attn_edit_layers
+            .iter()
+            .chain(ffn_edit_layers.iter())
+            .copied()
+            .min()
+            .expect("non-empty edit targets");
         let mut heads_by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &(l, h) in &heads {
             heads_by_layer.entry(l).or_default().push(h);
+        }
+        let mut ffn_cols_by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(l, c) in &ffn_columns {
+            ffn_cols_by_layer.entry(l).or_default().push(c);
         }
 
         // 2. Prepare active baseline operands, ballast row masks, & optional nullspace projectors.
@@ -262,111 +317,50 @@ impl Session {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),
         };
-        let (ballast_masks, ballast_rows_zeroed) =
-            build_ballast_masks(plan, &orig_source, &edit_layers, hidden, opts.zero_ballast);
-        let ns_bundle = build_head_nullspace_projectors(
+        let (attn_ballast_masks, attn_zeroed) = build_ballast_masks(
+            plan,
+            &orig_source,
+            &attn_edit_layers,
+            hidden,
+            opts.zero_ballast,
+            false,
+        );
+        let (ffn_ballast_masks, ffn_zeroed) = build_ballast_masks(
+            plan,
+            &orig_source,
+            &ffn_edit_layers,
+            hidden,
+            opts.zero_ballast,
+            true,
+        );
+        let ballast_rows_zeroed = attn_zeroed + ffn_zeroed;
+        let ns_bundle = build_solver_nullspace_projectors(
             runtime,
             &orig_ops,
             tokenizer,
             *bos_token,
             &heads_by_layer,
             &head_dim_by_layer,
+            &ffn_cols_by_layer,
             &opts.nullspace_traces,
             opts.nullspace_rel_lam,
             opts.projector_path.as_deref(),
         )?;
 
         // 3. Compile all target and protected probes + their unembedding directions `u_diff`.
-        let mut compiled: Vec<CompiledProbe> = Vec::with_capacity(targets.len() + protected.len());
         let mult = output_op.multiplier.unwrap_or(1.0) as f32;
-        for t in targets {
-            if t.target_margin.is_none() && t.max_margin.is_none() && t.target_delta.is_none() {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta target `{}` must specify `target_margin`, `max_margin`, or `target_delta`",
-                    t.id
-                )));
-            }
-            if t.target_delta.is_some() && (t.target_margin.is_some() || t.max_margin.is_some()) {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta target `{}` cannot combine `target_delta` with `target_margin`/`max_margin`",
-                    t.id
-                )));
-            }
-            if let (Some(min_m), Some(max_m)) = (t.target_margin, t.max_margin) {
-                if min_m > max_m {
-                    return Err(LqlError::Execution(format!(
-                        "solve_head_delta target `{}` has target_margin ({min_m}) > max_margin ({max_m})",
-                        t.id
-                    )));
-                }
-            }
-            let prompt_ids = encode_raw_prompt(tokenizer, &t.prompt, *bos_token)?;
-            if prompt_ids.is_empty() {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta target `{}` encoded to zero tokens",
-                    t.id
-                )));
-            }
-            let (id_a, label_a) = resolve_dla_target(tokenizer, &t.target_a, "FOR", vocab_size)?;
-            let (id_b, label_b) = resolve_dla_target(tokenizer, &t.target_b, "VS", vocab_size)?;
-            let u_diff = load_u_diff(
-                &orig_ops,
-                &orig_source,
-                &output_op.projection,
-                id_a,
-                id_b,
-                vocab_size,
-                hidden,
-                mult,
-            )?;
-            compiled.push(CompiledProbe {
-                id: t.id.clone(),
-                is_target: true,
-                prompt_ids,
-                token_id_a: id_a,
-                label_a,
-                token_id_b: id_b,
-                label_b,
-                target_margin: t.target_margin,
-                max_margin: t.max_margin,
-                target_delta: t.target_delta,
-                u_diff,
-            });
-        }
-        for p in protected {
-            let prompt_ids = encode_raw_prompt(tokenizer, &p.prompt, *bos_token)?;
-            if prompt_ids.is_empty() {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta protected `{}` encoded to zero tokens",
-                    p.id
-                )));
-            }
-            let (id_a, label_a) = resolve_dla_target(tokenizer, &p.target_a, "FOR", vocab_size)?;
-            let (id_b, label_b) = resolve_dla_target(tokenizer, &p.target_b, "VS", vocab_size)?;
-            let u_diff = load_u_diff(
-                &orig_ops,
-                &orig_source,
-                &output_op.projection,
-                id_a,
-                id_b,
-                vocab_size,
-                hidden,
-                mult,
-            )?;
-            compiled.push(CompiledProbe {
-                id: p.id.clone(),
-                is_target: false,
-                prompt_ids,
-                token_id_a: id_a,
-                label_a,
-                token_id_b: id_b,
-                label_b,
-                target_margin: None,
-                max_margin: None,
-                target_delta: Some(0.0),
-                u_diff,
-            });
-        }
+        let compiled = compile_solver_probes(
+            tokenizer,
+            *bos_token,
+            &orig_ops,
+            &orig_source,
+            &output_op.projection,
+            vocab_size,
+            hidden,
+            mult,
+            targets,
+            protected,
+        )?;
 
         // 4. Initial observation pass capturing `h[min_edit_layer]`, `u_tilde`, `a_{l,h}`, and `before_ld`.
         let m = compiled.len();
@@ -378,8 +372,10 @@ impl Session {
                 &orig_source,
                 cp,
                 &heads,
-                &edit_layers,
-                &ballast_masks,
+                &attn_edit_layers,
+                &attn_ballast_masks,
+                &ffn_cols_by_layer,
+                &ffn_ballast_masks,
                 Some(min_edit_layer).filter(|&l| l > 0),
                 None,
             )?;
@@ -406,10 +402,14 @@ impl Session {
             })
             .collect();
 
-        // 5. Closed-form Newton refinement loop over `ΔW_{l,h}` (each step solves `m × m` Gram!).
+        // 5. Closed-form Newton refinement loop over `ΔW_{l,h}` & `Δw2_{l,c}` (`m × m` Gram!).
         let mut head_deltas: BTreeMap<(usize, usize), Vec<f64>> = heads
             .iter()
             .map(|&(l, h)| ((l, h), vec![0.0f64; hidden * head_dim_by_layer[&l]]))
+            .collect();
+        let mut ffn_deltas: BTreeMap<(usize, usize), Vec<f64>> = ffn_columns
+            .iter()
+            .map(|&(l, c)| ((l, c), vec![0.0f64; hidden]))
             .collect();
         let mut solved_ov = None;
         let mut steps_run = 0usize;
@@ -426,14 +426,11 @@ impl Session {
             }
             steps_run += 1;
 
-            // Pack per-layer active head activations `a_{k,l}` and project `â_{k,l} = P_⊥^(l) a_{k,l}`
-            // when nullspace constraints are active (`ΔW = ΔZ · P_⊥`).
+            // Project active head & FFN-column activations `â = P_⊥ a`, `ẑ = P_⊥ z` (`ΔW = ΔZ · P_⊥`).
             let mut a_hat: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
             for (&l, hs) in &heads_by_layer {
                 let hd = head_dim_by_layer[&l];
-                let proj = ns_bundle
-                    .as_ref()
-                    .and_then(|b| b.projectors_by_layer.get(&l));
+                let proj = ns_bundle.as_ref().and_then(|b| b.attn_projectors.get(&l));
                 let mut rows_k = Vec::with_capacity(m);
                 for st in &states {
                     let mut packed = Vec::with_capacity(hs.len() * hd);
@@ -447,17 +444,32 @@ impl Session {
                 }
                 a_hat.insert(l, rows_k);
             }
+            let mut z_hat: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
+            for &l in ffn_cols_by_layer.keys() {
+                let proj = ns_bundle.as_ref().and_then(|b| b.ffn_projectors.get(&l));
+                let rows_k = states
+                    .iter()
+                    .map(|st| match proj {
+                        Some(p) => p.apply_vec(&st.act_ffn_by_layer[&l]),
+                        None => st.act_ffn_by_layer[&l].clone(),
+                    })
+                    .collect();
+                z_hat.insert(l, rows_k);
+            }
 
             let mut gram = vec![vec![0.0f64; m]; m];
             for k in 0..m {
                 for q in k..m {
                     let mut acc = 0.0f64;
                     for &l in heads_by_layer.keys() {
-                        let uk = &states[k].u_by_layer[&l];
-                        let uq = &states[q].u_by_layer[&l];
-                        let ak = &a_hat[&l][k];
-                        let aq = &a_hat[&l][q];
-                        acc += dot_slice_f64(uk, uq) * dot_slice_f64(ak, aq);
+                        acc += dot_slice_f64(&states[k].u_by_layer[&l], &states[q].u_by_layer[&l])
+                            * dot_slice_f64(&a_hat[&l][k], &a_hat[&l][q]);
+                    }
+                    for &l in ffn_cols_by_layer.keys() {
+                        acc += dot_slice_f64(
+                            &states[k].u_ffn_by_layer[&l],
+                            &states[q].u_ffn_by_layer[&l],
+                        ) * dot_slice_f64(&z_hat[&l][k], &z_hat[&l][q]);
                     }
                     gram[k][q] = acc;
                     gram[q][k] = acc;
@@ -471,14 +483,11 @@ impl Session {
 
             let alpha = solve_linear_system(gram, residuals)?;
 
-            // Accumulate `ΔW_{l,S} += sum_k α_k ũ_{k,l} (P_⊥^(l) â_{k,l})^T` (exact rank-m identity
-            // for `ΔZ · P_⊥` because `P_⊥` is symmetric — zero ballast rows untouched!).
+            // Accumulate `ΔW_o += sum_k α_k ũ_k (P_⊥ â_k)^T` & `Δw2[:, c] += sum_k α_k ũ_k (P_⊥ ẑ_k)[c]`.
             for (&l, hs) in &heads_by_layer {
                 let hd = head_dim_by_layer[&l];
-                let mask = &ballast_masks[&l];
-                let proj = ns_bundle
-                    .as_ref()
-                    .and_then(|b| b.projectors_by_layer.get(&l));
+                let mask = &attn_ballast_masks[&l];
+                let proj = ns_bundle.as_ref().and_then(|b| b.attn_projectors.get(&l));
                 for (k, &ak_coeff) in alpha.iter().enumerate() {
                     if ak_coeff == 0.0 {
                         continue;
@@ -504,18 +513,46 @@ impl Session {
                     }
                 }
             }
+            for (&l, cols) in &ffn_cols_by_layer {
+                let mask = &ffn_ballast_masks[&l];
+                let proj = ns_bundle.as_ref().and_then(|b| b.ffn_projectors.get(&l));
+                for (k, &ak_coeff) in alpha.iter().enumerate() {
+                    if ak_coeff == 0.0 {
+                        continue;
+                    }
+                    let uk = &states[k].u_ffn_by_layer[&l];
+                    let right_vec: Vec<f64> = match proj {
+                        Some(p) => p.apply_vec(&z_hat[&l][k]),
+                        None => z_hat[&l][k].clone(),
+                    };
+                    for (ci, &c) in cols.iter().enumerate() {
+                        let z_val = right_vec[ci];
+                        if z_val == 0.0 {
+                            continue;
+                        }
+                        let coeff = ak_coeff * z_val;
+                        let buf = ffn_deltas.get_mut(&(l, c)).expect("ffn delta buffer");
+                        for r in 0..hidden {
+                            if mask[r] && uk[r] != 0.0 {
+                                buf[r] += coeff * uk[r];
+                            }
+                        }
+                    }
+                }
+            }
 
             if let Some(cap) = opts.max_delta_norm {
                 if cap > 0.0 {
-                    let norm: f64 = head_deltas
+                    let norm = head_deltas
                         .values()
+                        .chain(ffn_deltas.values())
                         .flat_map(|v| v.iter())
                         .map(|x| x * x)
                         .sum::<f64>()
                         .sqrt();
                     if norm > cap {
                         let factor = cap / norm;
-                        for v in head_deltas.values_mut() {
+                        for v in head_deltas.values_mut().chain(ffn_deltas.values_mut()) {
                             for x in v {
                                 *x *= factor;
                             }
@@ -524,27 +561,24 @@ impl Session {
                 }
             }
 
-            let mut tensor_deltas: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
-            for &l in &edit_layers {
-                let q_rows = q_rows_by_layer[&l];
-                let hd = head_dim_by_layer[&l];
-                let mut full = vec![0.0f64; hidden * q_rows];
-                for &(hl, h) in &heads {
-                    if hl != l {
-                        continue;
-                    }
-                    let hbuf = &head_deltas[&(l, h)];
-                    let col_off = h * hd;
-                    for r in 0..hidden {
-                        let src = &hbuf[r * hd..(r + 1) * hd];
-                        let dst = &mut full[r * q_rows + col_off..r * q_rows + col_off + hd];
-                        dst.copy_from_slice(src);
-                    }
-                }
-                tensor_deltas.insert(o_key_by_layer[&l].clone(), full);
-            }
+            let tensor_deltas = assemble_solver_tensor_deltas(
+                hidden,
+                &heads_by_layer,
+                &head_dim_by_layer,
+                &q_rows_by_layer,
+                &o_key_by_layer,
+                &head_deltas,
+                &ffn_cols_by_layer,
+                &inter_by_layer,
+                &w2_key_by_layer,
+                &ffn_deltas,
+            );
 
-            let label = format!("solve_head_delta({} heads, step {steps_run})", heads.len());
+            let label = format!(
+                "solve_head_delta({} heads, {} ffn_cols, step {steps_run})",
+                heads.len(),
+                ffn_columns.len()
+            );
             let cand_ov = apply_dense_deltas_to_overlay(
                 path,
                 plan,
@@ -579,8 +613,10 @@ impl Session {
                     &cand_src2,
                     cp,
                     &heads,
-                    &edit_layers,
-                    &ballast_masks,
+                    &attn_edit_layers,
+                    &attn_ballast_masks,
+                    &ffn_cols_by_layer,
+                    &ffn_ballast_masks,
                     None,
                     res_pt,
                 )?;
@@ -600,6 +636,16 @@ impl Session {
                 layer: l,
                 head: h,
                 delta_frobenius_norm: sq.sqrt(),
+            });
+        }
+        let mut per_column_norms = Vec::with_capacity(ffn_columns.len());
+        for &(l, c) in &ffn_columns {
+            let sq: f64 = ffn_deltas[&(l, c)].iter().map(|x| x * x).sum();
+            edit_sq += sq;
+            per_column_norms.push(SolvedColumnDeltaStat {
+                layer: l,
+                column: c,
+                delta_l2_norm: sq.sqrt(),
             });
         }
         let edit_frobenius_norm = edit_sq.sqrt();
@@ -689,31 +735,20 @@ impl Session {
         let nullspace_active = ns_bundle.is_some();
         let nullspace_tokens_collected = ns_bundle.as_ref().map_or(0, |b| b.tokens_collected);
         let nullspace_protected_rms = ns_bundle.as_ref().and_then(|b| {
-            if b.samples_by_layer.is_empty() {
-                return None;
-            }
-            let mut sum_sq = 0.0f64;
-            for (&l, samples) in &b.samples_by_layer {
-                let hs = &heads_by_layer[&l];
-                let hd = head_dim_by_layer[&l];
-                let cols = hs.len() * hd;
-                let mut packed_delta = vec![0.0f64; hidden * cols];
-                for (hi, &h) in hs.iter().enumerate() {
-                    let hbuf = &head_deltas[&(l, h)];
-                    for r in 0..hidden {
-                        packed_delta[r * cols + hi * hd..r * cols + (hi + 1) * hd]
-                            .copy_from_slice(&hbuf[r * hd..(r + 1) * hd]);
-                    }
-                }
-                let rms = protected_output_rms(&packed_delta, hidden, cols, samples);
-                sum_sq += rms * rms;
-            }
-            Some(sum_sq.sqrt())
+            b.protected_rms(
+                hidden,
+                &heads_by_layer,
+                &head_dim_by_layer,
+                &head_deltas,
+                &ffn_cols_by_layer,
+                &ffn_deltas,
+            )
         });
 
         let applied_delta_norm = if applied { edit_frobenius_norm } else { 0.0 };
         Ok(SolveHeadDeltaReport {
             heads_edited: heads,
+            ffn_columns_edited: ffn_columns,
             steps_run,
             applied,
             applied_delta_norm,
@@ -727,6 +762,7 @@ impl Session {
             nullspace_tokens_collected,
             nullspace_protected_rms,
             per_head_norms,
+            per_column_norms,
             targets: target_summaries,
             protected: protected_summaries,
             probes,

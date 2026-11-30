@@ -68,6 +68,8 @@ pub(super) struct ProbeRecord {
     pub(super) head: Option<usize>,
     #[serde(default)]
     pub(super) heads: Option<Value>,
+    #[serde(default, alias = "w2_columns")]
+    pub(super) ffn_columns: Option<Value>,
     #[serde(default)]
     pub(super) matrix: Option<String>,
     #[serde(default)]

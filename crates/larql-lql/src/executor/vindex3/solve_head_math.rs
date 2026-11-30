@@ -2,7 +2,6 @@
 //! routines for [`super::solve_head_delta`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use larql_inference::vindex3::PlaneEvent;
 use larql_models::config::NormType;
@@ -10,13 +9,12 @@ use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
     execute_prepared_prefill_position_exits_resumed,
-    execute_prepared_prefill_position_exits_with_taps, prefill_prepared_hidden_resumed,
-    BatchTapOutput, BatchTapRequest, Plane, ResumePoint,
+    execute_prepared_prefill_position_exits_with_taps, BatchTapRequest, Plane, ResumePoint,
 };
 use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, NormOp, OperandRef};
 
-use super::dla_math::load_two_rows;
-use super::nullspace_math::{read_projectors_safetensors, NullspaceProjector};
+use super::dla_math::{load_two_rows, resolve_dla_target};
+use super::solve_head_delta::{SolveProtectedConstraint, SolveTargetConstraint};
 use super::{encode_raw_prompt, v3_continuation, V3Runtime};
 use crate::error::LqlError;
 
@@ -40,6 +38,8 @@ pub(super) struct ProbeState {
     pub logit_diff: f32,
     pub u_by_layer: BTreeMap<usize, Vec<f64>>,
     pub act_by_head: BTreeMap<(usize, usize), Vec<f64>>,
+    pub u_ffn_by_layer: BTreeMap<usize, Vec<f64>>,
+    pub act_ffn_by_layer: BTreeMap<usize, Vec<f64>>,
     pub resume_rows: Option<Vec<Vec<f32>>>,
 }
 
@@ -49,6 +49,7 @@ pub(super) fn build_ballast_masks(
     edit_layers: &BTreeSet<usize>,
     hidden: usize,
     zero_ballast: bool,
+    is_ffn: bool,
 ) -> (BTreeMap<usize, Vec<bool>>, usize) {
     let mut masks = BTreeMap::new();
     let mut zeroed_total = 0usize;
@@ -69,7 +70,12 @@ pub(super) fn build_ballast_masks(
                     }
                 }
             }
-            if let Some(ref pn) = plan.layers[l].post_attention_norm {
+            let post_norm = if is_ffn {
+                plan.layers[l].post_ffn_norm.as_ref()
+            } else {
+                plan.layers[l].post_attention_norm.as_ref()
+            };
+            if let Some(pn) = post_norm {
                 if let Ok(pw) = source.load(&pn.weight) {
                     for (r, &w) in pw.iter().enumerate().take(hidden) {
                         if w.abs() < BALLAST_NORM_EPS {
@@ -120,14 +126,107 @@ pub(super) fn load_u_diff(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn compile_solver_probes(
+    tokenizer: &larql_inference::tokenizers::Tokenizer,
+    bos_token: Option<u32>,
+    orig_ops: &PreparedOperands,
+    orig_source: &OperandSource<'_>,
+    proj: &OperandRef,
+    vocab_size: usize,
+    hidden: usize,
+    mult: f32,
+    targets: &[SolveTargetConstraint],
+    protected: &[SolveProtectedConstraint],
+) -> Result<Vec<CompiledProbe>, LqlError> {
+    let mut compiled = Vec::with_capacity(targets.len() + protected.len());
+    for t in targets {
+        if t.target_margin.is_none() && t.max_margin.is_none() && t.target_delta.is_none() {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta target `{}` must specify `target_margin`, `max_margin`, or `target_delta`",
+                t.id
+            )));
+        }
+        if t.target_delta.is_some() && (t.target_margin.is_some() || t.max_margin.is_some()) {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta target `{}` cannot combine `target_delta` with `target_margin`/`max_margin`",
+                t.id
+            )));
+        }
+        if let (Some(min_m), Some(max_m)) = (t.target_margin, t.max_margin) {
+            if min_m > max_m {
+                return Err(LqlError::Execution(format!(
+                    "solve_head_delta target `{}` has target_margin ({min_m}) > max_margin ({max_m})",
+                    t.id
+                )));
+            }
+        }
+        let prompt_ids = encode_raw_prompt(tokenizer, &t.prompt, bos_token)?;
+        if prompt_ids.is_empty() {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta target `{}` encoded to zero tokens",
+                t.id
+            )));
+        }
+        let (id_a, label_a) = resolve_dla_target(tokenizer, &t.target_a, "FOR", vocab_size)?;
+        let (id_b, label_b) = resolve_dla_target(tokenizer, &t.target_b, "VS", vocab_size)?;
+        let u_diff = load_u_diff(
+            orig_ops, orig_source, proj, id_a, id_b, vocab_size, hidden, mult,
+        )?;
+        compiled.push(CompiledProbe {
+            id: t.id.clone(),
+            is_target: true,
+            prompt_ids,
+            token_id_a: id_a,
+            label_a,
+            token_id_b: id_b,
+            label_b,
+            target_margin: t.target_margin,
+            max_margin: t.max_margin,
+            target_delta: t.target_delta,
+            u_diff,
+        });
+    }
+    for p in protected {
+        let prompt_ids = encode_raw_prompt(tokenizer, &p.prompt, bos_token)?;
+        if prompt_ids.is_empty() {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta protected `{}` encoded to zero tokens",
+                p.id
+            )));
+        }
+        let (id_a, label_a) = resolve_dla_target(tokenizer, &p.target_a, "FOR", vocab_size)?;
+        let (id_b, label_b) = resolve_dla_target(tokenizer, &p.target_b, "VS", vocab_size)?;
+        let u_diff = load_u_diff(
+            orig_ops, orig_source, proj, id_a, id_b, vocab_size, hidden, mult,
+        )?;
+        compiled.push(CompiledProbe {
+            id: p.id.clone(),
+            is_target: false,
+            prompt_ids,
+            token_id_a: id_a,
+            label_a,
+            token_id_b: id_b,
+            label_b,
+            target_margin: None,
+            max_margin: None,
+            target_delta: Some(0.0),
+            u_diff,
+        });
+    }
+    Ok(compiled)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn observe_probe(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
     source: &OperandSource<'_>,
     cp: &CompiledProbe,
     heads: &[(usize, usize)],
-    edit_layers: &BTreeSet<usize>,
-    ballast_masks: &BTreeMap<usize, Vec<bool>>,
+    attn_edit_layers: &BTreeSet<usize>,
+    attn_ballast_masks: &BTreeMap<usize, Vec<bool>>,
+    ffn_cols_by_layer: &BTreeMap<usize, Vec<usize>>,
+    ffn_ballast_masks: &BTreeMap<usize, Vec<bool>>,
     capture_resume_layer: Option<usize>,
     resume: Option<(usize, &[Vec<f32>])>,
 ) -> Result<ProbeState, LqlError> {
@@ -135,8 +234,14 @@ pub(super) fn observe_probe(
     let last_pos = cp.prompt_ids.len() - 1;
     let last_layer = plan.layers.len().saturating_sub(1);
     let mut taps = BatchTapRequest::default();
-    for &l in edit_layers {
+    for &l in attn_edit_layers {
         taps.attn_head_out.insert(l);
+    }
+    for &l in ffn_cols_by_layer.keys() {
+        taps.ffn_down_input.insert(l);
+        if plan.layers[l].post_ffn_norm.is_some() {
+            taps.ffn_down_output.insert(l);
+        }
     }
     if let Some(cl) = capture_resume_layer {
         taps.layer_inputs.insert(cl);
@@ -204,7 +309,7 @@ pub(super) fn observe_probe(
 
     let mut u_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     let mut act_by_head: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
-    for &l in edit_layers {
+    for &l in attn_edit_layers {
         let lp = &plan.layers[l];
         let attn = lp.attention.softmax().expect("validated softmax layer");
         let head_out = tap_out
@@ -256,7 +361,7 @@ pub(super) fn observe_probe(
                 .map_err(|e| LqlError::exec("solve_head_delta post_attn_norm VJP failed", e))?;
         }
 
-        let mask = &ballast_masks[&l];
+        let mask = &attn_ballast_masks[&l];
         let u_masked: Vec<f64> = u_l
             .into_iter()
             .zip(mask)
@@ -276,11 +381,63 @@ pub(super) fn observe_probe(
         }
     }
 
+    let mut u_ffn_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    let mut act_ffn_by_layer: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    for (&l, cols) in ffn_cols_by_layer {
+        let lp = &plan.layers[l];
+        let down_in = tap_out
+            .ffn_down_input
+            .get(&l)
+            .and_then(|v| v.last())
+            .ok_or_else(|| {
+                LqlError::Execution(format!("solve_head_delta: missing ffn_down_input at L{l}"))
+            })?;
+        let mut u_l = u_eff.clone();
+        if let Some(scale) = lp.residual_scale {
+            for x in &mut u_l {
+                *x *= scale;
+            }
+        }
+        if let Some(ref ls) = lp.layer_scale {
+            if let Ok(vals) = source.load(ls) {
+                if let Some(&s) = vals.first() {
+                    for x in &mut u_l {
+                        *x *= s;
+                    }
+                }
+            }
+        }
+        if let Some(ref post_norm) = lp.post_ffn_norm {
+            let down_out = tap_out
+                .ffn_down_output
+                .get(&l)
+                .and_then(|v| v.last())
+                .ok_or_else(|| {
+                    LqlError::Execution(format!(
+                        "solve_head_delta: missing ffn_down_output at L{l}"
+                    ))
+                })?;
+            u_l = norm_vjp(source, post_norm, down_out, &u_l)
+                .map_err(|e| LqlError::exec("solve_head_delta post_ffn_norm VJP failed", e))?;
+        }
+        let mask = &ffn_ballast_masks[&l];
+        let u_masked: Vec<f64> = u_l
+            .into_iter()
+            .zip(mask)
+            .map(|(v, &ok)| if ok { v as f64 } else { 0.0 })
+            .collect();
+        u_ffn_by_layer.insert(l, u_masked);
+        let acts: Vec<f64> = cols.iter().map(|&c| down_in[c] as f64).collect();
+        act_ffn_by_layer.insert(l, acts);
+    }
+
     let resume_rows = capture_resume_layer.and_then(|cl| tap_out.layer_inputs.remove(&cl));
     Ok(ProbeState {
         logit_diff,
         u_by_layer,
         act_by_head,
+        u_ffn_by_layer,
+        act_ffn_by_layer,
         resume_rows,
     })
 }
@@ -401,128 +558,46 @@ pub(super) fn solve_linear_system(
     Ok(x)
 }
 
-/// Optional per-layer AlphaEdit nullspace projectors (`P_⊥^(L)`) and collected trace activations
-/// for nullspace-constrained `solve_head_delta`.
-pub(super) struct HeadNullspaceBundle {
-    pub projectors_by_layer: BTreeMap<usize, NullspaceProjector>,
-    pub samples_by_layer: BTreeMap<usize, Vec<Vec<f32>>>,
-    pub tokens_collected: usize,
-}
-
+/// Assemble dense `o_proj` and FFN `w2` tensor delta maps ready for `apply_dense_deltas_to_overlay`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_head_nullspace_projectors(
-    runtime: &V3Runtime,
-    ops: &PreparedOperands,
-    tokenizer: &larql_inference::tokenizers::Tokenizer,
-    bos_token: Option<u32>,
+pub(super) fn assemble_solver_tensor_deltas(
+    hidden: usize,
     heads_by_layer: &BTreeMap<usize, Vec<usize>>,
     head_dim_by_layer: &BTreeMap<usize, usize>,
-    nullspace_traces: &[String],
-    nullspace_rel_lam: f64,
-    projector_path: Option<&str>,
-) -> Result<Option<HeadNullspaceBundle>, LqlError> {
-    if projector_path.is_none() && nullspace_traces.is_empty() {
-        return Ok(None);
-    }
-    if projector_path.is_some() && !nullspace_traces.is_empty() {
-        return Err(LqlError::Execution(
-            "solve_head_delta: pass either `nullspace_traces` or `projector_path`, not both".into(),
-        ));
-    }
-
-    if let Some(p) = projector_path {
-        let loaded = read_projectors_safetensors(Path::new(p))?;
-        let mut projectors_by_layer = BTreeMap::new();
-        for (&l, hs) in heads_by_layer {
-            let key = format!("layers.{l}.o_proj.projector");
-            let (shape, vals) = loaded.get(&key).ok_or_else(|| {
-                LqlError::Execution(format!(
-                    "solve_head_delta: projector file `{p}` missing tensor `{key}`"
-                ))
-            })?;
-            if shape.len() != 2 || shape[0] != shape[1] {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta: `{key}` must be square 2D, got shape {shape:?}"
-                )));
-            }
-            let hd = head_dim_by_layer[&l];
-            let mut indices = Vec::with_capacity(hs.len() * hd);
-            for &h in hs {
-                for k in 0..hd {
-                    indices.push(h * hd + k);
-                }
-            }
-            let proj = NullspaceProjector::from_dense_submatrix(vals, shape[0], &indices)?;
-            projectors_by_layer.insert(l, proj);
-        }
-        return Ok(Some(HeadNullspaceBundle {
-            projectors_by_layer,
-            samples_by_layer: BTreeMap::new(),
-            tokens_collected: 0,
-        }));
-    }
-
-    if !nullspace_rel_lam.is_finite() || nullspace_rel_lam <= 0.0 {
-        return Err(LqlError::Execution(format!(
-            "solve_head_delta nullspace_rel_lam must be finite and > 0, got {nullspace_rel_lam}"
-        )));
-    }
-    let plan = runtime.plan();
-    let mut tap_req = BatchTapRequest::default();
-    for &l in heads_by_layer.keys() {
-        tap_req.attn_head_out.insert(l);
-    }
-
-    let mut samples_by_layer: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
-    let mut tokens_collected = 0usize;
-    for (ti, text) in nullspace_traces.iter().enumerate() {
-        let prompt_ids = encode_raw_prompt(tokenizer, text, bos_token)?;
-        if prompt_ids.is_empty() {
-            return Err(LqlError::Execution(format!(
-                "solve_head_delta: nullspace trace {ti} encoded to zero tokens"
-            )));
-        }
-        tokens_collected += prompt_ids.len();
-        let mut kv = v3_continuation(runtime)?.build();
-        let mut tap_out = BatchTapOutput::default();
-        prefill_prepared_hidden_resumed(
-            plan,
-            ops,
-            &prompt_ids,
-            runtime.backend(),
-            &mut *kv,
-            None,
-            &mut |_| Ok(()),
-            Some((&tap_req, &mut tap_out)),
-        )
-        .map_err(|e| LqlError::exec("solve_head_delta nullspace trace forward failed", e))?;
-
-        for (&l, hs) in heads_by_layer {
-            let hd = head_dim_by_layer[&l];
-            let rows = tap_out.attn_head_out.remove(&l).ok_or_else(|| {
-                LqlError::Execution(format!(
-                    "solve_head_delta: missing attn_head_out tap at L{l}"
-                ))
-            })?;
-            let entry = samples_by_layer.entry(l).or_default();
-            for row in rows {
-                let mut packed = Vec::with_capacity(hs.len() * hd);
-                for &h in hs {
-                    packed.extend_from_slice(&row[h * hd..(h + 1) * hd]);
-                }
-                entry.push(packed);
+    q_rows_by_layer: &BTreeMap<usize, usize>,
+    o_key_by_layer: &BTreeMap<usize, (String, String)>,
+    head_deltas: &BTreeMap<(usize, usize), Vec<f64>>,
+    ffn_cols_by_layer: &BTreeMap<usize, Vec<usize>>,
+    inter_by_layer: &BTreeMap<usize, usize>,
+    w2_key_by_layer: &BTreeMap<usize, (String, String)>,
+    ffn_deltas: &BTreeMap<(usize, usize), Vec<f64>>,
+) -> BTreeMap<(String, String), Vec<f64>> {
+    let mut tensor_deltas: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+    for (&l, hs) in heads_by_layer {
+        let q_rows = q_rows_by_layer[&l];
+        let hd = head_dim_by_layer[&l];
+        let mut full = vec![0.0f64; hidden * q_rows];
+        for &h in hs {
+            let hbuf = &head_deltas[&(l, h)];
+            let col_off = h * hd;
+            for r in 0..hidden {
+                let src = &hbuf[r * hd..(r + 1) * hd];
+                let dst = &mut full[r * q_rows + col_off..r * q_rows + col_off + hd];
+                dst.copy_from_slice(src);
             }
         }
+        tensor_deltas.insert(o_key_by_layer[&l].clone(), full);
     }
-
-    let mut projectors_by_layer = BTreeMap::new();
-    for (&l, samples) in &samples_by_layer {
-        let proj = NullspaceProjector::from_activations(samples, nullspace_rel_lam)?;
-        projectors_by_layer.insert(l, proj);
+    for (&l, cols) in ffn_cols_by_layer {
+        let inter = inter_by_layer[&l];
+        let mut full = vec![0.0f64; hidden * inter];
+        for &c in cols {
+            let cbuf = &ffn_deltas[&(l, c)];
+            for (r, &val) in cbuf.iter().enumerate() {
+                full[r * inter + c] = val;
+            }
+        }
+        tensor_deltas.insert(w2_key_by_layer[&l].clone(), full);
     }
-    Ok(Some(HeadNullspaceBundle {
-        projectors_by_layer,
-        samples_by_layer,
-        tokens_collected,
-    }))
+    tensor_deltas
 }
