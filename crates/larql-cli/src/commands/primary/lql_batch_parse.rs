@@ -3,7 +3,7 @@
 use larql_lql::operations::{
     AuditProbeSpec, AuditTraceSpec, CaptureLayers, DlaTarget, HeadMaskProbe,
     NullspaceProjectOptions, NullspaceTokenWeightRule, NullspaceTraceSpec, OverlayTargetSpec,
-    SolveProtectedConstraint, SolveTargetConstraint,
+    ProfileNullspaceSnrOptions, SolveProtectedConstraint, SolveTargetConstraint,
 };
 use serde_json::Value;
 
@@ -717,5 +717,50 @@ pub(super) fn parse_nullspace_options(
         zero_ballast: rec.zero_ballast.unwrap_or(true),
         apply_to_overlay: rec.apply_to_overlay.unwrap_or(true),
         projector_out,
+    })
+}
+
+pub(super) fn parse_profile_snr_options(
+    rec: &ProbeRecord,
+) -> Result<ProfileNullspaceSnrOptions, String> {
+    let raw_targets = rec
+        .target_probes
+        .as_deref()
+        .ok_or_else(|| "`profile_nullspace_snr` requires `target_prompts`".to_string())?;
+    let mut target_prompts = Vec::with_capacity(raw_targets.len());
+    for (i, item) in raw_targets.iter().enumerate() {
+        if let Some(s) = item.as_str() {
+            target_prompts.push(s.to_string());
+        } else if let Some(s) = item
+            .as_object()
+            .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
+            .and_then(Value::as_str)
+        {
+            target_prompts.push(s.to_string());
+        } else {
+            return Err(format!(
+                "`target_prompts[{i}]` must be a string or object with `prompt`/`text`"
+            ));
+        }
+    }
+    let raw_traces = rec
+        .nullspace_traces
+        .as_deref()
+        .or(rec.traces.as_deref())
+        .ok_or_else(|| "`profile_nullspace_snr` requires `nullspace_traces`".to_string())?;
+    let nullspace_traces = parse_nullspace_traces(Some(raw_traces), "nullspace_traces")?;
+    let token_weights = parse_token_weight_rules(rec.nullspace_token_weights.as_ref())?;
+    let layers = parse_optional_layer_vec(rec.layers.as_ref())?;
+    let ffn_columns = parse_solve_ffn_columns(rec.ffn_columns.as_ref())?;
+    let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(32);
+    let rel_lam = rec.nullspace_rel_lam.or(rec.rel_lam).unwrap_or(0.02);
+    Ok(ProfileNullspaceSnrOptions {
+        target_prompts,
+        nullspace_traces,
+        token_weights,
+        layers,
+        ffn_columns,
+        top_k,
+        rel_lam,
     })
 }

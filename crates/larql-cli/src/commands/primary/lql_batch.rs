@@ -16,9 +16,9 @@ use serde_json::{json, Value};
 use super::lql_batch_parse::{
     extract_overlay_targets, format_progress_meta, parse_audit_probes, parse_audit_traces,
     parse_head_mask_probes, parse_layers, parse_nullspace_options, parse_nullspace_traces,
-    parse_optional_layer_vec, parse_optional_usize_vec, parse_pairs, parse_solve_ffn_columns,
-    parse_solve_heads, parse_solve_protected, parse_solve_targets, parse_target,
-    parse_token_weight_rules,
+    parse_optional_layer_vec, parse_optional_usize_vec, parse_pairs, parse_profile_snr_options,
+    parse_solve_ffn_columns, parse_solve_heads, parse_solve_protected, parse_solve_targets,
+    parse_target, parse_token_weight_rules,
 };
 use super::lql_batch_record::ProbeRecord;
 
@@ -420,6 +420,13 @@ fn exec_probe(
                 "top": top_rows,
                 "elapsed_ms": pred.elapsed_ms,
             }))
+        }
+        "profile_nullspace_snr" | "nullspace_snr" | "profile_circuits" => {
+            let opts = parse_profile_snr_options(rec)?;
+            let rep = session
+                .profile_nullspace_snr(&opts)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&rep).map_err(|e| e.to_string())
         }
         "nullspace_project_overlay" => {
             let opts = parse_nullspace_options(rec, default_projector_out)?;

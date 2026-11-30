@@ -39,6 +39,7 @@ mod npy;
 mod npy_output;
 mod nullspace_math;
 mod nullspace_project;
+mod nullspace_snr;
 mod overlay;
 mod overlay_merge_ops;
 mod overlay_ops;
@@ -77,6 +78,9 @@ pub use npy::{npy_file_bytes, NpyDescr};
 pub use nullspace_math::{NullspaceTokenWeightRule, NullspaceTraceSpec};
 pub use nullspace_project::{
     NullspaceModuleStat, NullspaceProjectOptions, NullspaceProjectReport, NullspaceSpaceStat,
+};
+pub use nullspace_snr::{
+    FfnColumnSnrEntry, HeadSnrEntry, ProfileNullspaceSnrOptions, ProfileNullspaceSnrReport,
 };
 pub use overlay_ops::{BlendComponent, OverlayTargetSpec};
 pub(crate) use overrides::*;

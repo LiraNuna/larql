@@ -1946,6 +1946,52 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
     );
 }
 
+#[test]
+fn profile_nullspace_snr_ranks_heads_and_profiles_ffn_columns() {
+    use larql_lql::operations::{
+        NullspaceTokenWeightRule, NullspaceTraceSpec, ProfileNullspaceSnrOptions,
+    };
+
+    let (_dir, vindex) = build_lfm3_fixture();
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    let rep = sess
+        .profile_nullspace_snr(&ProfileNullspaceSnrOptions {
+            target_prompts: vec!["alpha beta gamma".into()],
+            nullspace_traces: vec![NullspaceTraceSpec {
+                text: "beta alpha".into(),
+                weight: 1.5,
+            }],
+            token_weights: vec![NullspaceTokenWeightRule {
+                contains_any: vec!["beta".into()],
+                weight: 20.0,
+            }],
+            layers: Some(vec![1]),
+            ffn_columns: vec![(1, 0), (1, 2)],
+            top_k: 4,
+            rel_lam: 0.02,
+        })
+        .unwrap();
+
+    assert_eq!(rep.target_prompts_count, 1);
+    assert_eq!(rep.protected_traces_count, 1);
+    assert!(rep.protected_tokens_collected >= 2);
+    assert_eq!(rep.top_heads.len(), Q_HEADS.min(4));
+    assert!(
+        rep.top_heads
+            .windows(2)
+            .all(|w| w[0].nullspace_snr >= w[1].nullspace_snr),
+        "top_heads must be sorted descending by nullspace_snr"
+    );
+    assert!(rep.recommended_heads.contains_key(&1));
+    assert_eq!(rep.requested_ffn_columns.len(), 2);
+    assert_eq!(rep.requested_ffn_columns[0].column, 0);
+    assert_eq!(rep.requested_ffn_columns[1].column, 2);
+    assert!(!rep.top_ffn_columns.is_empty());
+}
+
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {

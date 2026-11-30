@@ -90,7 +90,7 @@ pub(super) struct ProbeRecord {
     pub(super) top_k: Option<usize>,
     #[serde(default)]
     pub(super) granularity: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "target_prompts")]
     pub(super) target_probes: Option<Vec<Value>>,
     #[serde(default)]
     pub(super) protected_probes: Option<Vec<Value>>,
