@@ -590,6 +590,32 @@ pub(super) fn parse_audit_traces(val: Option<&[Value]>) -> Result<Vec<AuditTrace
     Ok(out)
 }
 
+pub(super) fn parse_string_traces(
+    val: Option<&[Value]>,
+    field: &str,
+) -> Result<Vec<String>, String> {
+    let Some(items) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        if let Some(s) = item.as_str() {
+            out.push(s.to_string());
+        } else if let Some(s) = item
+            .as_object()
+            .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
+            .and_then(Value::as_str)
+        {
+            out.push(s.to_string());
+        } else {
+            return Err(format!(
+                "`{field}[{i}]` must be a string or object with `prompt`"
+            ));
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn parse_nullspace_options(
     rec: &ProbeRecord,
     default_projector_out: Option<&std::path::Path>,
@@ -598,22 +624,7 @@ pub(super) fn parse_nullspace_options(
         .traces
         .as_deref()
         .ok_or_else(|| "`nullspace_project_overlay` requires `protected_traces`".to_string())?;
-    let mut protected_traces = Vec::with_capacity(raw_traces.len());
-    for (i, item) in raw_traces.iter().enumerate() {
-        if let Some(s) = item.as_str() {
-            protected_traces.push(s.to_string());
-        } else if let Some(s) = item
-            .as_object()
-            .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
-            .and_then(Value::as_str)
-        {
-            protected_traces.push(s.to_string());
-        } else {
-            return Err(format!(
-                "`protected_traces[{i}]` must be a string or object with `prompt`"
-            ));
-        }
-    }
+    let protected_traces = parse_string_traces(Some(raw_traces), "protected_traces")?;
     let layers = parse_optional_layer_vec(rec.layers.as_ref())?;
     let modules = rec.modules.clone().unwrap_or_default();
     let projector_out = rec

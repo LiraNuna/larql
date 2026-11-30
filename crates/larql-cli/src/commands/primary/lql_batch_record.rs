@@ -144,4 +144,10 @@ pub(super) struct ProbeRecord {
     pub(super) apply_to_overlay: Option<bool>,
     #[serde(default)]
     pub(super) projector_out: Option<String>,
+    #[serde(default)]
+    pub(super) nullspace_traces: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) nullspace_rel_lam: Option<f64>,
+    #[serde(default, alias = "projectors", alias = "projector_in")]
+    pub(super) projector_path: Option<String>,
 }

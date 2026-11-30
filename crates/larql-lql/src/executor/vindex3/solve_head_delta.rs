@@ -23,9 +23,10 @@ use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, Prep
 use serde::Serialize;
 
 use super::dla_math::resolve_dla_target;
+use super::nullspace_math::protected_output_rms;
 use super::solve_head_math::{
-    build_ballast_masks, dot_slice_f64, load_u_diff, observe_probe, solve_linear_system,
-    CompiledProbe, ProbeState,
+    build_ballast_masks, build_head_nullspace_projectors, dot_slice_f64, load_u_diff,
+    observe_probe, solve_linear_system, CompiledProbe, ProbeState,
 };
 use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::ast::DlaTarget;
@@ -67,6 +68,13 @@ pub struct SolveHeadDeltaOptions {
     pub tol: f32,
     pub zero_ballast: bool,
     pub dry_run: bool,
+    /// Optional protected text traces used to build per-layer AlphaEdit nullspace projectors
+    /// `P_⊥^(L) = λ (C_prot^(L) + λ I)^(-1)` directly inside the solver (`ΔW = ΔZ · P_⊥`).
+    pub nullspace_traces: Vec<String>,
+    /// Relative ridge damping `λ = nullspace_rel_lam * (tr(C) / d)` (default `0.02`).
+    pub nullspace_rel_lam: f64,
+    /// Optional precomputed `.safetensors` projector file (from `nullspace_project_overlay`).
+    pub projector_path: Option<String>,
 }
 
 /// Verified before/after outcome on one target or protected probe.
@@ -125,6 +133,10 @@ pub struct SolveHeadDeltaReport {
     pub ballast_rows_zeroed: usize,
     pub max_target_residual: f32,
     pub max_protected_drift: f32,
+    pub nullspace_active: bool,
+    pub nullspace_tokens_collected: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nullspace_protected_rms: Option<f64>,
     pub per_head_norms: Vec<SolvedHeadDeltaStat>,
     pub targets: Vec<SolvedTargetSummary>,
     pub protected: Vec<SolvedProtectedSummary>,
@@ -238,8 +250,12 @@ impl Session {
             o_key_by_layer.insert(l, (attn.o.object.clone(), attn.o.tensor.clone()));
         }
         let min_edit_layer = *edit_layers.iter().next().expect("non-empty edit_layers");
+        let mut heads_by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for &(l, h) in &heads {
+            heads_by_layer.entry(l).or_default().push(h);
+        }
 
-        // 2. Prepare active baseline operands & ballast row masks per edited layer.
+        // 2. Prepare active baseline operands, ballast row masks, & optional nullspace projectors.
         let (orig_ops, orig_overrides, _) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let orig_source = match &orig_overrides {
@@ -248,6 +264,17 @@ impl Session {
         };
         let (ballast_masks, ballast_rows_zeroed) =
             build_ballast_masks(plan, &orig_source, &edit_layers, hidden, opts.zero_ballast);
+        let ns_bundle = build_head_nullspace_projectors(
+            runtime,
+            &orig_ops,
+            tokenizer,
+            *bos_token,
+            &heads_by_layer,
+            &head_dim_by_layer,
+            &opts.nullspace_traces,
+            opts.nullspace_rel_lam,
+            opts.projector_path.as_deref(),
+        )?;
 
         // 3. Compile all target and protected probes + their unembedding directions `u_diff`.
         let mut compiled: Vec<CompiledProbe> = Vec::with_capacity(targets.len() + protected.len());
@@ -399,15 +426,37 @@ impl Session {
             }
             steps_run += 1;
 
+            // Pack per-layer active head activations `a_{k,l}` and project `â_{k,l} = P_⊥^(l) a_{k,l}`
+            // when nullspace constraints are active (`ΔW = ΔZ · P_⊥`).
+            let mut a_hat: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
+            for (&l, hs) in &heads_by_layer {
+                let hd = head_dim_by_layer[&l];
+                let proj = ns_bundle
+                    .as_ref()
+                    .and_then(|b| b.projectors_by_layer.get(&l));
+                let mut rows_k = Vec::with_capacity(m);
+                for st in &states {
+                    let mut packed = Vec::with_capacity(hs.len() * hd);
+                    for &h in hs {
+                        packed.extend_from_slice(&st.act_by_head[&(l, h)]);
+                    }
+                    rows_k.push(match proj {
+                        Some(p) => p.apply_vec(&packed),
+                        None => packed,
+                    });
+                }
+                a_hat.insert(l, rows_k);
+            }
+
             let mut gram = vec![vec![0.0f64; m]; m];
             for k in 0..m {
                 for q in k..m {
                     let mut acc = 0.0f64;
-                    for &(l, h) in &heads {
+                    for &l in heads_by_layer.keys() {
                         let uk = &states[k].u_by_layer[&l];
                         let uq = &states[q].u_by_layer[&l];
-                        let ak = &states[k].act_by_head[&(l, h)];
-                        let aq = &states[q].act_by_head[&(l, h)];
+                        let ak = &a_hat[&l][k];
+                        let aq = &a_hat[&l][q];
                         acc += dot_slice_f64(uk, uq) * dot_slice_f64(ak, aq);
                     }
                     gram[k][q] = acc;
@@ -422,24 +471,35 @@ impl Session {
 
             let alpha = solve_linear_system(gram, residuals)?;
 
-            for &(l, h) in &heads {
+            // Accumulate `ΔW_{l,S} += sum_k α_k ũ_{k,l} (P_⊥^(l) â_{k,l})^T` (exact rank-m identity
+            // for `ΔZ · P_⊥` because `P_⊥` is symmetric — zero ballast rows untouched!).
+            for (&l, hs) in &heads_by_layer {
                 let hd = head_dim_by_layer[&l];
                 let mask = &ballast_masks[&l];
-                let buf = head_deltas.get_mut(&(l, h)).expect("head delta buffer");
+                let proj = ns_bundle
+                    .as_ref()
+                    .and_then(|b| b.projectors_by_layer.get(&l));
                 for (k, &ak_coeff) in alpha.iter().enumerate() {
                     if ak_coeff == 0.0 {
                         continue;
                     }
                     let uk = &states[k].u_by_layer[&l];
-                    let act = &states[k].act_by_head[&(l, h)];
-                    for r in 0..hidden {
-                        if !mask[r] || uk[r] == 0.0 {
-                            continue;
-                        }
-                        let scale = ak_coeff * uk[r];
-                        let row = &mut buf[r * hd..(r + 1) * hd];
-                        for (dst, &a_val) in row.iter_mut().zip(act) {
-                            *dst += scale * a_val;
+                    let right_vec: Vec<f64> = match proj {
+                        Some(p) => p.apply_vec(&a_hat[&l][k]),
+                        None => a_hat[&l][k].clone(),
+                    };
+                    for (hi, &h) in hs.iter().enumerate() {
+                        let act = &right_vec[hi * hd..(hi + 1) * hd];
+                        let buf = head_deltas.get_mut(&(l, h)).expect("head delta buffer");
+                        for r in 0..hidden {
+                            if !mask[r] || uk[r] == 0.0 {
+                                continue;
+                            }
+                            let scale = ak_coeff * uk[r];
+                            let row = &mut buf[r * hd..(r + 1) * hd];
+                            for (dst, &a_val) in row.iter_mut().zip(act) {
+                                *dst += scale * a_val;
+                            }
                         }
                     }
                 }
@@ -626,6 +686,31 @@ impl Session {
             });
         }
 
+        let nullspace_active = ns_bundle.is_some();
+        let nullspace_tokens_collected = ns_bundle.as_ref().map_or(0, |b| b.tokens_collected);
+        let nullspace_protected_rms = ns_bundle.as_ref().and_then(|b| {
+            if b.samples_by_layer.is_empty() {
+                return None;
+            }
+            let mut sum_sq = 0.0f64;
+            for (&l, samples) in &b.samples_by_layer {
+                let hs = &heads_by_layer[&l];
+                let hd = head_dim_by_layer[&l];
+                let cols = hs.len() * hd;
+                let mut packed_delta = vec![0.0f64; hidden * cols];
+                for (hi, &h) in hs.iter().enumerate() {
+                    let hbuf = &head_deltas[&(l, h)];
+                    for r in 0..hidden {
+                        packed_delta[r * cols + hi * hd..r * cols + (hi + 1) * hd]
+                            .copy_from_slice(&hbuf[r * hd..(r + 1) * hd]);
+                    }
+                }
+                let rms = protected_output_rms(&packed_delta, hidden, cols, samples);
+                sum_sq += rms * rms;
+            }
+            Some(sum_sq.sqrt())
+        });
+
         let applied_delta_norm = if applied { edit_frobenius_norm } else { 0.0 };
         Ok(SolveHeadDeltaReport {
             heads_edited: heads,
@@ -638,6 +723,9 @@ impl Session {
             ballast_rows_zeroed,
             max_target_residual,
             max_protected_drift,
+            nullspace_active,
+            nullspace_tokens_collected,
+            nullspace_protected_rms,
             per_head_norms,
             targets: target_summaries,
             protected: protected_summaries,

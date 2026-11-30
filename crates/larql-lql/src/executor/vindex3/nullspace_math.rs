@@ -32,6 +32,9 @@ pub(super) enum NullspaceProjector {
         trace_c: f64,
         chol_l: Vec<Vec<f64>>,
     },
+    /// Precomputed symmetric `[d, d]` projector loaded from `.safetensors` (or a principal
+    /// submatrix `P[S, S]` restricted to selected head/column indices `S`).
+    Dense { d: usize, mat: Vec<f64> },
 }
 
 impl NullspaceProjector {
@@ -116,21 +119,64 @@ impl NullspaceProjector {
         }
     }
 
+    /// Build a symmetric projector from the principal submatrix `full[indices, indices]` of a
+    /// precomputed `[full_dim, full_dim]` row-major `f32` projector loaded from `.safetensors`.
+    pub(super) fn from_dense_submatrix(
+        full: &[f32],
+        full_dim: usize,
+        indices: &[usize],
+    ) -> Result<Self, LqlError> {
+        if full.len() != full_dim * full_dim {
+            return Err(LqlError::Execution(format!(
+                "projector tensor length {} does not match {}x{}",
+                full.len(),
+                full_dim,
+                full_dim
+            )));
+        }
+        let d = indices.len();
+        if d == 0 {
+            return Err(LqlError::Execution(
+                "projector submatrix requires at least one index".into(),
+            ));
+        }
+        for &idx in indices {
+            if idx >= full_dim {
+                return Err(LqlError::Execution(format!(
+                    "projector index {idx} out of range for dimension {full_dim}"
+                )));
+            }
+        }
+        let mut mat = vec![0.0f64; d * d];
+        for (ri, &src_r) in indices.iter().enumerate() {
+            let src_row = &full[src_r * full_dim..(src_r + 1) * full_dim];
+            for (ci, &src_c) in indices.iter().enumerate() {
+                // Symmetrize `(P[r,c] + P[c,r]) / 2` to guard against float rounding in saved f32.
+                let a = src_row[src_c] as f64;
+                let b = full[src_c * full_dim + src_r] as f64;
+                mat[ri * d + ci] = 0.5 * (a + b);
+            }
+        }
+        Ok(Self::Dense { d, mat })
+    }
+
     pub(super) fn dim(&self) -> usize {
         match self {
-            Self::Woodbury { d, .. } | Self::Direct { d, .. } => *d,
+            Self::Woodbury { d, .. } | Self::Direct { d, .. } | Self::Dense { d, .. } => *d,
         }
     }
 
     pub(super) fn lam(&self) -> f64 {
         match self {
             Self::Woodbury { lam, .. } | Self::Direct { lam, .. } => *lam,
+            Self::Dense { .. } => 0.0,
         }
     }
 
     pub(super) fn trace_c(&self) -> f64 {
         match self {
             Self::Woodbury { trace_c, .. } | Self::Direct { trace_c, .. } => *trace_c,
+            Self::Dense { .. } => 0.0,
         }
     }
 
@@ -138,6 +184,7 @@ impl NullspaceProjector {
         match self {
             Self::Woodbury { .. } => "woodbury",
             Self::Direct { .. } => "direct_cholesky",
+            Self::Dense { .. } => "loaded_safetensors",
         }
     }
 
@@ -173,6 +220,14 @@ impl NullspaceProjector {
                     *v *= *lam;
                 }
                 sol
+            }
+            Self::Dense { d, mat } => {
+                let mut out = vec![0.0f64; *d];
+                for (r, dst) in out.iter_mut().enumerate() {
+                    let row = &mat[r * *d..(r + 1) * *d];
+                    *dst = row.iter().zip(w).map(|(a, b)| a * b).sum();
+                }
+                out
             }
         }
     }
@@ -357,4 +412,85 @@ pub(super) fn write_projectors_safetensors(
     w.flush()
         .map_err(|e| LqlError::exec("flush projector file", e))?;
     Ok(8 + header_len + offset)
+}
+
+pub(super) type LoadedProjectors = BTreeMap<String, (Vec<usize>, Vec<f32>)>;
+
+/// Read `F32` projector tensors from a `.safetensors` file exported by `nullspace_project_overlay`.
+pub(super) fn read_projectors_safetensors(in_path: &Path) -> Result<LoadedProjectors, LqlError> {
+    let raw = std::fs::read(in_path)
+        .map_err(|e| LqlError::exec(format!("read projector {}", in_path.display()), e))?;
+    if raw.len() < 8 {
+        return Err(LqlError::Execution(format!(
+            "projector safetensors `{}` truncated (< 8 bytes)",
+            in_path.display()
+        )));
+    }
+    let header_len = u64::from_le_bytes(raw[0..8].try_into().unwrap()) as usize;
+    let payload_start = 8usize.checked_add(header_len).ok_or_else(|| {
+        LqlError::Execution(format!(
+            "projector safetensors `{}` header length overflow",
+            in_path.display()
+        ))
+    })?;
+    if payload_start > raw.len() {
+        return Err(LqlError::Execution(format!(
+            "projector safetensors `{}` header exceeds file length",
+            in_path.display()
+        )));
+    }
+    let header: serde_json::Value = serde_json::from_slice(&raw[8..payload_start])
+        .map_err(|e| LqlError::exec("parse projector safetensors header", e))?;
+    let obj = header.as_object().ok_or_else(|| {
+        LqlError::Execution("projector safetensors header must be a JSON object".into())
+    })?;
+    let payload = &raw[payload_start..];
+    let mut out = BTreeMap::new();
+    for (name, meta) in obj {
+        if name == "__metadata__" {
+            continue;
+        }
+        let dtype = meta.get("dtype").and_then(|v| v.as_str()).unwrap_or("");
+        if dtype != "F32" {
+            return Err(LqlError::Execution(format!(
+                "projector tensor `{name}` has unsupported dtype `{dtype}` (expected F32)"
+            )));
+        }
+        let shape: Vec<usize> = meta
+            .get("shape")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| LqlError::Execution(format!("projector `{name}` missing shape")))?
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .map(|u| u as usize)
+                    .ok_or_else(|| LqlError::Execution(format!("projector `{name}` bad shape")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let offsets = meta
+            .get("data_offsets")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| LqlError::Execution(format!("projector `{name}` missing data_offsets")))?;
+        let start = offsets[0]
+            .as_u64()
+            .ok_or_else(|| LqlError::Execution(format!("projector `{name}` bad start offset")))?
+            as usize;
+        let end = offsets[1]
+            .as_u64()
+            .ok_or_else(|| LqlError::Execution(format!("projector `{name}` bad end offset")))?
+            as usize;
+        if end > payload.len() || start > end || !(end - start).is_multiple_of(4) {
+            return Err(LqlError::Execution(format!(
+                "projector `{name}` data_offsets [{start}, {end}] out of bounds"
+            )));
+        }
+        let slice = &payload[start..end];
+        let vals: Vec<f32> = slice
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        out.insert(name.clone(), (shape, vals));
+    }
+    Ok(out)
 }

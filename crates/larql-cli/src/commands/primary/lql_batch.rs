@@ -17,7 +17,7 @@ use super::lql_batch_parse::{
     extract_overlay_targets, format_progress_meta, parse_audit_probes, parse_audit_traces,
     parse_head_mask_probes, parse_layers, parse_nullspace_options, parse_optional_layer_vec,
     parse_optional_usize_vec, parse_pairs, parse_solve_heads, parse_solve_protected,
-    parse_solve_targets, parse_target,
+    parse_solve_targets, parse_string_traces, parse_target,
 };
 use super::lql_batch_record::ProbeRecord;
 
@@ -449,6 +449,12 @@ fn exec_probe(
             let heads = parse_solve_heads(rec.heads.as_ref())?;
             let targets = parse_solve_targets(rec.target_probes.as_deref())?;
             let protected = parse_solve_protected(rec.protected_probes.as_deref())?;
+            let nullspace_traces = parse_string_traces(
+                rec.nullspace_traces
+                    .as_deref()
+                    .or(rec.traces.as_deref()),
+                "nullspace_traces",
+            )?;
             let opts = SolveHeadDeltaOptions {
                 heads,
                 ridge: rec.ridge.unwrap_or(1e-3),
@@ -458,6 +464,9 @@ fn exec_probe(
                 tol: rec.tol.unwrap_or(0.05),
                 zero_ballast: rec.zero_ballast.unwrap_or(true),
                 dry_run: rec.dry_run.unwrap_or(false),
+                nullspace_traces,
+                nullspace_rel_lam: rec.nullspace_rel_lam.or(rec.rel_lam).unwrap_or(0.02),
+                projector_path: rec.projector_path.clone(),
             };
             let report = session
                 .solve_head_delta(&targets, &protected, &opts)

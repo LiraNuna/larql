@@ -1487,6 +1487,9 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         tol: 0.005,
         zero_ballast: true,
         dry_run: false,
+        nullspace_traces: Vec::new(),
+        nullspace_rel_lam: 0.02,
+        projector_path: None,
     };
 
     let rep = sess.solve_head_delta(&targets, &protected, &opts).unwrap();
@@ -1562,6 +1565,121 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         .unwrap();
     assert!(exp.verified);
     assert_eq!(exp.live_overridden_tensors, 1);
+}
+
+#[test]
+fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trace() {
+    use larql_lql::operations::{
+        NullspaceProjectOptions, SolveHeadDeltaOptions, SolveTargetConstraint,
+    };
+
+    let (dir, vindex) = build_lfm3_fixture();
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    let before_tgt = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    let before_prot = sess
+        .logit_diff(
+            "beta alpha",
+            DlaTarget::Text("beta".into()),
+            DlaTarget::Text("gamma".into()),
+        )
+        .unwrap();
+
+    // 1. Nullspace-constrained solve with NO explicit `protected_probes` — ONLY `nullspace_traces`!
+    //    Must hit 100% of the target margin (`residual < 0.01`) while keeping the protected trace
+    //    drift tiny (`nullspace_protected_rms` small) and zero ballast drift!
+    let targets = vec![SolveTargetConstraint {
+        id: "TGT_NS".into(),
+        prompt: "alpha beta gamma".into(),
+        target_a: DlaTarget::Text("gamma".into()),
+        target_b: DlaTarget::Text("alpha".into()),
+        target_margin: Some(before_tgt.logit_diff + 0.15),
+        max_margin: None,
+        target_delta: None,
+    }];
+    let ns_opts = SolveHeadDeltaOptions {
+        heads: (0..Q_HEADS).map(|h| (1, h)).collect(),
+        ridge: 1e-5,
+        protected_ridge: 1e-6,
+        max_delta_norm: None,
+        steps: 3,
+        tol: 0.005,
+        zero_ballast: true,
+        dry_run: false,
+        nullspace_traces: vec!["beta alpha".into()],
+        nullspace_rel_lam: 1e-3,
+        projector_path: None,
+    };
+    let rep = sess.solve_head_delta(&targets, &[], &ns_opts).unwrap();
+    assert!(rep.applied);
+    assert!(rep.nullspace_active);
+    assert!(rep.nullspace_tokens_collected >= 2);
+    assert!(rep.nullspace_protected_rms.is_some());
+    assert_eq!(rep.max_ballast_drift, 0.0);
+    assert!(
+        rep.max_target_residual < 0.01,
+        "nullspace solve must still hit 100% target margin, got residual {}",
+        rep.max_target_residual
+    );
+    let after_prot_ns = sess
+        .logit_diff(
+            "beta alpha",
+            DlaTarget::Text("beta".into()),
+            DlaTarget::Text("gamma".into()),
+        )
+        .unwrap();
+    let drift_ns = (after_prot_ns.logit_diff - before_prot.logit_diff).abs();
+    assert!(
+        drift_ns < 0.015,
+        "nullspace trace should stay near-invariant without explicit protected_probes, got drift {drift_ns}"
+    );
+
+    // 2. Verify loading a pre-exported `.safetensors` projector via `projector_path`!
+    sess.execute(&parse("OVERLAY CLEAR;").unwrap()).unwrap();
+    let proj_file = dir.path().join("o_proj_projector.safetensors");
+    sess.nullspace_project_overlay(&NullspaceProjectOptions {
+        protected_traces: vec!["beta alpha".into()],
+        layers: Some(vec![1]),
+        modules: vec!["o_proj".into()],
+        rel_lam: 1e-3,
+        zero_ballast: true,
+        apply_to_overlay: false,
+        projector_out: Some(proj_file.display().to_string()),
+    })
+    .unwrap();
+    let loaded_opts = SolveHeadDeltaOptions {
+        nullspace_traces: Vec::new(),
+        projector_path: Some(proj_file.display().to_string()),
+        ..ns_opts
+    };
+    let rep2 = sess.solve_head_delta(&targets, &[], &loaded_opts).unwrap();
+    assert!(rep2.applied);
+    assert!(rep2.nullspace_active);
+    assert_eq!(rep2.max_ballast_drift, 0.0);
+    assert!(
+        rep2.max_target_residual < 0.01,
+        "projector_path solve must hit target margin, got residual {}",
+        rep2.max_target_residual
+    );
+    let after_prot_file = sess
+        .logit_diff(
+            "beta alpha",
+            DlaTarget::Text("beta".into()),
+            DlaTarget::Text("gamma".into()),
+        )
+        .unwrap();
+    assert!(
+        (after_prot_file.logit_diff - before_prot.logit_diff).abs() < 0.015,
+        "loaded projector must match live nullspace protection"
+    );
 }
 
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
