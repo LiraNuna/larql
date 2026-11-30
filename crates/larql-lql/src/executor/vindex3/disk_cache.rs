@@ -56,6 +56,56 @@ pub(crate) fn state_fingerprint(
     Some(hex_prefix(&h.finalize(), 12))
 }
 
+/// Extract the numeric transformer layer index from a tensor name
+/// (e.g. `model.layers.23.feed_forward.w2.weight` -> `Some(23)`).
+pub(crate) fn tensor_layer_index(name: &str) -> Option<usize> {
+    let rest = name
+        .split_once(".layers.")
+        .map(|(_, r)| r)
+        .or_else(|| name.strip_prefix("layers."))
+        .or_else(|| name.split_once(".h.").map(|(_, r)| r))
+        .or_else(|| name.split_once(".blocks.").map(|(_, r)| r))?;
+    let num = rest.split('.').next()?;
+    num.parse::<usize>().ok()
+}
+
+/// Prefix-exact cache fingerprint for `layer_L` input checkpoints (`0..layer`).
+///
+/// The residual entering layer `layer` depends ONLY on embeddings, soft prompts, and layers
+/// `< layer`; any patched tensor belonging to layer `>= layer` cannot affect `layer_L`'s input.
+/// Excludes ONLY tensors whose layer index is unambiguously `>= layer` (fail-closed: any tensor
+/// without a parseable layer index is included).
+pub(crate) fn prefix_state_fingerprint(
+    weight_key: Option<&PreparedCacheKey>,
+    soft_prompt: Option<&SoftPromptState>,
+    layer: usize,
+) -> Option<String> {
+    let wkey = weight_key?;
+    let mut kept: Vec<(&str, &str)> = Vec::new();
+    for (name, sha) in wkey.patched_tensors() {
+        if tensor_layer_index(name).is_some_and(|tl| tl >= layer) {
+            continue;
+        }
+        kept.push((name.as_str(), sha.as_str()));
+    }
+    if kept.is_empty() && soft_prompt.is_none() {
+        return Some(String::new());
+    }
+    let mut h = Sha256::new();
+    h.update((kept.len() as u64).to_le_bytes());
+    for (name, sha) in kept {
+        h.update((name.len() as u64).to_le_bytes());
+        h.update(name.as_bytes());
+        h.update((sha.len() as u64).to_le_bytes());
+        h.update(sha.as_bytes());
+    }
+    if let Some(sp) = soft_prompt {
+        h.update(b"sp:");
+        h.update(sp.sha256.as_bytes());
+    }
+    Some(hex_prefix(&h.finalize(), 12))
+}
+
 #[derive(serde::Deserialize)]
 struct DiskDlaEntry {
     report: DlaReport,

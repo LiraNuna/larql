@@ -17,7 +17,7 @@ use serde::Serialize;
 
 use super::diff_rollout::{DiffRolloutOptions, DiffRolloutReport};
 use super::diff_seq_kl_batch::{DiffSeqKlBatchOptions, DiffSeqKlBatchReport, SeqKlBatchItem};
-use super::disk_cache::state_fingerprint;
+use super::disk_cache::prefix_state_fingerprint;
 use super::dla_math::{load_two_rows, resolve_dla_target};
 use super::fit_swiglu::{FitSwigluTokenDelta, SwigluTokenDeltaOutcome};
 use super::fit_swiglu_capture::{
@@ -302,7 +302,7 @@ impl Session {
         let (orig_ops, orig_overrides, orig_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
-        let state_fp = state_fingerprint(orig_key.as_ref(), soft_prompt.as_deref());
+        let state_fp = prefix_state_fingerprint(orig_key.as_ref(), soft_prompt.as_deref(), layer);
         let orig_source = match &orig_overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),

@@ -447,7 +447,7 @@ fn scan_ffn_slots_finds_dormant_slot_with_exact_ballast_masked_ablation_kl() {
     assert_eq!(r1.layer, 3);
     assert_eq!(r1.total_slots, INTERMEDIATE);
     assert_eq!(r1.ballast_dims_zeroed, 2); // L3 post_ffn_norm has dims 0 and 15 zeroed!
-    assert_eq!(r1.ablation_mode, "exact_last_layer");
+    assert_eq!(r1.ablation_mode, "exact_last_layer_jacobian");
     assert_eq!(r1.resumed_traces, 0);
     // Dormant slot 5 must rank #1 quietest with strictly smaller ablation KL than active slot 0!
     assert_eq!(r1.top_slots[0].slot, 5);

@@ -59,6 +59,7 @@ mod prefix_cache;
 mod project_out;
 mod ref_overlay;
 mod scale_overlay;
+mod scan_ffn_ablation;
 mod scan_ffn_slots;
 mod session;
 mod soft_prompt;

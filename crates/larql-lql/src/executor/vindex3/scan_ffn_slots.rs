@@ -5,22 +5,21 @@
 //! ballast-masked single-column ablation KL (`ablation_mean_kl`, `ablation_max_kl`,
 //! `ablation_top1_agree`, `ablation_top1_flips`) in `~2–5s` on CPU (`0 MB GPU`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use larql_inference::vindex3::PlaneEvent;
-use larql_models::config::NormType;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::{
     prefill_prepared_embeds, prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest,
     Plane, ResumePoint,
 };
-use larql_vindex::format::vindex3::opplan::{LayerFfn, NormOp};
+use larql_vindex::format::vindex3::opplan::LayerFfn;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use super::disk_cache::state_fingerprint;
-use super::layer_chaos::kl_and_top1_match;
+use super::disk_cache::prefix_state_fingerprint;
 use super::nullspace_math::NullspaceTraceSpec;
+use super::scan_ffn_ablation::{run_slot_ablation, SampledAblationToken};
 use super::solve_head_math::build_ballast_masks;
 use super::{encode_raw_prompt, prepared_operands_for_session, v3_continuation};
 use crate::error::LqlError;
@@ -29,9 +28,7 @@ use crate::executor::Session;
 const DEFAULT_TOP_K: usize = 32;
 const DEFAULT_EVAL_ABLATION_TOP_N: usize = 64;
 const DEFAULT_MAX_ABLATION_TOKENS: usize = 256;
-const ABLATION_LM_CHUNK: usize = 32;
 const ACTIVE_ACT_EPS: f32 = 1e-3;
-const ZERO_ACT_EPS: f32 = 1e-8;
 
 /// Options controlling [`Session::scan_ffn_slots`].
 #[derive(Debug, Clone)]
@@ -100,6 +97,7 @@ pub struct ScanFfnSlotsReport {
     pub ablation_tokens_evaluated: usize,
     pub slots_ablation_evaluated: usize,
     pub ablation_mode: &'static str,
+    pub ablation_exact_fallbacks: usize,
     pub zero_ballast: bool,
     pub ballast_dims_zeroed: usize,
     pub resumed_traces: usize,
@@ -107,55 +105,6 @@ pub struct ScanFfnSlotsReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requested_slots: Vec<FfnSlotScanEntry>,
     pub elapsed_ms: f64,
-}
-
-struct LoadedNorm<'a> {
-    op: &'a NormOp,
-    weight: Vec<f32>,
-}
-
-impl<'a> LoadedNorm<'a> {
-    fn apply(&self, x: &[f32]) -> Vec<f32> {
-        let n = x.len();
-        let offset = self.op.weight_offset as f64;
-        let eps = self.op.eps;
-        match self.op.kind {
-            NormType::RmsNorm => {
-                let mut mean_sq = 0.0f64;
-                for &v in x {
-                    mean_sq += (v as f64) * (v as f64);
-                }
-                let inv_rms = 1.0 / (mean_sq / n.max(1) as f64 + eps).sqrt();
-                (0..n)
-                    .map(|i| ((x[i] as f64) * inv_rms * (self.weight[i] as f64 + offset)) as f32)
-                    .collect()
-            }
-            NormType::LayerNorm => {
-                let mean = x.iter().map(|&v| v as f64).sum::<f64>() / n.max(1) as f64;
-                let var = x
-                    .iter()
-                    .map(|&v| {
-                        let d = v as f64 - mean;
-                        d * d
-                    })
-                    .sum::<f64>()
-                    / n.max(1) as f64;
-                let inv_std = 1.0 / (var + eps).sqrt();
-                (0..n)
-                    .map(|i| {
-                        (((x[i] as f64 - mean) * inv_std) * (self.weight[i] as f64 + offset)) as f32
-                    })
-                    .collect()
-            }
-        }
-    }
-}
-
-struct SampledAblationToken {
-    down_in: Vec<f32>,
-    down_out: Vec<f32>,
-    post_attn: Vec<f32>,
-    final_pre_norm: Vec<f32>,
 }
 
 impl Session {
@@ -209,7 +158,7 @@ impl Session {
         let (ops, overrides, cache_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
-        let state_fp = state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref());
+        let state_fp = prefix_state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref(), layer);
         let source = match &overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),
@@ -452,146 +401,31 @@ impl Session {
             all_abl_tokens.iter().collect()
         };
 
-        let ablation_mode = if layer == last_layer {
+        let mut ablation_mode = if layer == last_layer {
             "exact_last_layer"
         } else {
             "direct_residual_approx"
         };
+        let mut ablation_exact_fallbacks = 0usize;
         let can_ablate = !eval_slots.is_empty() && !abl_tokens.is_empty() && plan.output.is_some();
         if can_ablate {
-            let post_ffn_norm: Option<LoadedNorm<'_>> = lp
-                .post_ffn_norm
-                .as_ref()
-                .map(|op| {
-                    let weight = source
-                        .load(&op.weight)
-                        .map_err(|e| LqlError::exec("scan_ffn_slots post_ffn_norm failed", e))?;
-                    Ok::<_, LqlError>(LoadedNorm { op, weight })
-                })
-                .transpose()?;
-            let res_scale = lp.residual_scale.unwrap_or(1.0);
-            let layer_scale = lp
-                .layer_scale
-                .as_ref()
-                .and_then(|s| source.load(s).ok())
-                .and_then(|v| v.first().copied())
-                .unwrap_or(1.0);
-
-            // Compute baseline logits ONCE across `abl_tokens`.
-            let base_normed: Vec<Vec<f32>> = abl_tokens
-                .par_iter()
-                .map(|tok| ops.apply_final_norm(runtime.backend(), &tok.final_pre_norm))
-                .collect();
-            let mut base_logits: Vec<Vec<f32>> = Vec::with_capacity(abl_tokens.len());
-            for cs in (0..base_normed.len()).step_by(ABLATION_LM_CHUNK) {
-                let ce = (cs + ABLATION_LM_CHUNK).min(base_normed.len());
-                let refs: Vec<&[f32]> = base_normed[cs..ce].iter().map(Vec::as_slice).collect();
-                let chunk = ops
-                    .head_over_normed_many(runtime.backend(), &refs)
-                    .map_err(|e| LqlError::exec("scan_ffn_slots base lm_head failed", e))?
-                    .ok_or_else(|| LqlError::Execution("no output head".into()))?;
-                base_logits.extend(chunk);
-            }
-
-            // Precompute baseline post_ffn_delta for `L < last_layer` direct-residual approx.
-            let base_ffn_deltas: Vec<Vec<f32>> = if layer < last_layer {
-                abl_tokens
-                    .par_iter()
-                    .map(|tok| {
-                        let mut d = match &post_ffn_norm {
-                            Some(n) => n.apply(&tok.down_out),
-                            None => tok.down_out.clone(),
-                        };
-                        if res_scale != 1.0 {
-                            for v in &mut d {
-                                *v *= res_scale;
-                            }
-                        }
-                        d
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            let t_abl = abl_tokens.len();
-            let mut abl_stats: BTreeMap<usize, (f64, f64, f32, usize)> = BTreeMap::new();
-            for &c in &eval_slots {
-                let col_w2: Vec<f32> = (0..hidden)
-                    .map(|r| if bmask[r] { w2[r * d_ff + c] } else { 0.0 })
-                    .collect();
-                // Only project tokens where slot `c` actually fired (`|a_c| >= 1e-8`)!
-                let active_pos: Vec<usize> = (0..t_abl)
-                    .filter(|&t| abl_tokens[t].down_in[c].abs() >= ZERO_ACT_EPS)
-                    .collect();
-                if active_pos.is_empty() {
-                    abl_stats.insert(c, (0.0, 0.0, 1.0, 0));
-                    continue;
-                }
-                let pert_normed: Vec<Vec<f32>> = active_pos
-                    .par_iter()
-                    .map(|&t| {
-                        let tok = abl_tokens[t];
-                        let a = tok.down_in[c];
-                        let y_pert: Vec<f32> = (0..hidden)
-                            .map(|r| tok.down_out[r] - a * col_w2[r])
-                            .collect();
-                        let mut delta = match &post_ffn_norm {
-                            Some(n) => n.apply(&y_pert),
-                            None => y_pert,
-                        };
-                        if res_scale != 1.0 {
-                            for v in &mut delta {
-                                *v *= res_scale;
-                            }
-                        }
-                        let h_pert: Vec<f32> = if layer == last_layer {
-                            (0..hidden)
-                                .map(|r| (tok.post_attn[r] + delta[r]) * layer_scale)
-                                .collect()
-                        } else {
-                            let bd = &base_ffn_deltas[t];
-                            (0..hidden)
-                                .map(|r| tok.final_pre_norm[r] + (delta[r] - bd[r]) * layer_scale)
-                                .collect()
-                        };
-                        ops.apply_final_norm(runtime.backend(), &h_pert)
-                    })
-                    .collect();
-
-                let mut kl_sum = 0.0f64;
-                let mut kl_max = 0.0f64;
-                let mut flips = 0usize;
-                for cs in (0..pert_normed.len()).step_by(ABLATION_LM_CHUNK) {
-                    let ce = (cs + ABLATION_LM_CHUNK).min(pert_normed.len());
-                    let refs: Vec<&[f32]> = pert_normed[cs..ce].iter().map(Vec::as_slice).collect();
-                    let pert_logits = ops
-                        .head_over_normed_many(runtime.backend(), &refs)
-                        .map_err(|e| LqlError::exec("scan_ffn_slots abl lm_head failed", e))?
-                        .ok_or_else(|| LqlError::Execution("no output head".into()))?;
-                    let chunk_res: Vec<(f64, bool)> = (0..(ce - cs))
-                        .into_par_iter()
-                        .map(|i| {
-                            let t = active_pos[cs + i];
-                            kl_and_top1_match(&base_logits[t], &pert_logits[i])
-                        })
-                        .collect();
-                    for (kl, eq) in chunk_res {
-                        kl_sum += kl;
-                        if kl > kl_max {
-                            kl_max = kl;
-                        }
-                        if !eq {
-                            flips += 1;
-                        }
-                    }
-                }
-                let mean_kl = kl_sum / t_abl as f64;
-                let agree = (t_abl - flips) as f32 / t_abl as f32;
-                abl_stats.insert(c, (mean_kl, kl_max, agree, flips));
-            }
-
-            for (c, (mkl, mxkl, ag, fl)) in abl_stats {
+            let outcome = run_slot_ablation(
+                runtime,
+                &ops,
+                &source,
+                lp,
+                layer,
+                last_layer,
+                hidden,
+                d_ff,
+                &w2,
+                bmask,
+                &eval_slots,
+                &abl_tokens,
+            )?;
+            ablation_mode = outcome.mode;
+            ablation_exact_fallbacks = outcome.exact_fallbacks;
+            for (c, (mkl, mxkl, ag, fl)) in outcome.stats {
                 let e = &mut all_entries[c];
                 e.ablation_mean_kl = Some(mkl);
                 e.ablation_max_kl = Some(mxkl);
@@ -627,6 +461,7 @@ impl Session {
             ablation_tokens_evaluated: if can_ablate { abl_tokens.len() } else { 0 },
             slots_ablation_evaluated: if can_ablate { eval_slots.len() } else { 0 },
             ablation_mode,
+            ablation_exact_fallbacks,
             zero_ballast: opts.zero_ballast,
             ballast_dims_zeroed,
             resumed_traces,

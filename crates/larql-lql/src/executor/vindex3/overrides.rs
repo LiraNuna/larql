@@ -397,6 +397,47 @@ impl PreparedCache {
         Some(arc)
     }
 
+    /// Highest cached layer-input checkpoint `0 < layer <= max_layer`, checking the prefix-exact
+    /// `0..max_layer` fingerprint first (so all `L>=max_layer` edits share one `layer_L` cache!)
+    /// before falling back to the full `state_fingerprint`.
+    pub(crate) fn get_prefix_layer_at_most(
+        &self,
+        weight_key: Option<&PreparedCacheKey>,
+        soft_prompt: Option<&super::SoftPromptState>,
+        prompt_ids: &[u32],
+        max_layer: usize,
+    ) -> Option<(usize, Arc<BaseLayerCheckpoint>)> {
+        if max_layer == 0 {
+            return None;
+        }
+        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(weight_key, soft_prompt, max_layer) {
+            if let Some(hit) = self.get_state_layer_exact(&pfp, prompt_ids, max_layer) {
+                return Some((max_layer, hit));
+            }
+            if let Some(hit) = self.get_state_layer_at_most(&pfp, prompt_ids, max_layer) {
+                return Some(hit);
+            }
+        }
+        let full_fp = super::disk_cache::state_fingerprint(weight_key, soft_prompt)?;
+        self.get_state_layer_at_most(&full_fp, prompt_ids, max_layer)
+    }
+
+    /// Persist a `layer_L` checkpoint under its prefix-exact `0..layer` fingerprint so all
+    /// overlays sharing identical `L00..(layer-1)` weights reuse it across processes.
+    #[allow(dead_code)]
+    pub(crate) fn put_prefix_layer(
+        &self,
+        weight_key: Option<&PreparedCacheKey>,
+        soft_prompt: Option<&super::SoftPromptState>,
+        prompt_ids: Vec<u32>,
+        layer: usize,
+        ckpt: BaseLayerCheckpoint,
+    ) {
+        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(weight_key, soft_prompt, layer) {
+            self.put_state_layer(&pfp, prompt_ids, layer, ckpt);
+        }
+    }
+
     /// Highest cached layer-input checkpoint `0 < layer <= max_layer` for `state_fp` and `prompt_ids`.
     pub(crate) fn get_state_layer_at_most(
         &self,
