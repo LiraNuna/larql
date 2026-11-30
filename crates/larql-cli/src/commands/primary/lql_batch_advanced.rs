@@ -1,10 +1,13 @@
 //! Extended batch op dispatch for `larql lql --prompts-jsonl` (keeps `lql_batch.rs` < 800 lines).
 
-use larql_lql::operations::{DiffRolloutOptions, LayerChaosOptions, ScanFfnSlotsOptions};
+use larql_lql::operations::{
+    DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, LayerChaosOptions,
+    ScanFfnSlotsOptions,
+};
 use larql_lql::Session;
 use serde_json::Value;
 
-use super::lql_batch_parse::parse_nullspace_traces;
+use super::lql_batch_parse::{parse_nullspace_traces, parse_target};
 use super::lql_batch_record::{parse_greedy_prompts_and_stops, ProbeRecord};
 
 pub(super) fn exec_advanced_probe(
@@ -16,6 +19,7 @@ pub(super) fn exec_advanced_probe(
         "diff_rollout" => Some(exec_diff_rollout(session, rec)),
         "layer_chaos_profile" => Some(exec_layer_chaos(session, rec)),
         "scan_ffn_slots" => Some(exec_scan_ffn_slots(session, rec)),
+        "fit_swiglu_neuron" => Some(exec_fit_swiglu(session, rec)),
         _ => None,
     }
 }
@@ -81,4 +85,91 @@ fn exec_scan_ffn_slots(session: &Session, rec: &ProbeRecord) -> Result<Value, St
     };
     let rep = session.scan_ffn_slots(&opts).map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn exec_fit_swiglu(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let slot = rec
+        .slot
+        .or(rec.column)
+        .ok_or_else(|| "`fit_swiglu_neuron` requires integer `slot` (or `column`)".to_string())?;
+    let pos_prompts = rec
+        .pos_prompts
+        .clone()
+        .ok_or_else(|| "`fit_swiglu_neuron` requires `pos_prompts`".to_string())?;
+    let neg_traces = parse_nullspace_traces(
+        rec.neg_traces
+            .as_deref()
+            .or(rec.traces.as_deref())
+            .or(rec.nullspace_traces.as_deref()),
+        "neg_traces",
+    )?;
+    let neg_prompts = rec.neg_prompts.clone().unwrap_or_default();
+    let token_deltas = parse_token_deltas(rec.token_deltas.as_ref())?;
+
+    let defaults = FitSwigluNeuronOptions::default();
+    let opts = FitSwigluNeuronOptions {
+        layer: rec.layer,
+        slot,
+        pos_prompts,
+        neg_traces,
+        neg_prompts,
+        token_deltas,
+        pos_tgt: rec.pos_tgt.unwrap_or(defaults.pos_tgt),
+        neg_tgt: rec.neg_tgt.unwrap_or(defaults.neg_tgt),
+        l2: rec.l2.unwrap_or(defaults.l2),
+        neg_weight: rec.neg_weight.unwrap_or(defaults.neg_weight),
+        hard_neg_weight: rec.hard_neg_weight.unwrap_or(defaults.hard_neg_weight),
+        max_iter: rec.max_iter.unwrap_or(defaults.max_iter),
+        w2_ridge: rec.w2_ridge.or(rec.ridge).unwrap_or(defaults.w2_ridge),
+        max_w2_norm: rec.max_w2_norm.or(rec.max_column_norm),
+        jacobian_samples: rec.jacobian_samples.unwrap_or(defaults.jacobian_samples),
+        center_vocab: rec.center_vocab.unwrap_or(defaults.center_vocab),
+        zero_ballast: rec.zero_ballast.unwrap_or(defaults.zero_ballast),
+        dry_run: rec.dry_run.unwrap_or(false),
+    };
+    let rep = session
+        .fit_swiglu_neuron(&opts)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn parse_token_deltas(raw: Option<&Value>) -> Result<Vec<FitSwigluTokenDelta>, String> {
+    let val = raw.ok_or_else(|| {
+        "`fit_swiglu_neuron` requires `token_deltas` (object `{tok: delta}` or array)".to_string()
+    })?;
+    match val {
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (tok, v) in map {
+                let delta = v.as_f64().ok_or_else(|| {
+                    format!("`token_deltas.{tok}` must be a finite number")
+                })? as f32;
+                let target = if let Ok(id) = tok.parse::<u32>() {
+                    DlaTarget::Id(id)
+                } else {
+                    DlaTarget::Text(tok.clone())
+                };
+                out.push(FitSwigluTokenDelta { target, delta });
+            }
+            Ok(out)
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let obj = item.as_object().ok_or_else(|| {
+                    format!("`token_deltas[{i}]` must be an object {{token, delta}}")
+                })?;
+                let tok_val = obj.get("token").or_else(|| obj.get("target"));
+                let target = parse_target(tok_val, &format!("token_deltas[{i}].token"))?;
+                let delta = obj
+                    .get("delta")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| format!("`token_deltas[{i}]` missing numeric `delta`"))?
+                    as f32;
+                out.push(FitSwigluTokenDelta { target, delta });
+            }
+            Ok(out)
+        }
+        _ => Err("`token_deltas` must be a JSON object `{tok: delta}` or array".to_string()),
+    }
 }

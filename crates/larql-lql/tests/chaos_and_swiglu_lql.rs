@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
-    DiffRolloutOptions, GreedyPromptSpec, LayerChaosOptions, NullspaceTraceSpec,
-    ScanFfnSlotsOptions, SeqKlTeacher,
+    DiffRolloutOptions, DlaTarget, FitSwigluNeuronOptions, FitSwigluTokenDelta, GreedyPromptSpec,
+    LayerChaosOptions, NullspaceTraceSpec, ScanFfnSlotsOptions, SeqKlTeacher,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -453,4 +453,111 @@ fn scan_ffn_slots_finds_dormant_slot_with_exact_ballast_masked_ablation_kl() {
     let r2 = s.scan_ffn_slots(&opts).unwrap();
     assert_eq!(r2.resumed_traces, 2);
     assert!((r2.top_slots[0].ablation_mean_kl.unwrap() - r1.top_slots[0].ablation_mean_kl.unwrap()).abs() < 1e-12);
+}
+
+#[test]
+fn fit_swiglu_neuron_synthesizes_gate_hits_token_deltas_and_preserves_ballast_and_neg_kl() {
+    let fx = build_hybrid_fixture();
+    let mut s = open_session(&fx.container, None);
+
+    // Target positive prompts end with distinct token context `[25] [26]`; negative traces use
+    // disjoint tokens `[1..14]`.
+    let pos_prompts = vec![
+        "[18] [19] [25] [26]".to_string(),
+        "[20] [21] [25] [26]".to_string(),
+        "[22] [23] [25] [26]".to_string(),
+    ];
+    let neg_traces = vec![
+        NullspaceTraceSpec {
+            text: "[1] [2] [3] [4] [5] [6] [7]".into(),
+            weight: 1.0,
+        },
+        NullspaceTraceSpec {
+            text: "[8] [9] [10] [11] [12] [13] [14]".into(),
+            weight: 1.0,
+        },
+    ];
+    let neg_prompts = vec!["[1] [2] [3] [25]".to_string()];
+
+    let opts = FitSwigluNeuronOptions {
+        layer: Some(3),
+        slot: 5, // Dormant L3 slot from fixture!
+        pos_prompts,
+        neg_traces,
+        neg_prompts,
+        token_deltas: vec![
+            FitSwigluTokenDelta {
+                target: DlaTarget::Text("[15]".into()),
+                delta: -0.15,
+            },
+            FitSwigluTokenDelta {
+                target: DlaTarget::Text("[16]".into()),
+                delta: 0.15,
+            },
+        ],
+        pos_tgt: 6.0,
+        neg_tgt: -7.0,
+        l2: 0.005,
+        neg_weight: 4.0,
+        hard_neg_weight: 10.0,
+        max_iter: 80,
+        w2_ridge: 1e-4,
+        max_w2_norm: None,
+        jacobian_samples: 3,
+        center_vocab: true,
+        zero_ballast: true,
+        dry_run: false,
+    };
+
+    let rep = s.fit_swiglu_neuron(&opts).unwrap();
+    assert!(rep.applied);
+    assert_eq!(rep.layer, 3);
+    assert_eq!(rep.slot, 5);
+    assert_eq!(rep.ballast_dims_zeroed, 2);
+    assert!(
+        rep.max_ballast_drift < 1e-9,
+        "ballast drift must be strictly zero, got {}",
+        rep.max_ballast_drift
+    );
+    assert!(
+        rep.act_pos_mean > 1.0 && rep.snr > 10.0,
+        "expected sharp SwiGLU gate SNR > 10x, got pos_mean={} neg_max={} snr={}",
+        rep.act_pos_mean,
+        rep.act_neg_trace_max.max(rep.act_neg_prompt_max),
+        rep.snr
+    );
+    assert_eq!(rep.token_outcomes.len(), 2);
+    // Token [15] moved strongly negative, token [16] moved strongly positive!
+    assert!(
+        rep.token_outcomes[0].actual_mean_delta < -0.10
+            && rep.token_outcomes[0].residual.abs() < 0.06,
+        "expected [15] shift ~-0.15, got {:?}",
+        rep.token_outcomes[0]
+    );
+    assert!(
+        rep.token_outcomes[1].actual_mean_delta > 0.10
+            && rep.token_outcomes[1].residual.abs() < 0.06,
+        "expected [16] shift ~+0.15, got {:?}",
+        rep.token_outcomes[1]
+    );
+
+    // Immediately verify in RAM via `diff_seq_kl` on a protected negative trace: near-zero KL!
+    let kl = s
+        .diff_seq_kl(
+            "[1] [2] [3] [4] [5] [6] [7]",
+            None,
+            None,
+            SeqKlTeacher::Reference,
+            3,
+            3,
+            2,
+            false,
+        )
+        .unwrap();
+    assert_eq!(kl.resume_layer, Some(3));
+    assert!(
+        kl.mean_kl < 1e-2,
+        "expected near-zero KL on negative trace after L3 SwiGLU graft, got {}",
+        kl.mean_kl
+    );
 }

@@ -210,6 +210,36 @@ pub(super) struct ProbeRecord {
     pub(super) include_slots: Option<Vec<usize>>,
     #[serde(default)]
     pub(super) max_ablation_tokens: Option<usize>,
+    #[serde(default)]
+    pub(super) slot: Option<usize>,
+    #[serde(default)]
+    pub(super) pos_prompts: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) neg_prompts: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) neg_traces: Option<Vec<Value>>,
+    #[serde(default)]
+    pub(super) token_deltas: Option<Value>,
+    #[serde(default)]
+    pub(super) pos_tgt: Option<f64>,
+    #[serde(default)]
+    pub(super) neg_tgt: Option<f64>,
+    #[serde(default)]
+    pub(super) l2: Option<f64>,
+    #[serde(default)]
+    pub(super) neg_weight: Option<f64>,
+    #[serde(default)]
+    pub(super) hard_neg_weight: Option<f64>,
+    #[serde(default)]
+    pub(super) max_iter: Option<usize>,
+    #[serde(default)]
+    pub(super) w2_ridge: Option<f64>,
+    #[serde(default)]
+    pub(super) max_w2_norm: Option<f64>,
+    #[serde(default)]
+    pub(super) jacobian_samples: Option<usize>,
+    #[serde(default)]
+    pub(super) center_vocab: Option<bool>,
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

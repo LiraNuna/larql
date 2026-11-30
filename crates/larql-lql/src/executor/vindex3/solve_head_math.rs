@@ -486,7 +486,7 @@ pub(super) fn observe_probes_dedup(
     Ok((states, captured_resumes))
 }
 
-fn scale_layer_u(
+pub(super) fn scale_layer_u(
     u_eff: &[f32],
     lp: &larql_vindex::format::vindex3::opplan::LayerPlan,
     source: &OperandSource<'_>,
@@ -515,7 +515,7 @@ pub(super) fn dot_slice_f64(a: &[f64], b: &[f64]) -> f64 {
 
 /// Exact vector-Jacobian product `J_norm(x)^T u` for RMSNorm / LayerNorm so `Δh` stays strictly
 /// tangent to the normalization sphere (eliminating radial norm-waste during closed-form edits).
-fn norm_vjp(
+pub(super) fn norm_vjp(
     source: &OperandSource<'_>,
     norm: &NormOp,
     x: &[f32],

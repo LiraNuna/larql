@@ -31,6 +31,9 @@ mod dla_diff;
 mod dla_math;
 mod export_safetensors;
 mod export_weight;
+mod fit_swiglu;
+mod fit_swiglu_capture;
+mod fit_swiglu_opt;
 mod generate;
 mod head_mask;
 mod layer_chaos;
@@ -76,6 +79,9 @@ pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
 pub use generate::{GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken};
 pub use export_weight::WeightRead;
+pub use fit_swiglu::{
+    FitSwigluNeuronOptions, FitSwigluNeuronReport, FitSwigluTokenDelta, SwigluTokenDeltaOutcome,
+};
 pub use head_mask::{HeadMaskEntry, HeadMaskProbe, SuggestHeadMaskReport};
 pub use layer_chaos::{LayerChaosEntry, LayerChaosOptions, LayerChaosReport};
 pub(crate) use live::{live_weight_lines, nothing_in_effect_line};
