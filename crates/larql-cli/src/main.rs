@@ -415,6 +415,12 @@ struct LqlArgs {
     #[arg(long, value_name = "DIR")]
     base_cache: Option<std::path::PathBuf>,
 
+    /// Optional persistent directory for caching Reference-overlay (`set_ref_overlay`) hidden
+    /// states, `diff_seq_kl` normed states, `diff_rollout` traces, and layer checkpoints keyed by
+    /// `(vindex_hash, overlay_sha256)`. Defaults to `--base-cache` when omitted.
+    #[arg(long, value_name = "DIR")]
+    ref_cache: Option<std::path::PathBuf>,
+
     /// Optional JSON output path for exporting PyTorch-ready per-layer float head masks from
     /// `suggest_head_mask` ops in `--prompts-jsonl` mode.
     #[arg(long, value_name = "FILE")]
@@ -585,6 +591,9 @@ fn real_main() -> i32 {
             };
             if let Some(ref cache_dir) = args.base_cache {
                 session.set_base_cache_dir(Some(cache_dir.clone()));
+            }
+            if let Some(ref ref_dir) = args.ref_cache {
+                session.set_ref_cache_dir(Some(ref_dir.clone()));
             }
             if let Some(ref jsonl_path) = args.prompts_jsonl {
                 return lql_batch::run_prompts_jsonl(

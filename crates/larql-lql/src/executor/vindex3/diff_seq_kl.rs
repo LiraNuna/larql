@@ -1,11 +1,11 @@
 //! Full-sequence teacher–student divergence profiler (`diff_seq_kl`).
 //!
-//! Runs ONE forward pass per side (reusing cached frozen-prefix layer checkpoints and
-//! `first_dirty_layer` resume when provably identical), projects every position in
-//! `[start_pos..end_pos]` through `lm_head` via weight-stationary batched GEMM
-//! (`head_over_normed_many`), and computes exact per-token `KL(P_teacher || P_student)`,
-//! `reverse_kl`, `JSD`, top-1 agreement, positional buckets, and top-`k` highest-divergence
-//! positions with competing tokens to directly guide per-token loss weights `w[t]`.
+//! Runs ONE forward pass per side (reusing RAM `Ref` logits, disk-persisted `Ref` final-normed
+//! states, cached frozen-prefix layer checkpoints for `first_dirty_layer` resume, and shared
+//! KV/conv prefixes), projects every position in `[start_pos..end_pos]` through `lm_head` via
+//! weight-stationary batched GEMM (`head_over_normed_many`), and reports 6+ decimal `KL`,
+//! `reverse_kl`, `JSD`, `exact_top1_flip_count`, `borderline_flip_count`, `margin_erosion`,
+//! positional buckets, and top-`k` competing-token breakdowns.
 
 use larql_inference::vindex3::PlaneEvent;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
@@ -16,8 +16,15 @@ use larql_vindex::format::vindex3::opplan::exec::{
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::diff_seq_kl_math::{
+    build_buckets, compute_pos_divergence, decode_competing, MarginErosionEntry, RawPosStats,
+    DEFAULT_BORDERLINE_MARGIN,
+};
 use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
-use super::{encode_raw_prompt, prepared_operands_for_session, v3_continuation, V3Runtime};
+use super::{
+    encode_raw_prompt, prefix_cache, prepared_operands_for_session, v3_continuation,
+    PreparedCacheKey, V3Runtime,
+};
 use crate::error::LqlError;
 use crate::executor::Session;
 
@@ -51,12 +58,12 @@ pub struct SeqKlPosition {
     pub next_token_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_token: Option<String>,
-    /// `KL(P_teacher || P_student)` in nats.
-    pub kl: f32,
+    /// `KL(P_teacher || P_student)` in nats (full `f64` precision for `1e-6`+ telemetry).
+    pub kl: f64,
     /// `KL(P_student || P_teacher)` in nats.
-    pub reverse_kl: f32,
+    pub reverse_kl: f64,
     /// Jensen-Shannon divergence `0.5 * (KL(P_t || M) + KL(P_s || M))` in nats (`0..=ln 2`).
-    pub jsd: f32,
+    pub jsd: f64,
     pub max_abs_logit_diff: f32,
     pub teacher_top1_id: u32,
     pub teacher_top1: String,
@@ -66,6 +73,9 @@ pub struct SeqKlPosition {
     pub student_top1_prob: f32,
     pub teacher_prob_of_student_top1: f32,
     pub student_prob_of_teacher_top1: f32,
+    pub ref_margin: f32,
+    pub cand_margin: f32,
+    pub margin_erosion: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub competing: Vec<CompetingToken>,
 }
@@ -77,9 +87,9 @@ pub struct SeqKlBucket {
     pub start_pos: usize,
     pub end_pos: usize,
     pub count: usize,
-    pub mean_kl: f32,
-    pub max_kl: f32,
-    pub mean_jsd: f32,
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    pub mean_jsd: f64,
 }
 
 /// Compact, human-readable top-K token shift entry (`ref_top1_str -> cand_top1_str`).
@@ -89,11 +99,14 @@ pub struct TopTokenDiff {
     pub token_str: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_token_str: Option<String>,
-    pub kl: f32,
+    pub kl: f64,
     pub ref_top1_str: String,
     pub ref_top1_prob: f32,
     pub cand_top1_str: String,
     pub cand_top1_prob: f32,
+    pub ref_margin: f32,
+    pub cand_margin: f32,
+    pub margin_erosion: f32,
     pub transition: String,
 }
 
@@ -108,16 +121,28 @@ pub struct DiffSeqKlReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ref_source: Option<String>,
     pub ref_cached: bool,
+    /// Cache tier that satisfied Reference: `"ram"`, `"disk"`, or `"miss"`.
+    pub ref_cache_tier: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
-    pub mean_kl: f32,
-    pub max_kl: f32,
-    pub p90_kl: f32,
-    pub mean_jsd: f32,
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    pub p90_kl: f64,
+    pub mean_jsd: f64,
     pub top1_agreement: f32,
+    /// Exact count of scored positions where `ref_top1_id != cand_top1_id`.
+    pub exact_top1_flip_count: usize,
+    /// Count of flips occurring on borderline positions (`ref_margin < 0.3` logits).
+    pub borderline_flip_count: usize,
+    /// Worst drop in Reference's `top1 - top2` logit margin (`max(ref_margin - cand_margin)`).
+    pub max_margin_erosion: f32,
+    /// Minimum Candidate signed margin `cand[ref_top1] - max_{j != ref_top1} cand[j]`.
+    pub min_cand_margin: f32,
     pub buckets: Vec<SeqKlBucket>,
     /// Compact human-readable top-K token transitions `(pos, token_str, kl, ref_top1_str, cand_top1_str)`.
     pub top_token_diffs: Vec<TopTokenDiff>,
+    /// Top-K worst margin-erosion positions (even when argmax did not yet flip).
+    pub worst_margin_erosions: Vec<MarginErosionEntry>,
     pub top_divergences: Vec<SeqKlPosition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_token: Vec<SeqKlPosition>,
@@ -128,8 +153,8 @@ const LM_HEAD_CHUNK: usize = 32;
 
 impl Session {
     /// Profile full-sequence per-token teacher–student divergence (`KL(P_teacher || P_student)`,
-    /// `reverse_kl`, `JSD`, positional buckets, and top-`k` competing-token breakdowns) in ONE
-    /// forward pass per side + weight-stationary batched `lm_head` projections.
+    /// `reverse_kl`, `JSD`, `exact_top1_flip_count`, `margin_erosion`, positional buckets, and
+    /// top-`k` competing-token breakdowns) in ONE forward pass per side + batched `lm_head`.
     #[allow(clippy::too_many_arguments)]
     pub fn diff_seq_kl(
         &self,
@@ -176,6 +201,7 @@ impl Session {
         let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
+        let positions_scored = e_pos - s_pos;
 
         let dirty_layer = if soft_prompt.is_some() {
             None
@@ -189,25 +215,43 @@ impl Session {
             )
         };
 
+        // 2-tier Reference cache:
+        // 1. RAM `seq_kl_ref_logits` (zero Ref forward, zero Ref lm_head)
+        // 2. Disk `seq_kl_ref_normed` (zero Ref forward, batched shared lm_head)
+        // 3. Miss (runs Ref once, warms layer checkpoint + disk normed + RAM logits)
         let cached_ref_logits =
             prepared_cache.get_seq_kl_ref_logits(&ref_state.state_fp, &prompt_ids, s_pos, e_pos);
-        let ref_cached = cached_ref_logits.is_some();
+        let disk_ref_normed = if cached_ref_logits.is_none() {
+            prepared_cache
+                .get_seq_kl_ref_normed(&ref_state.state_fp, &prompt_ids, s_pos, e_pos)
+                .filter(|rows| rows.len() == positions_scored)
+        } else {
+            None
+        };
+        let (ref_cached, ref_cache_tier) = if cached_ref_logits.is_some() {
+            (true, "ram")
+        } else if disk_ref_normed.is_some() {
+            (true, "disk")
+        } else {
+            (false, "miss")
+        };
 
-        // Capture final-layer residual rows `[seq_len, hidden]`:
-        // - On `ref_cached` hit: skip 100% of Reference forward AND Reference `lm_head`, resuming
-        //   Candidate directly from the highest cached `Ref` layer checkpoint `<= dirty_layer`!
-        // - On miss: run Reference once (persisting layer checkpoint at `dirty_layer`), then cache
-        //   Reference's scored-span logits so every subsequent sweep candidate skips Reference.
         let cached_ckpt = dirty_layer.and_then(|rl| {
             prepared_cache.get_state_layer_at_most(&ref_state.state_fp, &prompt_ids, rl)
         });
-        let (ref_all_opt, cand_resume_buf) = if ref_cached {
-            (None, cached_ckpt.map(|(cl, ckpt)| (cl, ckpt.rows.clone())))
+        let (ref_normed_opt, cand_resume_buf) = if ref_cached {
+            (
+                disk_ref_normed,
+                cached_ckpt.map(|(cl, ckpt)| (cl, ckpt.rows.clone())),
+            )
         } else {
             let ref_res = cached_ckpt.as_ref().map(|(cl, ckpt)| (*cl, ckpt.rows.as_slice()));
-            let want_rl = dirty_layer.filter(|&rl| cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < rl));
+            let want_rl =
+                dirty_layer.filter(|&rl| cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < rl));
             let warm = want_rl.map(|_| (prepared_cache, ref_state.state_fp.as_str()));
-            let (ref_rows, cap_rl) = forward_all_post_layer(
+            let ref_prefix = (want_rl.is_none() && ref_res.is_none())
+                .then_some((prepared_cache, &ref_state.key, s_pos));
+            let (ref_rows, cap_rl, ref_offset) = forward_all_post_layer(
                 runtime,
                 &ref_state.ops,
                 &prompt_ids,
@@ -215,14 +259,31 @@ impl Session {
                 ref_res,
                 want_rl,
                 warm,
+                ref_prefix,
             )?;
+            let normed: Vec<Vec<f32>> = (s_pos..e_pos)
+                .into_par_iter()
+                .map(|p| {
+                    ref_state
+                        .ops
+                        .apply_final_norm(runtime.backend(), &ref_rows[p - ref_offset])
+                })
+                .collect();
+            prepared_cache.put_seq_kl_ref_normed(
+                &ref_state.state_fp,
+                &prompt_ids,
+                s_pos,
+                e_pos,
+                &normed,
+            );
             let cand_res = match (dirty_layer, cap_rl, cached_ckpt) {
                 (Some(rl), Some(r), _) => Some((rl, r)),
                 (_, None, Some((cl, ckpt))) => Some((cl, ckpt.rows.clone())),
                 _ => None,
             };
-            (Some(ref_rows), cand_res)
+            (Some(normed), cand_res)
         };
+
         let resume_layer = cand_resume_buf.as_ref().map(|(l, _)| *l);
         // When `ref_cached` skipped Reference forward before a `dirty_layer` checkpoint existed,
         // Candidate's `0..dirty_layer` prefix is bit-identical to Reference — persist it for free!
@@ -232,7 +293,14 @@ impl Session {
             None
         };
         let cand_warm = cand_want_rl.map(|_| (prepared_cache, ref_state.state_fp.as_str()));
-        let (cand_all, _) = forward_all_post_layer(
+        let cand_prefix = if cand_want_rl.is_none() && cand_resume_buf.is_none() {
+            cand_key
+                .as_ref()
+                .map(|k| (prepared_cache, k, s_pos))
+        } else {
+            None
+        };
+        let (cand_all, _, cand_offset) = forward_all_post_layer(
             runtime,
             &cand_ops,
             &prompt_ids,
@@ -240,32 +308,21 @@ impl Session {
             cand_resume_buf.as_ref().map(|(l, r)| (*l, r.as_slice())),
             cand_want_rl,
             cand_warm,
+            cand_prefix,
         )?;
 
-        // Normalize the scored span `[s_pos..e_pos]` in parallel.
-        let positions_scored = e_pos - s_pos;
-        let ref_normed_opt: Option<Vec<Vec<f32>>> = ref_all_opt.as_ref().map(|ref_all| {
-            (s_pos..e_pos)
-                .into_par_iter()
-                .map(|p| {
-                    ref_state
-                        .ops
-                        .apply_final_norm(runtime.backend(), &ref_all[p])
-                })
-                .collect()
-        });
         let cand_normed: Vec<Vec<f32>> = (s_pos..e_pos)
             .into_par_iter()
-            .map(|p| cand_ops.apply_final_norm(runtime.backend(), &cand_all[p]))
+            .map(|p| cand_ops.apply_final_norm(runtime.backend(), &cand_all[p - cand_offset]))
             .collect();
 
         // Project chunks of `LM_HEAD_CHUNK` positions via weight-stationary batched `output_head_many`
-        // (skipping Reference `lm_head` completely when `cached_ref_logits` is present!).
+        // (skipping Reference `lm_head` completely when RAM `cached_ref_logits` is present!).
         let shared_head = ref_state.ops.shares_output_head(&cand_ops);
         let top_tokens = top_tokens.max(1);
         let mut raw_stats: Vec<RawPosStats> = Vec::with_capacity(positions_scored);
         let mut newly_computed_ref_logits: Option<Vec<Vec<f32>>> =
-            (!ref_cached).then(|| Vec::with_capacity(positions_scored));
+            cached_ref_logits.is_none().then(|| Vec::with_capacity(positions_scored));
 
         for chunk_start in (0..positions_scored).step_by(LM_HEAD_CHUNK) {
             let chunk_end = (chunk_start + LM_HEAD_CHUNK).min(positions_scored);
@@ -281,7 +338,7 @@ impl Session {
                     .ok_or_else(|| LqlError::Execution("component has no output head".into()))?;
                 (std::borrow::Cow::Borrowed(&cached_ref[chunk_start..chunk_end]), c_log)
             } else {
-                let ref_normed = ref_normed_opt.as_ref().expect("ref_normed on cache miss");
+                let ref_normed = ref_normed_opt.as_ref().expect("ref_normed on RAM cache miss");
                 let (r_log, c_log) = if shared_head {
                     let mut combined: Vec<&[f32]> = Vec::with_capacity(c_len * 2);
                     for row in &ref_normed[chunk_start..chunk_end] {
@@ -328,11 +385,13 @@ impl Session {
                 .into_par_iter()
                 .map(|i| {
                     let pos = s_pos + chunk_start + i;
-                    let (t_log, s_log) = match teacher_side {
-                        SeqKlTeacher::Candidate => (&cand_logits_chunk[i], &ref_logits_chunk[i]),
-                        SeqKlTeacher::Reference => (&ref_logits_chunk[i], &cand_logits_chunk[i]),
-                    };
-                    compute_pos_divergence(pos, t_log, s_log, top_tokens)
+                    compute_pos_divergence(
+                        pos,
+                        &ref_logits_chunk[i],
+                        &cand_logits_chunk[i],
+                        teacher_side,
+                        top_tokens,
+                    )
                 })
                 .collect();
             raw_stats.extend(chunk_stats);
@@ -347,44 +406,67 @@ impl Session {
             );
         }
 
-        // Decode tokens and assemble summary metrics, buckets, and top divergences.
+        // Decode tokens and assemble summary metrics, margin erosion, buckets, and top divergences.
         let decode_tok = |id: u32| tokenizer.decode(&[id], false).unwrap_or_default();
         let mut kl_sum = 0.0f64;
         let mut jsd_sum = 0.0f64;
-        let mut max_kl = 0.0f32;
+        let mut max_kl = 0.0f64;
         let mut agree = 0usize;
-        let mut kls: Vec<f32> = Vec::with_capacity(positions_scored);
+        let mut flip_count = 0usize;
+        let mut borderline_flip_count = 0usize;
+        let mut max_margin_erosion = f32::NEG_INFINITY;
+        let mut min_cand_margin = f32::INFINITY;
+        let mut kls: Vec<f64> = Vec::with_capacity(positions_scored);
+        let mut erosion_rows: Vec<MarginErosionEntry> = Vec::with_capacity(positions_scored);
 
         let all_positions: Vec<SeqKlPosition> = raw_stats
             .into_iter()
             .map(|st| {
-                kl_sum += st.kl as f64;
-                jsd_sum += st.jsd as f64;
+                kl_sum += st.kl;
+                jsd_sum += st.jsd;
                 if st.kl > max_kl {
                     max_kl = st.kl;
                 }
-                if st.teacher_top1_id == st.student_top1_id {
+                let flipped = st.ref_top1_id != st.cand_top1_id;
+                if flipped {
+                    flip_count += 1;
+                    if st.ref_margin < DEFAULT_BORDERLINE_MARGIN {
+                        borderline_flip_count += 1;
+                    }
+                } else {
                     agree += 1;
+                }
+                if st.margin_erosion > max_margin_erosion {
+                    max_margin_erosion = st.margin_erosion;
+                }
+                if st.cand_margin < min_cand_margin {
+                    min_cand_margin = st.cand_margin;
                 }
                 kls.push(st.kl);
                 let next_id = prompt_ids.get(st.pos + 1).copied();
-                let competing = st
-                    .competing
-                    .into_iter()
-                    .map(|(tid, tp, sp, ld)| CompetingToken {
-                        token_id: tid,
-                        token: decode_tok(tid),
-                        teacher_prob: tp,
-                        student_prob: sp,
-                        logit_diff: ld,
-                    })
-                    .collect();
+                let tok_str = decode_tok(prompt_ids[st.pos]);
+                let next_str = next_id.map(&decode_tok);
+                let ref_top1_str = decode_tok(st.ref_top1_id);
+                let cand_top1_str = decode_tok(st.cand_top1_id);
+                erosion_rows.push(MarginErosionEntry {
+                    pos: st.pos,
+                    token_str: tok_str.clone(),
+                    next_token_str: next_str.clone(),
+                    ref_top1_str,
+                    cand_top1_str,
+                    ref_margin: st.ref_margin,
+                    cand_margin: st.cand_margin,
+                    margin_erosion: st.margin_erosion,
+                    flipped,
+                    kl: st.kl,
+                });
+                let competing = decode_competing(st.competing, &decode_tok);
                 SeqKlPosition {
                     pos: st.pos,
                     token_id: prompt_ids[st.pos],
-                    token: decode_tok(prompt_ids[st.pos]),
+                    token: tok_str,
                     next_token_id: next_id,
-                    next_token: next_id.map(decode_tok),
+                    next_token: next_str,
                     kl: st.kl,
                     reverse_kl: st.reverse_kl,
                     jsd: st.jsd,
@@ -397,6 +479,9 @@ impl Session {
                     student_top1_prob: st.student_top1_prob,
                     teacher_prob_of_student_top1: st.teacher_prob_of_student_top1,
                     student_prob_of_teacher_top1: st.student_prob_of_teacher_top1,
+                    ref_margin: st.ref_margin,
+                    cand_margin: st.cand_margin,
+                    margin_erosion: st.margin_erosion,
                     competing,
                 }
             })
@@ -405,15 +490,29 @@ impl Session {
         kls.sort_by(|a, b| a.total_cmp(b));
         let p90_idx = ((positions_scored.saturating_sub(1)) as f64 * 0.90).round() as usize;
         let p90_kl = kls[p90_idx.min(kls.len() - 1)];
-        let mean_kl = (kl_sum / positions_scored as f64) as f32;
-        let mean_jsd = (jsd_sum / positions_scored as f64) as f32;
+        let mean_kl = kl_sum / positions_scored as f64;
+        let mean_jsd = jsd_sum / positions_scored as f64;
         let top1_agreement = agree as f32 / positions_scored as f32;
+        if !max_margin_erosion.is_finite() {
+            max_margin_erosion = 0.0;
+        }
+        if !min_cand_margin.is_finite() {
+            min_cand_margin = 0.0;
+        }
 
         let bucket_rows = build_buckets(&all_positions, buckets.max(1));
 
+        let top_k = top_k.max(1);
         let mut top_divergences = all_positions.clone();
         top_divergences.sort_by(|a, b| b.kl.total_cmp(&a.kl).then_with(|| a.pos.cmp(&b.pos)));
-        top_divergences.truncate(top_k.max(1));
+        top_divergences.truncate(top_k);
+
+        erosion_rows.sort_by(|a, b| {
+            b.margin_erosion
+                .total_cmp(&a.margin_erosion)
+                .then_with(|| a.pos.cmp(&b.pos))
+        });
+        erosion_rows.truncate(top_k);
 
         let top_token_diffs: Vec<TopTokenDiff> = top_divergences
             .iter()
@@ -445,6 +544,9 @@ impl Session {
                     ref_top1_prob: ref_prob,
                     cand_top1_str: cand_str,
                     cand_top1_prob: cand_prob,
+                    ref_margin: p.ref_margin,
+                    cand_margin: p.cand_margin,
+                    margin_erosion: p.margin_erosion,
                     transition,
                 }
             })
@@ -470,14 +572,20 @@ impl Session {
             teacher_side,
             ref_source: ref_state.ref_source,
             ref_cached,
+            ref_cache_tier,
             resume_layer,
             mean_kl,
             max_kl,
             p90_kl,
             mean_jsd,
             top1_agreement,
+            exact_top1_flip_count: flip_count,
+            borderline_flip_count,
+            max_margin_erosion,
+            min_cand_margin,
             buckets: bucket_rows,
             top_token_diffs,
+            worst_margin_erosions: erosion_rows,
             top_divergences,
             per_token,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -485,162 +593,9 @@ impl Session {
     }
 }
 
-struct RawPosStats {
-    pos: usize,
-    kl: f32,
-    reverse_kl: f32,
-    jsd: f32,
-    max_abs_logit_diff: f32,
-    teacher_top1_id: u32,
-    teacher_top1_prob: f32,
-    student_top1_id: u32,
-    student_top1_prob: f32,
-    teacher_prob_of_student_top1: f32,
-    student_prob_of_teacher_top1: f32,
-    competing: Vec<(u32, f32, f32, f32)>,
-}
+type AllHiddenOut = (Vec<Vec<f32>>, Option<Vec<Vec<f32>>>, usize);
 
-fn compute_pos_divergence(
-    pos: usize,
-    t_logits: &[f32],
-    s_logits: &[f32],
-    top_tokens: usize,
-) -> RawPosStats {
-    let vocab = t_logits.len().min(s_logits.len());
-    let (mut t_max, mut s_max) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let (mut t_top_id, mut s_top_id) = (0usize, 0usize);
-    let mut max_abs_diff = 0.0f32;
-    for i in 0..vocab {
-        let tl = t_logits[i] as f64;
-        let sl = s_logits[i] as f64;
-        if tl > t_max {
-            t_max = tl;
-            t_top_id = i;
-        }
-        if sl > s_max {
-            s_max = sl;
-            s_top_id = i;
-        }
-        let d = (t_logits[i] - s_logits[i]).abs();
-        if d > max_abs_diff {
-            max_abs_diff = d;
-        }
-    }
-
-    let mut t_sum = 0.0f64;
-    let mut s_sum = 0.0f64;
-    for i in 0..vocab {
-        t_sum += (t_logits[i] as f64 - t_max).exp();
-        s_sum += (s_logits[i] as f64 - s_max).exp();
-    }
-    let t_lse = t_max + t_sum.ln();
-    let s_lse = s_max + s_sum.ln();
-
-    let mut kl = 0.0f64;
-    let mut rev_kl = 0.0f64;
-    let mut jsd = 0.0f64;
-    // Track top `top_tokens` competing tokens by `max(p_t, p_s) * |log_p_t - log_p_s|`.
-    let mut top_comp: Vec<(f64, u32, f32, f32, f32)> = Vec::with_capacity(top_tokens + 1);
-    for i in 0..vocab {
-        let log_pt = t_logits[i] as f64 - t_lse;
-        let log_ps = s_logits[i] as f64 - s_lse;
-        let pt = log_pt.exp();
-        let ps = log_ps.exp();
-        if pt > 1e-30 {
-            kl += pt * (log_pt - log_ps);
-        }
-        if ps > 1e-30 {
-            rev_kl += ps * (log_ps - log_pt);
-        }
-        let m = 0.5 * (pt + ps);
-        if m > 1e-30 {
-            let log_m = m.ln();
-            if pt > 1e-30 {
-                jsd += 0.5 * pt * (log_pt - log_m);
-            }
-            if ps > 1e-30 {
-                jsd += 0.5 * ps * (log_ps - log_m);
-            }
-        }
-        let contrib = pt.max(ps) * (log_pt - log_ps).abs();
-        if top_comp.len() < top_tokens || contrib > top_comp.last().map_or(-1.0, |e| e.0) {
-            let idx = top_comp.partition_point(|e| e.0 >= contrib);
-            if idx < top_tokens {
-                top_comp.insert(
-                    idx,
-                    (
-                        contrib,
-                        i as u32,
-                        pt as f32,
-                        ps as f32,
-                        t_logits[i] - s_logits[i],
-                    ),
-                );
-                top_comp.truncate(top_tokens);
-            }
-        }
-    }
-
-    let t_top1_p = (t_logits[t_top_id] as f64 - t_lse).exp() as f32;
-    let s_top1_p = (s_logits[s_top_id] as f64 - s_lse).exp() as f32;
-    let t_p_of_s1 = (t_logits[s_top_id] as f64 - t_lse).exp() as f32;
-    let s_p_of_t1 = (s_logits[t_top_id] as f64 - s_lse).exp() as f32;
-
-    RawPosStats {
-        pos,
-        kl: kl.max(0.0) as f32,
-        reverse_kl: rev_kl.max(0.0) as f32,
-        jsd: jsd.max(0.0) as f32,
-        max_abs_logit_diff: max_abs_diff,
-        teacher_top1_id: t_top_id as u32,
-        teacher_top1_prob: t_top1_p,
-        student_top1_id: s_top_id as u32,
-        student_top1_prob: s_top1_p,
-        teacher_prob_of_student_top1: t_p_of_s1,
-        student_prob_of_teacher_top1: s_p_of_t1,
-        competing: top_comp
-            .into_iter()
-            .map(|(_, id, tp, sp, ld)| (id, tp, sp, ld))
-            .collect(),
-    }
-}
-
-fn build_buckets(positions: &[SeqKlPosition], num_buckets: usize) -> Vec<SeqKlBucket> {
-    let n = positions.len();
-    let nb = num_buckets.min(n).max(1);
-    let mut out = Vec::with_capacity(nb);
-    for b in 0..nb {
-        let lo = (b * n) / nb;
-        let hi = ((b + 1) * n) / nb;
-        if hi <= lo {
-            continue;
-        }
-        let slice = &positions[lo..hi];
-        let mut kl_sum = 0.0f64;
-        let mut jsd_sum = 0.0f64;
-        let mut max_kl = 0.0f32;
-        for p in slice {
-            kl_sum += p.kl as f64;
-            jsd_sum += p.jsd as f64;
-            if p.kl > max_kl {
-                max_kl = p.kl;
-            }
-        }
-        out.push(SeqKlBucket {
-            bucket: b,
-            start_pos: slice[0].pos,
-            end_pos: slice[slice.len() - 1].pos + 1,
-            count: slice.len(),
-            mean_kl: (kl_sum / slice.len() as f64) as f32,
-            max_kl,
-            mean_jsd: (jsd_sum / slice.len() as f64) as f32,
-        });
-    }
-    out
-}
-
-type AllHiddenOut = (Vec<Vec<f32>>, Option<Vec<Vec<f32>>>);
-
+#[allow(clippy::too_many_arguments)]
 fn forward_all_post_layer(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
@@ -649,21 +604,48 @@ fn forward_all_post_layer(
     resume: Option<(usize, &[Vec<f32>])>,
     capture_layer: Option<usize>,
     warm_cache: Option<(&super::PreparedCache, &str)>,
+    prefix_opt: Option<(&super::PreparedCache, &PreparedCacheKey, usize)>,
 ) -> Result<AllHiddenOut, LqlError> {
     let plan = runtime.plan();
     let last_layer = plan.layers.len().saturating_sub(1);
-    let mut kv = v3_continuation(runtime)?.build();
-    if let Some(embeds) = soft_prompt_embeds {
-        prefill_prepared_embeds(plan, ops, embeds, runtime.backend(), &mut *kv)
-            .map_err(|e| LqlError::exec("diff_seq_kl soft-prompt prefix prefill failed", e))?;
-    }
 
+    // Optional shared-prefix KV/conv reuse when we don't need positions `< max_prefix_len`.
+    let (mut kv, prefix_len): (Box<dyn larql_vindex::format::vindex3::opplan::exec::kv::KvState>, usize) =
+        if let Some((cache, wkey, max_prefix_len)) = prefix_opt.filter(|(_, _, mp)| {
+            *mp >= 4
+                && resume.is_none()
+                && capture_layer.is_none()
+                && soft_prompt_embeds.is_none()
+                && prefix_cache::plan_supports_prefix_cache(runtime)
+        }) {
+            let pkey = cache.prefix_key(wkey.clone());
+            let (state, plen) = prefix_cache::acquire_prefix_state(
+                runtime,
+                ops,
+                cache.prefix(),
+                &pkey,
+                None,
+                prompt_ids,
+                max_prefix_len,
+            )?;
+            cache.prefix().record_last_prompt(&pkey, prompt_ids);
+            (Box::new(state), plen)
+        } else {
+            let mut kv = v3_continuation(runtime)?.build();
+            if let Some(embeds) = soft_prompt_embeds {
+                prefill_prepared_embeds(plan, ops, embeds, runtime.backend(), &mut *kv)
+                    .map_err(|e| LqlError::exec("diff_seq_kl soft-prompt prefix prefill failed", e))?;
+            }
+            (kv, 0)
+        };
+
+    let run_ids = &prompt_ids[prefix_len..];
     let mut tap_req = BatchTapRequest::default();
     if let Some(cl) = capture_layer {
         tap_req.layer_inputs.insert(cl);
     }
     let mut tap_out = BatchTapOutput::default();
-    let want_warm = warm_cache.is_some() && resume.is_none() && capture_layer.is_some();
+    let want_warm = warm_cache.is_some() && resume.is_none() && capture_layer.is_some() && prefix_len == 0;
     let cap_l = capture_layer.unwrap_or(0);
     let mut emb_last: Option<Vec<f32>> = None;
     let mut post_attn: Vec<Option<Vec<f32>>> = vec![None; if want_warm { cap_l } else { 0 }];
@@ -709,7 +691,7 @@ fn forward_all_post_layer(
     prefill_prepared_hidden_resumed(
         plan,
         ops,
-        prompt_ids,
+        run_ids,
         runtime.backend(),
         &mut *kv,
         resume_pt,
@@ -720,7 +702,7 @@ fn forward_all_post_layer(
 
     let captured_rows = capture_layer.and_then(|cl| tap_out.layer_inputs.remove(&cl));
     if let (Some((cache, fp)), Some(cl), Some(rows)) = (warm_cache, capture_layer, &captured_rows) {
-        if resume.is_none() {
+        if resume.is_none() && prefix_len == 0 {
             cache.record_state_layer_tap(
                 fp,
                 prompt_ids,
@@ -731,7 +713,7 @@ fn forward_all_post_layer(
                 &post_attn,
                 &post_layer,
             );
-        } else {
+        } else if prefix_len == 0 {
             cache.put_state_layer(
                 fp,
                 prompt_ids.to_vec(),
@@ -749,14 +731,14 @@ fn forward_all_post_layer(
     let rows = final_rows.ok_or_else(|| {
         LqlError::Execution("diff_seq_kl: missing final-layer residual rows".into())
     })?;
-    if rows.len() != prompt_ids.len() {
+    if rows.len() != run_ids.len() {
         return Err(LqlError::Execution(format!(
             "diff_seq_kl: captured {} hidden rows for {} prompt tokens",
             rows.len(),
-            prompt_ids.len()
+            run_ids.len()
         )));
     }
-    Ok((rows, captured_rows))
+    Ok((rows, captured_rows, prefix_len))
 }
 
 fn resolve_bound(raw: isize, seq_len: usize, allow_end: bool) -> Result<usize, LqlError> {

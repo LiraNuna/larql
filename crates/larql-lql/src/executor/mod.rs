@@ -39,55 +39,7 @@ pub mod install_fault;
 
 pub(crate) use backend::{Backend, InstalledEdge, PatchRecording};
 
-/// The typed operations behind the VINDEX3 introspection and weight-edit statements, and what they return.
-///
-/// Each is a [`Session`] method the statement's executor calls and then formats, so another interface (the
-/// Python binding) gets the same values the statement prints or writes without building LQL text or reading
-/// console output: [`Session::tensors`] (`SHOW TENSORS`), [`Session::read_weight`] (`EXPORT WEIGHT`),
-/// [`Session::capture`] (`CAPTURE`), [`Session::tokenize`] and [`Session::decode`] (the encoders `INFER` and
-/// `CAPTURE` use), [`Session::predict`] and [`Session::generate`] (`INFER`), [`Session::stage_low_rank`]
-/// (`ADD LOW RANK`), [`Session::stage_weight_delta`] (`UPDATE WEIGHTS`), and [`Session::begin_patch`],
-/// [`Session::save_patch`], [`Session::apply_patch`], [`Session::remove_patch`] and [`Session::patches`]
-/// (`BEGIN`/`SAVE`/`APPLY`/`REMOVE PATCH`, `SHOW PATCHES`). They run under the session's binding but not
-/// through [`Session::execute`], so the capability profile, which judges statements, does not apply to them.
-pub mod operations {
-    pub use super::patch_statements::{
-        AppliedPatch, PatchSummary, PatchesReport, RemovedPatch, SavedPatch,
-    };
-    pub use super::vindex3::{
-        npy_file_bytes, operand_bits_from_values, operand_origin, AttnPositionDiff, AuditProbeSpec,
-        AuditTraceSpec, AuditTraceSummary, BlendComponent, CaptureGeometry, CaptureSpec, Captured,
-        CausalGranularity, CausalSweepReport, CausalSweepUnit, CompetingToken, DiffAttnHeadReport,
-        DiffAttnReport, DiffLogitDiffReport, DiffSeqKlReport, DiscardedWeightEdits,
-        DlaChannelDelta, DlaChannelRow, DlaColumnDelta, DlaColumnRow, DlaDiffReport, DlaHeadDelta,
-        DlaHeadRow, DlaLayerDelta, DlaLayerRow, DlaReport, EditedElement, FfnColumnSnrEntry,
-        Generated, GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken,
-        HeadMaskEntry, HeadMaskProbe, HeadSnrEntry, LogitDiffReport, MarginFlipEvent,
-        MultiDiffLogitDiffEntry, MultiDiffLogitDiffReport, MultiLogitDiffEntry,
-        MultiLogitDiffReport, NpyDescr, NullspaceModuleStat, NullspaceProjectOptions,
-        NullspaceProjectReport, NullspaceSpaceStat, NullspaceTokenWeightRule, NullspaceTraceSpec,
-        OperandValues, OverlayTargetSpec, Prediction, Predictions, ProfileNullspaceSnrOptions,
-        ProfileNullspaceSnrReport, ProjectOutSummary, SeqKlBucket,
-        SeqKlPosition, SeqKlTeacher, SnrGroupResult, SoftPromptSummary, SolveHeadDeltaOptions,
-        SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
-        SolvedColumnDeltaStat, SolvedHeadDeltaStat, SolvedProbeOutcome, SolvedProtectedSummary,
-        SolvedTargetSummary, StagedLowRank, StagedWeightDelta, SuggestHeadMaskReport,
-        SuperpositionAuditReport, SuperpositionProbeRow, TopTokenDiff, WeightRead,
-    };
-    pub use crate::ast::{
-        CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,
-    };
-    pub use larql_vindex::format::vindex3::export_delta::{
-        ApplyDeltaReport, SparseDeltaExportReport,
-    };
-    pub use larql_vindex::format::vindex3::knowledge::{
-        HeadInterference, OrthogonalGranularity, OverlayInterferenceReport, OverlayMutationResult,
-        TensorInterference,
-    };
-    pub use larql_vindex::format::vindex3::stored_tensor::{BareName, TensorListing};
-    pub use larql_vindex::format::vindex3::weight_patch::structured::OperandBits;
-    pub use larql_vindex::format::vindex3::weight_patch::LowRankColumnsOp;
-}
+pub mod operations;
 
 /// Session state for the REPL / batch executor.
 pub struct Session {
@@ -155,6 +107,8 @@ pub struct Session {
     pub(crate) representation_source: RepresentationSource,
     /// Optional persistent on-disk Base cache directory (`--base-cache <DIR>`) for VINDEX3 runs.
     pub(crate) base_cache_dir: Option<PathBuf>,
+    /// Optional persistent on-disk Reference-overlay cache directory (`--ref-cache <DIR>`).
+    pub(crate) ref_cache_dir: Option<PathBuf>,
 }
 
 /// Where a VINDEX3 execution representation may come from, as the session's binding policy.
@@ -193,21 +147,39 @@ impl Session {
             model_resolver: None,
             representation_source: DEFAULT_REPRESENTATION_SOURCE,
             base_cache_dir: None,
+            ref_cache_dir: None,
         }
     }
 
     /// Configure an optional on-disk Base cache directory (`--base-cache <DIR>`) that persists
-    /// immutable Base hidden states, Base DLA reports, and frozen-prefix layer checkpoints across
-    /// CLI invocations (keyed by container `index.json` digest + representation source).
+    /// immutable Base hidden states, Base DLA reports, frozen-prefix layer checkpoints, and
+    /// `diff_seq_kl` / `diff_rollout` reference artifacts across CLI invocations.
     pub fn set_base_cache_dir(&mut self, dir: Option<PathBuf>) {
-        self.base_cache_dir = dir.clone();
+        self.base_cache_dir = dir;
+        self.sync_disk_cache();
+    }
+
+    /// Configure an optional on-disk Reference-overlay cache directory (`--ref-cache <DIR>`) keyed
+    /// by `(vindex_fingerprint, overlay_sha256)`. When omitted, Reference entries reuse
+    /// `base_cache_dir` if configured.
+    pub fn set_ref_cache_dir(&mut self, dir: Option<PathBuf>) {
+        self.ref_cache_dir = dir;
+        self.sync_disk_cache();
+    }
+
+    fn sync_disk_cache(&self) {
         if let Backend::Vindex3 {
             path,
             prepared_cache,
             ..
         } = &self.backend
         {
-            prepared_cache.configure_disk_cache(dir, path, self.representation_source);
+            prepared_cache.configure_disk_cache(
+                self.base_cache_dir.clone(),
+                self.ref_cache_dir.clone(),
+                path,
+                self.representation_source,
+            );
         }
     }
 
@@ -272,6 +244,7 @@ impl Session {
             model_resolver: _,
             representation_source: _,
             base_cache_dir: _,
+            ref_cache_dir: _,
             // Reset: everything the previous binding's statements built.
             patch_recording,
             auto_patch,

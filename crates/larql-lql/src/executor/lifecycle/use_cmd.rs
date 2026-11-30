@@ -219,8 +219,13 @@ impl Session {
         }
         let bos_token = larql_inference::vindex3::declared_prompt_bos(&path);
         let prepared_cache = crate::executor::vindex3::PreparedCache::default();
-        if self.base_cache_dir.is_some() {
-            prepared_cache.configure_disk_cache(self.base_cache_dir.clone(), &path, source);
+        if self.base_cache_dir.is_some() || self.ref_cache_dir.is_some() {
+            prepared_cache.configure_disk_cache(
+                self.base_cache_dir.clone(),
+                self.ref_cache_dir.clone(),
+                &path,
+                source,
+            );
         }
         self.backend = Backend::Vindex3 {
             path,

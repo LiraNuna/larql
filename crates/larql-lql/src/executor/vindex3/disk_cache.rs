@@ -24,6 +24,7 @@ use super::SoftPromptState;
 
 const HIDDEN_MAGIC: &[u8; 8] = b"LQHB0001";
 const LAYER_MAGIC: &[u8; 8] = b"LQLC0001";
+const SEQKL_NORM_MAGIC: &[u8; 8] = b"SQNM0001";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -69,13 +70,15 @@ struct DiskDlaEntryRef<'a> {
 }
 
 pub(crate) struct DiskBaseCache {
-    dir: PathBuf,
+    base_dir: Option<PathBuf>,
+    ref_dir: Option<PathBuf>,
     fingerprint: String,
 }
 
 impl DiskBaseCache {
     pub(crate) fn new(
-        dir: PathBuf,
+        base_dir: Option<PathBuf>,
+        ref_dir: Option<PathBuf>,
         container_path: &Path,
         rep_source: RepresentationSource,
     ) -> Self {
@@ -95,28 +98,45 @@ impl DiskBaseCache {
         h.update(rep_tag.as_bytes());
         let digest = h.finalize();
         let fingerprint = hex_prefix(&digest, 12);
-        Self { dir, fingerprint }
+        Self {
+            base_dir,
+            ref_dir,
+            fingerprint,
+        }
+    }
+
+    pub(crate) fn dir_for_state(&self, state_fp: &str) -> Option<&Path> {
+        if state_fp.is_empty() {
+            self.base_dir.as_deref().or(self.ref_dir.as_deref())
+        } else {
+            self.ref_dir.as_deref().or(self.base_dir.as_deref())
+        }
     }
 
     pub(crate) fn get_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
-        let path = self.hidden_path(state_fp, prompt_ids);
+        let path = self.hidden_path(state_fp, prompt_ids)?;
         let bytes = fs::read(&path).ok()?;
         decode_hidden(&bytes)
     }
 
     pub(crate) fn put_hidden(&self, state_fp: &str, prompt_ids: &[u32], hidden: &[f32]) {
-        let path = self.hidden_path(state_fp, prompt_ids);
+        let Some(dir) = self.dir_for_state(state_fp) else {
+            return;
+        };
+        let Some(path) = self.hidden_path(state_fp, prompt_ids) else {
+            return;
+        };
         let mut buf = Vec::with_capacity(8 + 4 + hidden.len() * 4);
         buf.extend_from_slice(HIDDEN_MAGIC);
         buf.extend_from_slice(&(hidden.len() as u32).to_le_bytes());
         for &v in hidden {
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        let _ = write_atomic(&self.dir, &path, &buf);
+        let _ = write_atomic(dir, &path, &buf);
     }
 
     pub(crate) fn get_dla(&self, state_fp: &str, key: &BaseDlaCacheKey) -> Option<DlaReport> {
-        let path = self.dla_path(state_fp, key);
+        let path = self.dla_path(state_fp, key)?;
         let raw = fs::read_to_string(&path).ok()?;
         if let Ok(mut entry) = serde_json::from_str::<DiskDlaEntry>(&raw) {
             if !entry.head_vecs.is_empty() {
@@ -138,7 +158,12 @@ impl DiskBaseCache {
     }
 
     pub(crate) fn put_dla(&self, state_fp: &str, key: &BaseDlaCacheKey, report: &DlaReport) {
-        let path = self.dla_path(state_fp, key);
+        let Some(dir) = self.dir_for_state(state_fp) else {
+            return;
+        };
+        let Some(path) = self.dla_path(state_fp, key) else {
+            return;
+        };
         let head_vecs: Vec<(usize, usize, Vec<f32>, Vec<f32>)> = report
             .top_heads
             .iter()
@@ -147,7 +172,7 @@ impl DiskBaseCache {
             .collect();
         let entry = DiskDlaEntryRef { report, head_vecs };
         if let Ok(bytes) = serde_json::to_vec(&entry) {
-            let _ = write_atomic(&self.dir, &path, &bytes);
+            let _ = write_atomic(dir, &path, &bytes);
         }
     }
 
@@ -157,7 +182,7 @@ impl DiskBaseCache {
         prompt_ids: &[u32],
         layer: usize,
     ) -> Option<BaseLayerCheckpoint> {
-        let path = self.layer_path(state_fp, prompt_ids, layer);
+        let path = self.layer_path(state_fp, prompt_ids, layer)?;
         let bytes = fs::read(&path).ok()?;
         decode_layer_checkpoint(&bytes)
     }
@@ -171,6 +196,7 @@ impl DiskBaseCache {
         if max_layer == 0 {
             return None;
         }
+        let dir = self.dir_for_state(state_fp)?;
         let prefix = format!(
             "layer_{}{}_{}_L",
             self.fingerprint,
@@ -178,7 +204,7 @@ impl DiskBaseCache {
             prompt_hash(prompt_ids)
         );
         let mut best: Option<(usize, PathBuf)> = None;
-        let entries = fs::read_dir(&self.dir).ok()?;
+        let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let fname = entry.file_name();
             let Some(name) = fname.to_str() else { continue };
@@ -211,37 +237,89 @@ impl DiskBaseCache {
         if layer == 0 {
             return;
         }
-        let path = self.layer_path(state_fp, prompt_ids, layer);
+        let Some(dir) = self.dir_for_state(state_fp) else {
+            return;
+        };
+        let Some(path) = self.layer_path(state_fp, prompt_ids, layer) else {
+            return;
+        };
         let buf = encode_layer_checkpoint(ckpt);
-        let _ = write_atomic(&self.dir, &path, &buf);
+        let _ = write_atomic(dir, &path, &buf);
     }
 
-    fn hidden_path(&self, state_fp: &str, prompt_ids: &[u32]) -> PathBuf {
-        self.dir.join(format!(
+    pub(crate) fn get_seq_kl_normed(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        s_pos: usize,
+        e_pos: usize,
+    ) -> Option<Vec<Vec<f32>>> {
+        let path = self.seq_kl_normed_path(state_fp, prompt_ids, s_pos, e_pos)?;
+        let bytes = fs::read(&path).ok()?;
+        decode_rows_matrix(&bytes, SEQKL_NORM_MAGIC)
+    }
+
+    pub(crate) fn put_seq_kl_normed(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        s_pos: usize,
+        e_pos: usize,
+        rows: &[Vec<f32>],
+    ) {
+        let Some(dir) = self.dir_for_state(state_fp) else {
+            return;
+        };
+        let Some(path) = self.seq_kl_normed_path(state_fp, prompt_ids, s_pos, e_pos) else {
+            return;
+        };
+        let buf = encode_rows_matrix(rows, SEQKL_NORM_MAGIC);
+        let _ = write_atomic(dir, &path, &buf);
+    }
+
+    fn hidden_path(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<PathBuf> {
+        Some(self.dir_for_state(state_fp)?.join(format!(
             "hidden_{}{}_{}.bin",
             self.fingerprint,
             state_suffix(state_fp),
             prompt_hash(prompt_ids)
-        ))
+        )))
     }
 
-    fn dla_path(&self, state_fp: &str, key: &BaseDlaCacheKey) -> PathBuf {
-        self.dir.join(format!(
+    fn dla_path(&self, state_fp: &str, key: &BaseDlaCacheKey) -> Option<PathBuf> {
+        Some(self.dir_for_state(state_fp)?.join(format!(
             "dla_{}{}_{}.json",
             self.fingerprint,
             state_suffix(state_fp),
             dla_key_hash(key)
-        ))
+        )))
     }
 
-    fn layer_path(&self, state_fp: &str, prompt_ids: &[u32], layer: usize) -> PathBuf {
-        self.dir.join(format!(
+    fn layer_path(&self, state_fp: &str, prompt_ids: &[u32], layer: usize) -> Option<PathBuf> {
+        Some(self.dir_for_state(state_fp)?.join(format!(
             "layer_{}{}_{}_L{}.bin",
             self.fingerprint,
             state_suffix(state_fp),
             prompt_hash(prompt_ids),
             layer
-        ))
+        )))
+    }
+
+    fn seq_kl_normed_path(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        s_pos: usize,
+        e_pos: usize,
+    ) -> Option<PathBuf> {
+        Some(self.dir_for_state(state_fp)?.join(format!(
+            "seqkl_norm_{}{}_{}_{}_{}.bin",
+            self.fingerprint,
+            state_suffix(state_fp),
+            prompt_hash(prompt_ids),
+            s_pos,
+            e_pos
+        )))
     }
 }
 
@@ -401,4 +479,36 @@ fn take_rows(iter: &mut impl Iterator<Item = f32>, n: usize, hidden: usize) -> V
         out.push(iter.by_ref().take(hidden).collect());
     }
     out
+}
+
+fn encode_rows_matrix(rows: &[Vec<f32>], magic: &[u8; 8]) -> Vec<u8> {
+    let nrows = rows.len();
+    let cols = rows.first().map_or(0, Vec::len);
+    let mut buf = Vec::with_capacity(16 + nrows * cols * 4);
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(&(nrows as u32).to_le_bytes());
+    buf.extend_from_slice(&(cols as u32).to_le_bytes());
+    for row in rows {
+        for &v in row {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn decode_rows_matrix(bytes: &[u8], magic: &[u8; 8]) -> Option<Vec<Vec<f32>>> {
+    if bytes.len() < 16 || &bytes[..8] != magic {
+        return None;
+    }
+    let nrows = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let cols = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let expected = nrows.checked_mul(cols)?.checked_mul(4)?;
+    let payload = &bytes[16..];
+    if payload.len() != expected {
+        return None;
+    }
+    let mut iter = payload
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    Some(take_rows(&mut iter, nrows, cols))
 }

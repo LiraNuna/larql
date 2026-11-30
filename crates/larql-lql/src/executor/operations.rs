@@ -1,0 +1,42 @@
+//! The typed operations behind the VINDEX3 introspection and weight-edit statements, and what they return.
+//!
+//! Each is a [`super::Session`] method the statement's executor calls and then formats, so other
+//! interfaces (CLI batch runner, Python bindings) get the same structured values without building
+//! LQL text or parsing console output.
+
+pub use super::patch_statements::{
+    AppliedPatch, PatchSummary, PatchesReport, RemovedPatch, SavedPatch,
+};
+pub use super::vindex3::{
+    npy_file_bytes, operand_bits_from_values, operand_origin, AttnPositionDiff, AuditProbeSpec,
+    AuditTraceSpec, AuditTraceSummary, BlendComponent, CaptureGeometry, CaptureSpec, Captured,
+    CausalGranularity, CausalSweepReport, CausalSweepUnit, CompetingToken, DiffAttnHeadReport,
+    DiffAttnReport, DiffLogitDiffReport, DiffSeqKlReport, DiscardedWeightEdits, DlaChannelDelta,
+    DlaChannelRow, DlaColumnDelta, DlaColumnRow, DlaDiffReport, DlaHeadDelta, DlaHeadRow,
+    DlaLayerDelta, DlaLayerRow, DlaReport, EditedElement, FfnColumnSnrEntry, Generated,
+    GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken, HeadMaskEntry,
+    HeadMaskProbe, HeadSnrEntry, LogitDiffReport, MarginErosionEntry, MarginFlipEvent,
+    MultiDiffLogitDiffEntry, MultiDiffLogitDiffReport, MultiLogitDiffEntry, MultiLogitDiffReport,
+    NpyDescr, NullspaceModuleStat, NullspaceProjectOptions, NullspaceProjectReport,
+    NullspaceSpaceStat, NullspaceTokenWeightRule, NullspaceTraceSpec, OperandValues,
+    OverlayTargetSpec, Prediction, Predictions, ProfileNullspaceSnrOptions,
+    ProfileNullspaceSnrReport, ProjectOutSummary, SeqKlBucket, SeqKlPosition, SeqKlTeacher,
+    SnrGroupResult, SoftPromptSummary, SolveHeadDeltaOptions, SolveHeadDeltaReport,
+    SolveProtectedConstraint, SolveTargetConstraint, SolvedColumnDeltaStat, SolvedHeadDeltaStat,
+    SolvedProbeOutcome, SolvedProtectedSummary, SolvedTargetSummary, StagedLowRank,
+    StagedWeightDelta, SuggestHeadMaskReport, SuperpositionAuditReport, SuperpositionProbeRow,
+    TopTokenDiff, WeightRead,
+};
+pub use crate::ast::{
+    CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,
+};
+pub use larql_vindex::format::vindex3::export_delta::{
+    ApplyDeltaReport, SparseDeltaExportReport,
+};
+pub use larql_vindex::format::vindex3::knowledge::{
+    HeadInterference, OrthogonalGranularity, OverlayInterferenceReport, OverlayMutationResult,
+    TensorInterference,
+};
+pub use larql_vindex::format::vindex3::stored_tensor::{BareName, TensorListing};
+pub use larql_vindex::format::vindex3::weight_patch::structured::OperandBits;
+pub use larql_vindex::format::vindex3::weight_patch::LowRankColumnsOp;

@@ -1395,7 +1395,7 @@ fn diff_seq_kl_profiles_full_sequence_kl_with_batched_lm_head_and_resume() {
         shifted.mean_kl
     );
     assert!(shifted.max_kl >= shifted.mean_kl);
-    assert!(shifted.mean_jsd > 0.0 && shifted.mean_jsd <= std::f32::consts::LN_2 + 1e-5);
+    assert!(shifted.mean_jsd > 0.0 && shifted.mean_jsd <= std::f64::consts::LN_2 + 1e-5);
     assert_eq!(shifted.top_divergences.len(), 3);
     assert_eq!(shifted.top_token_diffs.len(), 3);
     assert_eq!(

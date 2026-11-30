@@ -23,6 +23,7 @@ mod capture;
 mod causal_sweep;
 mod diff_attn;
 mod diff_seq_kl;
+mod diff_seq_kl_math;
 mod disk_cache;
 mod dla;
 mod dla_diff;
@@ -45,6 +46,7 @@ mod overlay;
 mod overlay_merge_ops;
 mod overlay_ops;
 mod overrides;
+mod overrides_util;
 mod patch_unit;
 mod prefix_cache;
 mod project_out;
@@ -65,6 +67,7 @@ pub use diff_attn::{AttnPositionDiff, DiffAttnHeadReport, DiffAttnReport};
 pub use diff_seq_kl::{
     CompetingToken, DiffSeqKlReport, SeqKlBucket, SeqKlPosition, SeqKlTeacher, TopTokenDiff,
 };
+pub use diff_seq_kl_math::MarginErosionEntry;
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
 pub use generate::{GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken};

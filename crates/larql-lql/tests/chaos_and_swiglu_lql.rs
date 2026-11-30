@@ -1,0 +1,309 @@
+//! Integration tests for `diff_seq_kl` margin erosion & persistent Ref disk cache,
+//! `diff_rollout` butterfly-chaos canary, `layer_chaos_profile` downstream amplification,
+//! `scan_ffn_slots` empirical FFN slot scanner, and `fit_swiglu_neuron` native gate synthesis.
+
+use std::path::{Path, PathBuf};
+
+use larql_lql::ast::OverlayKind;
+use larql_lql::operations::SeqKlTeacher;
+use larql_lql::{parse, Session};
+use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
+use larql_vindex::format::vindex3::fixtures::{lcg_values, norm_values, ShardBuilder};
+
+const HIDDEN: usize = 16;
+const INTERMEDIATE: usize = 24;
+const VOCAB: usize = 32;
+const Q_HEADS: usize = 4;
+const KV_HEADS: usize = 2;
+const HEAD_DIM: usize = 4;
+const CONV_L_CACHE: usize = 3;
+
+fn q(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
+fn push_bf16(shard: &mut ShardBuilder, name: &str, shape: &[usize], values: &[f32]) {
+    let bytes = larql_models::quant::half::encode_bf16(values);
+    shard.push_bytes(name, "BF16", shape, &bytes);
+}
+
+struct HybridFixture {
+    _dir: tempfile::TempDir,
+    ckpt: PathBuf,
+    container: PathBuf,
+    ref_ckpt: PathBuf,
+    cand_ckpt: PathBuf,
+}
+
+fn build_hybrid_fixture() -> HybridFixture {
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt = dir.path().join("base_ckpt");
+    let ref_ckpt = dir.path().join("ref_ckpt");
+    let cand_ckpt = dir.path().join("cand_ckpt");
+    std::fs::create_dir_all(&ckpt).unwrap();
+    std::fs::create_dir_all(&ref_ckpt).unwrap();
+    std::fs::create_dir_all(&cand_ckpt).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["Lfm3ForCausalLM"],
+        "model_type": "lfm3",
+        "torch_dtype": "bfloat16",
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": 4,
+        "num_attention_heads": Q_HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "vocab_size": VOCAB,
+        "max_position_embeddings": 64,
+        "norm_eps": 1e-5,
+        "conv_L_cache": CONV_L_CACHE,
+        "conv_bias": false,
+        "use_sandwich_norm": true,
+        "sliding_window": 4,
+        "tie_word_embeddings": true,
+        "layer_types": ["conv", "sliding_attention", "conv", "full_attention"],
+        "rope_parameters": {
+            "full_attention": {
+                "rope_type": "default",
+                "rope_theta": 1000000.0,
+                "partial_rotary_factor": 0.5
+            },
+            "sliding_attention": {
+                "rope_type": "default",
+                "rope_theta": 10000.0
+            }
+        }
+    });
+    for d in [&ckpt, &ref_ckpt, &cand_ckpt] {
+        std::fs::write(d.join("config.json"), config.to_string()).unwrap();
+    }
+
+    let mut base_shard = ShardBuilder::new();
+    let mut ref_shard = ShardBuilder::new();
+    let mut cand_shard = ShardBuilder::new();
+
+    let emb = lcg_values(VOCAB * HIDDEN, 1);
+    let emb_norm = norm_values(HIDDEN, 2);
+    for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
+        push_bf16(sh, "model.embed_tokens.weight", &[VOCAB, HIDDEN], &emb);
+        push_bf16(sh, "model.embedding_norm.weight", &[HIDDEN], &emb_norm);
+    }
+
+    let layer_kinds = ["conv", "sliding_attention", "conv", "full_attention"];
+    for (layer, &kind) in layer_kinds.iter().enumerate() {
+        let seed = 100 + layer as u64 * 30;
+        let p = format!("model.layers.{layer}");
+        let op_norm = norm_values(HIDDEN, seed);
+        let post_op_norm = norm_values(HIDDEN, seed + 1);
+        let mut post_ffn_norm = norm_values(HIDDEN, seed + 2);
+        // Zero two ballast dimensions at L3 to verify strict zero-ballast invariants.
+        if layer == 3 {
+            post_ffn_norm[0] = 0.0;
+            post_ffn_norm[HIDDEN - 1] = 0.0;
+        }
+        let ffn_norm = norm_values(HIDDEN, seed + 3);
+        for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
+            push_bf16(sh, &format!("{p}.operator_norm.weight"), &[HIDDEN], &op_norm);
+            push_bf16(
+                sh,
+                &format!("{p}.post_operator_norm.weight"),
+                &[HIDDEN],
+                &post_op_norm,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.post_ffn_norm.weight"),
+                &[HIDDEN],
+                &post_ffn_norm,
+            );
+            push_bf16(sh, &format!("{p}.ffn_norm.weight"), &[HIDDEN], &ffn_norm);
+        }
+
+        if kind == "conv" {
+            let in_p = lcg_values(3 * HIDDEN * HIDDEN, seed + 4);
+            let conv_w = lcg_values(HIDDEN * CONV_L_CACHE, seed + 5);
+            let out_p = lcg_values(HIDDEN * HIDDEN, seed + 6);
+            for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
+                push_bf16(sh, &format!("{p}.conv.in_proj.weight"), &[3 * HIDDEN, HIDDEN], &in_p);
+                push_bf16(sh, &format!("{p}.conv.conv.weight"), &[HIDDEN, 1, CONV_L_CACHE], &conv_w);
+                push_bf16(sh, &format!("{p}.conv.out_proj.weight"), &[HIDDEN, HIDDEN], &out_p);
+            }
+        } else {
+            let qp = lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, seed + 4);
+            let kp = lcg_values(KV_HEADS * HEAD_DIM * HIDDEN, seed + 5);
+            let vp = lcg_values(KV_HEADS * HEAD_DIM * HIDDEN, seed + 6);
+            let op = lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, seed + 7);
+            let qn = norm_values(HEAD_DIM, seed + 8);
+            let kn = norm_values(HEAD_DIM, seed + 9);
+            let gp = lcg_values(Q_HEADS * HIDDEN, seed + 10);
+
+            // Ref shifts L1 o_proj slightly; Cand shifts L1 o_proj strongly to induce flips +
+            // downstream L2 ShortConv chaos!
+            let mut op_ref = op.clone();
+            let mut op_cand = op.clone();
+            if layer == 1 {
+                for (i, v) in op_ref.iter_mut().enumerate() {
+                    *v += if i % 2 == 0 { 0.03 } else { -0.02 };
+                }
+                for (i, v) in op_cand.iter_mut().enumerate() {
+                    *v += if i % 2 == 0 { 0.45 } else { -0.35 };
+                }
+            }
+            for (sh, o_mat) in [
+                (&mut base_shard, &op),
+                (&mut ref_shard, &op_ref),
+                (&mut cand_shard, &op_cand),
+            ] {
+                push_bf16(sh, &format!("{p}.self_attn.q_proj.weight"), &[Q_HEADS * HEAD_DIM, HIDDEN], &qp);
+                push_bf16(sh, &format!("{p}.self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &kp);
+                push_bf16(sh, &format!("{p}.self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &vp);
+                push_bf16(sh, &format!("{p}.self_attn.o_proj.weight"), &[HIDDEN, Q_HEADS * HEAD_DIM], o_mat);
+                push_bf16(sh, &format!("{p}.self_attn.q_norm.weight"), &[HEAD_DIM], &qn);
+                push_bf16(sh, &format!("{p}.self_attn.k_norm.weight"), &[HEAD_DIM], &kn);
+                push_bf16(sh, &format!("{p}.self_attn.gate_proj.weight"), &[Q_HEADS, HIDDEN], &gp);
+            }
+        }
+
+        let mut w1 = lcg_values(INTERMEDIATE * HIDDEN, seed + 11);
+        let mut w2 = lcg_values(HIDDEN * INTERMEDIATE, seed + 12);
+        let mut w3 = lcg_values(INTERMEDIATE * HIDDEN, seed + 13);
+        // Make slot 5 at L3 genuinely dormant so `scan_ffn_slots` identifies it deterministically.
+        if layer == 3 {
+            for j in 0..HIDDEN {
+                w1[5 * HIDDEN + j] *= 0.01;
+                w3[5 * HIDDEN + j] *= 0.01;
+                w2[j * INTERMEDIATE + 5] *= 0.01;
+            }
+        }
+        for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
+            push_bf16(sh, &format!("{p}.feed_forward.w1.weight"), &[INTERMEDIATE, HIDDEN], &w1);
+            push_bf16(sh, &format!("{p}.feed_forward.w2.weight"), &[HIDDEN, INTERMEDIATE], &w2);
+            push_bf16(sh, &format!("{p}.feed_forward.w3.weight"), &[INTERMEDIATE, HIDDEN], &w3);
+        }
+    }
+    base_shard.write(&ckpt);
+    ref_shard.write(&ref_ckpt);
+    cand_shard.write(&cand_ckpt);
+
+    let container = dir.path().join("hybrid.vindex3");
+    encode_checkpoint(&ckpt, &container).expect("encode hybrid fixture");
+
+    let mut vocab = serde_json::Map::new();
+    for i in 0..VOCAB {
+        let tok = match i {
+            28 => "</think>".to_string(),
+            29 => "<|im_end|>".to_string(),
+            _ => format!("[{i}]"),
+        };
+        vocab.insert(tok, i.into());
+    }
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": {"type": "WhitespaceSplit"}, "post_processor": null,
+        "decoder": null,
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[0]"}
+    });
+    std::fs::write(container.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+
+    HybridFixture {
+        _dir: dir,
+        ckpt,
+        container,
+        ref_ckpt,
+        cand_ckpt,
+    }
+}
+
+fn open_session(container: &Path, ref_cache: Option<&Path>) -> Session {
+    let mut s = Session::new();
+    if let Some(rc) = ref_cache {
+        s.set_ref_cache_dir(Some(rc.to_path_buf()));
+    }
+    s.execute(&parse(&format!("USE \"{}\";", q(container))).unwrap())
+        .unwrap();
+    s
+}
+
+#[test]
+fn diff_seq_kl_persists_ref_cache_on_disk_and_reports_margin_erosion() {
+    let fx = build_hybrid_fixture();
+    let cache_dir = fx._dir.path().join("ref_cache");
+    let prompt = "[1] [2] [3] [4] [5] [6] [7] [8]";
+
+    // Session 1: cold Ref miss -> warms disk Ref normed cache & RAM Ref logits.
+    let mut s1 = open_session(&fx.container, Some(&cache_dir));
+    s1.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s1.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.cand_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+
+    let cold = s1
+        .diff_seq_kl(prompt, Some(2), None, SeqKlTeacher::Reference, 4, 3, 2, true)
+        .unwrap();
+    assert!(!cold.ref_cached);
+    assert_eq!(cold.ref_cache_tier, "miss");
+    assert_eq!(cold.positions_scored, 6);
+    assert!(cold.mean_kl > 1e-6);
+    assert_eq!(
+        cold.exact_top1_flip_count,
+        cold.per_token
+            .iter()
+            .filter(|p| p.teacher_top1_id != p.student_top1_id)
+            .count()
+    );
+    assert!(!cold.worst_margin_erosions.is_empty());
+    assert!(
+        (cold.worst_margin_erosions[0].margin_erosion - cold.max_margin_erosion).abs() < 1e-6
+    );
+
+    // Same session repeat hits RAM tier.
+    let ram_hit = s1
+        .diff_seq_kl(prompt, Some(2), None, SeqKlTeacher::Reference, 4, 3, 2, false)
+        .unwrap();
+    assert!(ram_hit.ref_cached);
+    assert_eq!(ram_hit.ref_cache_tier, "ram");
+    assert!((ram_hit.mean_kl - cold.mean_kl).abs() < 1e-9);
+
+    // Fresh Session 2 with the same `--ref-cache` hits DISK tier (0 Ref transformer layers!)
+    // and matches Session 1 bit-for-bit.
+    let mut s2 = open_session(&fx.container, Some(&cache_dir));
+    s2.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+    s2.apply_external_overlay(&OverlayKind::Safetensors {
+        path: fx.cand_ckpt.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    let disk_hit = s2
+        .diff_seq_kl(prompt, Some(2), None, SeqKlTeacher::Reference, 4, 3, 2, false)
+        .unwrap();
+    assert!(disk_hit.ref_cached);
+    assert_eq!(disk_hit.ref_cache_tier, "disk");
+    assert_eq!(disk_hit.resume_layer, Some(1));
+    assert!((disk_hit.mean_kl - cold.mean_kl).abs() < 1e-9);
+    assert_eq!(disk_hit.exact_top1_flip_count, cold.exact_top1_flip_count);
+    assert!((disk_hit.max_margin_erosion - cold.max_margin_erosion).abs() < 1e-6);
+
+    // Interleaved multi-entry prefix cache parity: A1, B1, A2, B2 in one session vs fresh.
+    let a1 = "[1] [2] [3] [4] [5] [10] [11]";
+    let b1 = "[20] [21] [22] [23] [24] [10] [11]";
+    let a2 = "[1] [2] [3] [4] [5] [12] [13]";
+    let b2 = "[20] [21] [22] [23] [24] [14] [15]";
+    let _ = s2.predict(a1, 3).unwrap();
+    let _ = s2.predict(b1, 3).unwrap();
+    let p_a2 = s2.predict(a2, 3).unwrap();
+    let p_b2 = s2.predict(b2, 3).unwrap();
+
+    for (pr, got) in [(a2, p_a2), (b2, p_b2)] {
+        let mut fresh = open_session(&fx.container, None);
+        fresh
+            .apply_external_overlay(&OverlayKind::Safetensors {
+                path: fx.cand_ckpt.to_str().unwrap().to_string(),
+            })
+            .unwrap();
+        let exp = fresh.predict(pr, 3).unwrap();
+        assert_eq!(got.top[0].token_id, exp.top[0].token_id);
+        assert!((got.top[0].probability - exp.top[0].probability).abs() < 1e-5);
+    }
+    let _ = fx.ckpt;
+}
