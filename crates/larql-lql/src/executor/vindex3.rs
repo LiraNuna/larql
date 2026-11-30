@@ -67,6 +67,7 @@ pub use diff_seq_kl::{
 };
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
+pub use generate::{GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken};
 pub use export_weight::WeightRead;
 pub use head_mask::{HeadMaskEntry, HeadMaskProbe, SuggestHeadMaskReport};
 pub(crate) use live::{live_weight_lines, nothing_in_effect_line};

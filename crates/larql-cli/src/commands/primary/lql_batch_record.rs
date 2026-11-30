@@ -1,6 +1,8 @@
 //! JSONL probe record schema for `larql lql --prompts-jsonl`.
 
-use larql_lql::operations::{BlendComponent, OverlayTargetSpec, SeqKlTeacher};
+use larql_lql::operations::{
+    BlendComponent, GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, SeqKlTeacher,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -54,8 +56,12 @@ pub(super) struct ProbeRecord {
     pub(super) top_channels: Option<u32>,
     #[serde(default)]
     pub(super) top: Option<u32>,
-    #[serde(default)]
+    #[serde(default, alias = "max_new_tokens")]
     pub(super) max_tokens: Option<u32>,
+    #[serde(default)]
+    pub(super) prompts: Option<Vec<Value>>,
+    #[serde(default, alias = "stop")]
+    pub(super) stop_tokens: Option<Vec<Value>>,
     #[serde(default)]
     pub(super) targets: Option<Vec<OverlayTargetSpec>>,
     #[serde(default)]
@@ -176,4 +182,63 @@ pub(super) struct ProbeRecord {
     pub(super) name: Option<String>,
     #[serde(default, alias = "delta")]
     pub(super) delta_file: Option<String>,
+}
+
+pub(super) fn parse_greedy_prompts_and_stops(
+    rec: &ProbeRecord,
+) -> Result<(Vec<GreedyPromptSpec>, Vec<GreedyStopToken>), String> {
+    let specs: Vec<GreedyPromptSpec> = if let Some(ref arr) = rec.prompts {
+        arr.iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if let Some(s) = v.as_str() {
+                    Ok(GreedyPromptSpec {
+                        id: format!("p_{i}"),
+                        prompt: s.to_string(),
+                    })
+                } else if let Some(o) = v.as_object() {
+                    let p = o
+                        .get("prompt")
+                        .or_else(|| o.get("text"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("`prompts[{i}]` missing string `prompt`"))?;
+                    let id = o
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("p_{i}"));
+                    Ok(GreedyPromptSpec {
+                        id,
+                        prompt: p.to_string(),
+                    })
+                } else {
+                    Err(format!("`prompts[{i}]` must be string or {{id, prompt}}"))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else if let Some(ref p) = rec.prompt {
+        vec![GreedyPromptSpec {
+            id: rec.id.clone().unwrap_or_else(|| "p_0".into()),
+            prompt: p.clone(),
+        }]
+    } else {
+        return Err("`generate_greedy` requires `prompts` or `prompt`".to_string());
+    };
+    let stops: Vec<GreedyStopToken> = rec
+        .stop_tokens
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            if let Some(id) = v.as_u64() {
+                Ok(GreedyStopToken::Id(id as u32))
+            } else if let Some(s) = v.as_str() {
+                Ok(GreedyStopToken::Text(s.to_string()))
+            } else {
+                Err(format!("`stop_tokens[{i}]` must be integer ID or string"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((specs, stops))
 }

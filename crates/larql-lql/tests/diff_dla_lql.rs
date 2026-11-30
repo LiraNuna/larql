@@ -2123,6 +2123,41 @@ fn restore_ref_overlay_snapshots_and_cached_ref_diff_seq_kl_work_in_ram() {
     assert!(kl0.mean_kl < 1e-7);
 }
 
+#[test]
+fn generate_greedy_batches_short_rollouts_with_stop_tokens_in_ram() {
+    use larql_lql::operations::{GreedyPromptSpec, GreedyStopToken};
+
+    let (_dir, vindex) = build_lfm3_fixture();
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    let prompts = vec![
+        GreedyPromptSpec {
+            id: "p0".into(),
+            prompt: "alpha beta".into(),
+        },
+        GreedyPromptSpec {
+            id: "p1".into(),
+            prompt: "beta gamma".into(),
+        },
+    ];
+    let rep = sess.generate_greedy(&prompts, 4, &[]).unwrap();
+    assert_eq!(rep.items.len(), 2);
+    assert_eq!(rep.items[0].id, "p0");
+    assert_eq!(rep.items[0].generated_ids.len(), 4);
+    assert_eq!(rep.items[0].stopped_reason, "max_new_tokens");
+    assert_eq!(rep.total_tokens_generated, 8);
+
+    // Stopping on the first generated token ID must terminate immediately with 0 emitted tokens!
+    let first_id = rep.items[0].generated_ids[0];
+    let rep_stop = sess
+        .generate_greedy(&prompts[..1], 4, &[GreedyStopToken::Id(first_id)])
+        .unwrap();
+    assert_eq!(rep_stop.items[0].generated_ids.len(), 0);
+    assert_eq!(rep_stop.items[0].stopped_reason, "stop_token");
+}
+
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {

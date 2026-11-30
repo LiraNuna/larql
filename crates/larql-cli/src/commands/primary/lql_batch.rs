@@ -20,7 +20,7 @@ use super::lql_batch_parse::{
     parse_solve_ffn_columns, parse_solve_heads, parse_solve_protected, parse_solve_targets,
     parse_target, parse_token_weight_rules,
 };
-use super::lql_batch_record::ProbeRecord;
+use super::lql_batch_record::{parse_greedy_prompts_and_stops, ProbeRecord};
 
 pub fn run_prompts_jsonl(
     session: &mut Session,
@@ -732,6 +732,14 @@ fn exec_probe(
                 "verified": report.verified,
                 "elapsed_ms": t0.elapsed().as_secs_f64() * 1000.0,
             }))
+        }
+        "generate_greedy" => {
+            let (specs, stops) = parse_greedy_prompts_and_stops(rec)?;
+            let max_new = rec.max_tokens.unwrap_or(16) as usize;
+            let rep = session
+                .generate_greedy(&specs, max_new, &stops)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&rep).map_err(|e| e.to_string())
         }
         "generate" => {
             let prompt = rec
