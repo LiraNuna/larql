@@ -427,7 +427,7 @@ pub(crate) type V3Knowledge = larql_vindex::format::vindex3::knowledge::Knowledg
 pub(crate) fn bind(
     path: &std::path::Path,
     source: RepresentationSource,
-) -> Result<(V3Runtime, Option<Tokenizer>, Option<V3Knowledge>), LqlError> {
+) -> Result<(V3Runtime, Option<Tokenizer>), LqlError> {
     // The canonical program (`want: None`), under the session's source. Spelled out and not
     // `OpenPolicy::default()`, whose source permits the loader to manufacture a lossy residency.
     let runtime = Vindex3Runtime::open_with_via(
@@ -439,9 +439,20 @@ pub(crate) fn bind(
     )
     .map_err(|e| LqlError::exec("failed to open VINDEX3 container", e))?;
     let tokenizer = larql_vindex::load_vindex_tokenizer(path).ok();
-    // The browse view needs the tokenizer (feature annotations decode
-    // token ids); a tokenizer-less container binds without it.
-    let knowledge = match &tokenizer {
+    Ok((runtime, tokenizer))
+}
+
+/// Lazily materialize `KnowledgeView` on first browse/merge/compose access rather than eagerly
+/// decoding gigabytes of unused `f32` embedding/FFN tensors during `USE`.
+pub(crate) fn lazy_knowledge<'a>(
+    cell: &'a std::cell::OnceCell<Option<V3Knowledge>>,
+    runtime: &V3Runtime,
+    tokenizer: Option<&Tokenizer>,
+) -> Result<Option<&'a V3Knowledge>, LqlError> {
+    if let Some(opt) = cell.get() {
+        return Ok(opt.as_ref());
+    }
+    let built = match tokenizer {
         Some(tok) => Some(
             runtime
                 .knowledge_view(tok)
@@ -449,5 +460,6 @@ pub(crate) fn bind(
         ),
         None => None,
     };
-    Ok((runtime, tokenizer, knowledge))
+    let _ = cell.set(built);
+    Ok(cell.get().and_then(|o| o.as_ref()))
 }

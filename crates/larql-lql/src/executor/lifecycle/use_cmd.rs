@@ -156,7 +156,7 @@ impl Session {
         path: std::path::PathBuf,
     ) -> Result<Vec<String>, LqlError> {
         let source = self.representation_source;
-        let (runtime, tokenizer, knowledge) = crate::executor::vindex3::bind(&path, source)?;
+        let (runtime, tokenizer) = crate::executor::vindex3::bind(&path, source)?;
         let plan_layers = runtime.plan().layers.len();
         let relation_classifier = RelationClassifier::from_vindex(&path);
         let rc_status = match &relation_classifier {
@@ -231,7 +231,7 @@ impl Session {
             path,
             runtime,
             tokenizer,
-            knowledge,
+            knowledge: std::cell::OnceCell::new(),
             overlay,
             bos_token,
             patch_files: Vec::new(),

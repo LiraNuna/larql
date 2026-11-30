@@ -300,11 +300,17 @@ impl Session {
             Backend::Vindex3 {
                 path,
                 runtime,
+                tokenizer,
                 knowledge,
                 overlay,
                 ..
             } => {
-                let view = knowledge.as_ref().ok_or_else(|| {
+                let view = crate::executor::vindex3::lazy_knowledge(
+                    knowledge,
+                    runtime,
+                    tokenizer.as_ref(),
+                )?
+                .ok_or_else(|| {
                     LqlError::Execution(
                         "browse needs the tokenizer capability and this container carries no \
                          tokenizer.json — feature annotations cannot be decoded"

@@ -61,9 +61,9 @@ pub(crate) enum Backend {
         /// capability. INFER requires it; USE/STATS/SHOW do not.
         tokenizer: Option<larql_inference::tokenizers::Tokenizer>,
         /// The browse view (V3-LQL-3A): semantic roles bound to the
-        /// plan's operands. `Some` iff the tokenizer capability is
-        /// present (annotations decode token ids); built at USE.
-        knowledge: Option<larql_vindex::format::vindex3::knowledge::KnowledgeView>,
+        /// plan's operands. Built lazily on first browse/merge/compose access
+        /// so `USE` does not eagerly decode gigabytes of unused `f32` weights.
+        knowledge: std::cell::OnceCell<Option<larql_vindex::format::vindex3::knowledge::KnowledgeView>>,
         /// The logical mutation overlay (V3-LQL-3B): entity-keyed KNN
         /// entries and applied patches over the read-only container.
         /// Always present — mutation capability is not gated on the

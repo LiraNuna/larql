@@ -302,7 +302,7 @@ impl Session {
             Backend::Vindex3 {
                 overlay,
                 runtime,
-                knowledge,
+                tokenizer,
                 patch_files,
                 ..
             } => {
@@ -310,9 +310,10 @@ impl Session {
                     .check_base_model(runtime.model_name())
                     .map_err(refused)?;
                 // The V3 overlay holds no base, so the container's shape is
-                // supplied here. Without a browse view there is no feature
-                // space to name a slot in, and a slot op is out of bounds.
+                // supplied here. Without a tokenizer there is no browseable
+                // feature space, and a slot op is out of bounds.
                 let plan = runtime.plan();
+                let has_tok = tokenizer.is_some();
                 patch
                     .check_geometry(&larql_vindex::PatchGeometry {
                         hidden_size: plan
@@ -321,9 +322,14 @@ impl Session {
                             .and_then(|e| e.table.shape.get(1).copied()),
                         num_layers: plan.layers.len(),
                         features_at: &|layer| {
-                            knowledge
-                                .as_ref()
-                                .map_or(0, |view| view.num_features(layer))
+                            if !has_tok {
+                                return 0;
+                            }
+                            plan.layers
+                                .get(layer)
+                                .and_then(|l| l.ffn.as_ref())
+                                .and_then(larql_vindex::format::vindex3::opplan::LayerFfn::dense)
+                                .map_or(0, |d| d.down.shape[1])
                         },
                     })
                     .map_err(refused)?;

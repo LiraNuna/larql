@@ -178,9 +178,15 @@ impl Session {
                 knowledge,
                 overlay,
                 runtime,
+                tokenizer,
                 ..
             } => {
-                let view = knowledge.as_ref().ok_or_else(|| {
+                let view = crate::executor::vindex3::lazy_knowledge(
+                    knowledge,
+                    runtime,
+                    tokenizer.as_ref(),
+                )?
+                .ok_or_else(|| {
                     LqlError::Execution(
                         "MERGE needs the browse view and this container carries no \
                          tokenizer.json — feature annotations cannot be decoded"

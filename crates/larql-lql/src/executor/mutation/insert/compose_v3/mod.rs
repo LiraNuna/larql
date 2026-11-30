@@ -153,7 +153,12 @@ impl Session {
                         .into(),
                 )
             })?;
-            let view = knowledge.as_ref().ok_or_else(|| {
+            let view = crate::executor::vindex3::lazy_knowledge(
+                knowledge,
+                runtime,
+                Some(tokenizer),
+            )?
+            .ok_or_else(|| {
                 LqlError::Execution(
                     "a compose install needs the browse view (free-slot search reads the \
                      feature space) and this container carries no tokenizer.json"
