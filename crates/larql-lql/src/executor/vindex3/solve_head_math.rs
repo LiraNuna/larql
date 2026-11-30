@@ -506,6 +506,173 @@ fn norm_vjp(
     }
 }
 
+/// Constraint type for one row of the closed-form dual QP in [`solve_dual_qp`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ConstraintKind {
+    /// One-sided lower bound `Δy_k >= lo` (`α_k >= 0`).
+    LowerBound(f64),
+    /// One-sided upper bound `Δy_k <= hi` (`α_k <= 0`).
+    UpperBound(f64),
+    /// Two-sided box `lo <= Δy_k <= hi` (`α_k > 0` at lower, `< 0` at upper, `0` strictly inside).
+    Box(f64, f64),
+    /// Hard equality `Δy_k == eq` (`α_k` unconstrained).
+    Equality(f64),
+}
+
+/// Exact non-negative constraint violation `>= 0.0` for stopping and reporting.
+pub(super) fn constraint_violation(cp: &CompiledProbe, before: f32, cur: f32) -> f32 {
+    if !cp.is_target {
+        (before - cur).abs()
+    } else {
+        match (cp.target_margin, cp.max_margin) {
+            (Some(lo), Some(hi)) => (lo - cur).max(0.0).max((cur - hi).max(0.0)),
+            (Some(lo), None) => (lo - cur).max(0.0),
+            (None, Some(hi)) => (cur - hi).max(0.0),
+            (None, None) => (before + cp.target_delta.unwrap_or(0.0) - cur).abs(),
+        }
+    }
+}
+
+/// Solve the strictly convex dual QP over SPD Gram matrix `G`:
+/// - `LowerBound(lo)`: `(G α)_k >= lo`, `α_k >= 0`, `α_k ((G α)_k - lo) == 0`
+/// - `UpperBound(hi)`: `(G α)_k <= hi`, `α_k <= 0`, `α_k ((G α)_k - hi) == 0`
+/// - `Box(lo, hi)`:    `lo <= (G α)_k <= hi`
+/// - `Equality(eq)`:   `(G α)_k == eq`, `α_k` free
+///
+/// Uses incremental Projected Gauss-Seidel followed by exact active-set linear polish so
+/// overshooting inequalities cost zero norm budget while active constraints hit machine precision.
+pub(super) fn solve_dual_qp(
+    gram: &[Vec<f64>],
+    constraints: &[ConstraintKind],
+) -> Result<Vec<f64>, LqlError> {
+    let m = constraints.len();
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    if constraints
+        .iter()
+        .all(|c| matches!(c, ConstraintKind::Equality(_)))
+    {
+        let rhs: Vec<f64> = constraints
+            .iter()
+            .map(|c| match *c {
+                ConstraintKind::Equality(v) => v,
+                _ => unreachable!(),
+            })
+            .collect();
+        return solve_linear_system(gram.to_vec(), rhs);
+    }
+
+    for (k, row) in gram.iter().enumerate() {
+        if !row[k].is_finite() || row[k] <= 1e-18 {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta: non-positive Gram diagonal G[{k}][{k}]={} (increase `ridge`)",
+                row[k]
+            )));
+        }
+    }
+
+    let mut alpha = vec![0.0f64; m];
+    let mut g_alpha = vec![0.0f64; m];
+    let run_pgs = |alpha: &mut [f64], g_alpha: &mut [f64], max_iters: usize| {
+        for _ in 0..max_iters {
+            let mut max_da = 0.0f64;
+            for (k, &c) in constraints.iter().enumerate() {
+                let diag = gram[k][k];
+                let old_a = alpha[k];
+                let s_k = g_alpha[k] - diag * old_a;
+                let new_a = match c {
+                    ConstraintKind::LowerBound(lo) => ((lo - s_k) / diag).max(0.0),
+                    ConstraintKind::UpperBound(hi) => ((hi - s_k) / diag).min(0.0),
+                    ConstraintKind::Box(lo, hi) => {
+                        if s_k < lo {
+                            (lo - s_k) / diag
+                        } else if s_k > hi {
+                            (hi - s_k) / diag
+                        } else {
+                            0.0
+                        }
+                    }
+                    ConstraintKind::Equality(eq) => (eq - s_k) / diag,
+                };
+                let da = new_a - old_a;
+                if da != 0.0 {
+                    alpha[k] = new_a;
+                    let col_k = &gram[k]; // `gram` is symmetric, so row k == col k
+                    for (ga, &g_jk) in g_alpha.iter_mut().zip(col_k) {
+                        *ga += g_jk * da;
+                    }
+                    max_da = max_da.max(da.abs());
+                }
+            }
+            if max_da < 1e-11 {
+                break;
+            }
+        }
+    };
+
+    run_pgs(&mut alpha, &mut g_alpha, 6000);
+
+    // Active-set exact linear polish on `{k : Equality || alpha[k] != 0}` for `1e-14` accuracy.
+    let mut active: Vec<(usize, f64)> = Vec::new();
+    for (k, &c) in constraints.iter().enumerate() {
+        match c {
+            ConstraintKind::Equality(eq) => active.push((k, eq)),
+            ConstraintKind::LowerBound(lo) if alpha[k] > 1e-12 => active.push((k, lo)),
+            ConstraintKind::UpperBound(hi) if alpha[k] < -1e-12 => active.push((k, hi)),
+            ConstraintKind::Box(lo, _) if alpha[k] > 1e-12 => active.push((k, lo)),
+            ConstraintKind::Box(_, hi) if alpha[k] < -1e-12 => active.push((k, hi)),
+            _ => {}
+        }
+    }
+    if !active.is_empty() {
+        let na = active.len();
+        let mut sub_g = vec![vec![0.0f64; na]; na];
+        let mut sub_b = Vec::with_capacity(na);
+        for (i, &(ki, rhs)) in active.iter().enumerate() {
+            sub_b.push(rhs);
+            for (j, &(kj, _)) in active.iter().enumerate() {
+                sub_g[i][j] = gram[ki][kj];
+            }
+        }
+        if let Ok(sol_a) = solve_linear_system(sub_g, sub_b) {
+            let mut cand = vec![0.0f64; m];
+            for (&(k, _), &v) in active.iter().zip(&sol_a) {
+                cand[k] = v;
+            }
+            let signs_ok = constraints.iter().enumerate().all(|(k, &c)| match c {
+                ConstraintKind::LowerBound(_) => cand[k] >= -1e-9,
+                ConstraintKind::UpperBound(_) => cand[k] <= 1e-9,
+                ConstraintKind::Box(_, _) | ConstraintKind::Equality(_) => true,
+            });
+            if signs_ok {
+                let mut cand_ga = vec![0.0f64; m];
+                for (i, row) in gram.iter().enumerate() {
+                    cand_ga[i] = row.iter().zip(&cand).map(|(a, b)| a * b).sum();
+                }
+                let primal_ok = constraints.iter().enumerate().all(|(k, &c)| match c {
+                    ConstraintKind::LowerBound(lo) => cand_ga[k] >= lo - 1e-7,
+                    ConstraintKind::UpperBound(hi) => cand_ga[k] <= hi + 1e-7,
+                    ConstraintKind::Box(lo, hi) => cand_ga[k] >= lo - 1e-7 && cand_ga[k] <= hi + 1e-7,
+                    ConstraintKind::Equality(eq) => (cand_ga[k] - eq).abs() <= 1e-7,
+                });
+                if primal_ok {
+                    for (k, &c) in constraints.iter().enumerate() {
+                        match c {
+                            ConstraintKind::LowerBound(_) if cand[k] < 0.0 => cand[k] = 0.0,
+                            ConstraintKind::UpperBound(_) if cand[k] > 0.0 => cand[k] = 0.0,
+                            _ => {}
+                        }
+                    }
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+
+    Ok(alpha)
+}
+
 /// Solve `A x = b` via Gaussian elimination with partial pivoting in `f64`.
 pub(super) fn solve_linear_system(
     mut a: Vec<Vec<f64>>,

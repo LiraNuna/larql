@@ -1810,6 +1810,83 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
     );
 }
 
+#[test]
+fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
+    use larql_lql::operations::{SolveHeadDeltaOptions, SolveTargetConstraint};
+
+    let (_dir, vindex) = build_lfm3_fixture();
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+
+    let before = sess
+        .logit_diff(
+            "alpha beta gamma",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap()
+        .logit_diff;
+
+    // Two one-sided lower-bound inequalities on the exact same direction:
+    // TGT_STRONG wants >= before + 0.16, while TGT_SLACK only wants >= before + 0.04.
+    // An equality solver would fight itself (infeasible contradiction); the dual QP leaves
+    // TGT_SLACK inactive (α=0) and lets it overshoot cleanly to before + 0.16 with 0 violation!
+    let targets = vec![
+        SolveTargetConstraint {
+            id: "TGT_STRONG".into(),
+            prompt: "alpha beta gamma".into(),
+            target_a: DlaTarget::Text("gamma".into()),
+            target_b: DlaTarget::Text("alpha".into()),
+            target_margin: Some(before + 0.16),
+            max_margin: None,
+            target_delta: None,
+        },
+        SolveTargetConstraint {
+            id: "TGT_SLACK".into(),
+            prompt: "alpha beta gamma".into(),
+            target_a: DlaTarget::Text("gamma".into()),
+            target_b: DlaTarget::Text("alpha".into()),
+            target_margin: Some(before + 0.04),
+            max_margin: None,
+            target_delta: None,
+        },
+    ];
+    let opts = SolveHeadDeltaOptions {
+        heads: (0..Q_HEADS).map(|h| (1, h)).collect(),
+        ffn_columns: Vec::new(),
+        ridge: 1e-4,
+        protected_ridge: 1e-6,
+        max_delta_norm: None,
+        steps: 3,
+        tol: 0.005,
+        zero_ballast: true,
+        dry_run: false,
+        nullspace_traces: Vec::new(),
+        nullspace_rel_lam: 0.02,
+        projector_path: None,
+    };
+
+    let rep = sess.solve_head_delta(&targets, &[], &opts).unwrap();
+    assert!(rep.applied);
+    assert!(rep.targets.iter().all(|t| t.satisfied));
+    assert!(
+        rep.max_target_residual < 0.01,
+        "dual QP must satisfy both inequalities with 0 violation on overshooting TGT_SLACK, got {}",
+        rep.max_target_residual
+    );
+    assert!(
+        rep.targets[0].after >= before + 0.15,
+        "TGT_STRONG must hit +0.16, got after={} vs before={}",
+        rep.targets[0].after,
+        before
+    );
+    assert_eq!(
+        rep.targets[1].residual, 0.0,
+        "overshooting inequality TGT_SLACK must report 0.0 violation"
+    );
+}
+
 fn bytemuck_f32_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {

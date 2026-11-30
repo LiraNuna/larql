@@ -24,8 +24,8 @@ use larql_vindex::format::vindex3::opplan::LayerFfn;
 use serde::Serialize;
 
 use super::solve_head_math::{
-    assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes, dot_slice_f64,
-    observe_probe, solve_linear_system, ProbeState,
+    assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes,
+    constraint_violation, dot_slice_f64, observe_probe, solve_dual_qp, ConstraintKind, ProbeState,
 };
 use super::solve_head_nullspace::build_solver_nullspace_projectors;
 use super::prepared_operands_for_session;
@@ -415,16 +415,37 @@ impl Session {
         let mut steps_run = 0usize;
 
         for _step in 0..max_steps {
-            let residuals: Vec<f64> = desired_lds
+            let max_res = compiled
                 .iter()
-                .zip(&states)
-                .map(|(&des, st)| (des - st.logit_diff) as f64)
-                .collect();
-            let max_res = residuals.iter().map(|r| r.abs()).fold(0.0f64, f64::max) as f32;
+                .enumerate()
+                .map(|(k, cp)| constraint_violation(cp, before_lds[k], states[k].logit_diff))
+                .fold(0.0f32, f32::max);
             if max_res <= opts.tol {
                 break;
             }
             steps_run += 1;
+
+            let constraints: Vec<ConstraintKind> = compiled
+                .iter()
+                .enumerate()
+                .map(|(k, cp)| {
+                    let cur = states[k].logit_diff as f64;
+                    if !cp.is_target {
+                        ConstraintKind::Equality(before_lds[k] as f64 - cur)
+                    } else {
+                        match (cp.target_margin, cp.max_margin) {
+                            (Some(lo), Some(hi)) => {
+                                ConstraintKind::Box(lo as f64 - cur, hi as f64 - cur)
+                            }
+                            (Some(lo), None) => ConstraintKind::LowerBound(lo as f64 - cur),
+                            (None, Some(hi)) => ConstraintKind::UpperBound(hi as f64 - cur),
+                            (None, None) => {
+                                ConstraintKind::Equality(desired_lds[k] as f64 - cur)
+                            }
+                        }
+                    }
+                })
+                .collect();
 
             // Project active head & FFN-column activations `â = P_⊥ a`, `ẑ = P_⊥ z` (`ΔW = ΔZ · P_⊥`).
             let mut a_hat: BTreeMap<usize, Vec<Vec<f64>>> = BTreeMap::new();
@@ -481,7 +502,7 @@ impl Session {
                 };
             }
 
-            let alpha = solve_linear_system(gram, residuals)?;
+            let alpha = solve_dual_qp(&gram, &constraints)?;
 
             // Accumulate `ΔW_o += sum_k α_k ũ_k (P_⊥ â_k)^T` & `Δw2[:, c] += sum_k α_k ũ_k (P_⊥ ẑ_k)[c]`.
             for (&l, hs) in &heads_by_layer {
@@ -687,23 +708,17 @@ impl Session {
             let after = states[k].logit_diff;
             let actual_delta = after - before;
             let residual = desired - after;
+            let violation = constraint_violation(&compiled[k], before, after);
             if compiled[k].is_target {
-                max_target_residual = max_target_residual.max(residual.abs());
-                let satisfied = match (compiled[k].target_margin, compiled[k].max_margin) {
-                    (Some(min_m), Some(max_m)) => {
-                        after >= min_m - opts.tol && after <= max_m + opts.tol
-                    }
-                    (Some(min_m), None) => after >= min_m - opts.tol,
-                    (None, Some(max_m)) => after <= max_m + opts.tol,
-                    (None, None) => residual.abs() <= opts.tol,
-                };
+                max_target_residual = max_target_residual.max(violation);
+                let satisfied = violation <= opts.tol;
                 target_summaries.push(SolvedTargetSummary {
                     id: compiled[k].id.clone(),
                     before,
                     after,
                     target: desired,
                     delta: actual_delta,
-                    residual,
+                    residual: violation,
                     satisfied,
                 });
             } else {
