@@ -1483,6 +1483,9 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         ffn_columns: Vec::new(),
         ridge: 1e-4,
         protected_ridge: 1e-6,
+        ffn_weight: None,
+        ffn_ridge: None,
+        ffn_auto_balance: false,
         max_delta_norm: None,
         steps: 3,
         tol: 0.005,
@@ -1614,6 +1617,9 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
         ffn_columns: Vec::new(),
         ridge: 1e-5,
         protected_ridge: 1e-6,
+        ffn_weight: None,
+        ffn_ridge: None,
+        ffn_auto_balance: false,
         max_delta_norm: None,
         steps: 3,
         tol: 0.005,
@@ -1738,6 +1744,9 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         ffn_columns: vec![(1, 0), (1, 1), (1, 2), (1, 3)],
         ridge: 1e-4,
         protected_ridge: 1e-6,
+        ffn_weight: None,
+        ffn_ridge: None,
+        ffn_auto_balance: false,
         max_delta_norm: None,
         steps: 3,
         tol: 0.005,
@@ -1785,6 +1794,9 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         ffn_columns: vec![(1, 0), (1, 1), (1, 2), (1, 3)],
         ridge: 1e-5,
         protected_ridge: 1e-6,
+        ffn_weight: Some(25.0),
+        ffn_ridge: None,
+        ffn_auto_balance: false,
         max_delta_norm: None,
         steps: 3,
         tol: 0.005,
@@ -1799,6 +1811,7 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
     };
     let rep_joint = sess.solve_head_delta(&targets, &[], &joint_opts).unwrap();
     assert!(rep_joint.applied);
+    assert!((rep_joint.effective_ffn_weight - 25.0).abs() < 1e-6);
     assert!(rep_joint.nullspace_active);
     assert!(rep_joint.nullspace_protected_rms.is_some());
     assert_eq!(rep_joint.heads_edited.len(), 2);
@@ -1870,6 +1883,9 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
         ffn_columns: Vec::new(),
         ridge: 1e-4,
         protected_ridge: 1e-6,
+        ffn_weight: None,
+        ffn_ridge: None,
+        ffn_auto_balance: false,
         max_delta_norm: None,
         steps: 3,
         tol: 0.005,

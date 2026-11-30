@@ -466,11 +466,28 @@ fn exec_probe(
             )?;
             let nullspace_token_weights =
                 parse_token_weight_rules(rec.nullspace_token_weights.as_ref())?;
+            let (ffn_weight, ffn_auto_balance) = match rec.ffn_weight.as_ref() {
+                None | Some(Value::Null) => (None, false),
+                Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") => (None, true),
+                Some(Value::Number(n)) => (
+                    Some(
+                        n.as_f64()
+                            .ok_or_else(|| "`ffn_weight` must be a positive number or \"auto\"".to_string())?,
+                    ),
+                    false,
+                ),
+                Some(_) => {
+                    return Err("`ffn_weight` must be a positive number or \"auto\"".to_string())
+                }
+            };
             let opts = SolveHeadDeltaOptions {
                 heads,
                 ffn_columns,
                 ridge: rec.ridge.unwrap_or(1e-3),
                 protected_ridge: rec.protected_ridge.unwrap_or(1e-6),
+                ffn_weight,
+                ffn_ridge: rec.ffn_ridge,
+                ffn_auto_balance,
                 max_delta_norm: rec.max_delta_norm,
                 steps: rec.steps.unwrap_or(2),
                 tol: rec.tol.unwrap_or(0.05),

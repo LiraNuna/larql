@@ -123,6 +123,10 @@ pub(super) struct ProbeRecord {
     #[serde(default)]
     pub(super) protected_ridge: Option<f64>,
     #[serde(default)]
+    pub(super) ffn_weight: Option<Value>,
+    #[serde(default)]
+    pub(super) ffn_ridge: Option<f64>,
+    #[serde(default)]
     pub(super) max_delta_norm: Option<f64>,
     #[serde(default)]
     pub(super) steps: Option<usize>,

@@ -15,18 +15,17 @@
 //! resuming directly from `min_edit_layer`, then mounts the solved BF16 overlay live in RAM
 //! ready for `diff_seq_kl` or `export_overlay_safetensors`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use larql_vindex::format::vindex3::knowledge::apply_dense_deltas_to_overlay;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, PreparedOperands};
-use larql_vindex::format::vindex3::opplan::LayerFfn;
 use serde::Serialize;
 
 use super::nullspace_math::{NullspaceTokenWeightRule, NullspaceTraceSpec};
 use super::solve_head_math::{
     assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes, dot_slice_f64,
-    group_unique_prompts, observe_probes_dedup,
+    group_unique_prompts, observe_probes_dedup, validate_solver_targets,
 };
 use super::solve_head_nullspace::build_solver_nullspace_projectors;
 use super::solve_head_qp::{constraint_violation, solve_dual_qp, ConstraintKind};
@@ -67,6 +66,12 @@ pub struct SolveHeadDeltaOptions {
     pub ffn_columns: Vec<(usize, usize)>,
     pub ridge: f64,
     pub protected_ridge: f64,
+    /// Relative leverage weight `w_ffn` on FFN `w2` columns vs attention heads (`None` = `1.0`).
+    pub ffn_weight: Option<f64>,
+    /// Optional FFN-specific ridge (scales effective FFN weight by `ridge / ffn_ridge`).
+    pub ffn_ridge: Option<f64>,
+    /// When true and both `heads` & `ffn_columns` are edited, auto-equalize `tr(G_attn) / tr(G_ffn)`.
+    pub ffn_auto_balance: bool,
     pub max_delta_norm: Option<f64>,
     pub steps: usize,
     pub tol: f32,
@@ -153,6 +158,7 @@ pub struct SolveHeadDeltaReport {
     pub ballast_rows_zeroed: usize,
     pub max_target_residual: f32,
     pub max_protected_drift: f32,
+    pub effective_ffn_weight: f64,
     pub nullspace_active: bool,
     pub nullspace_tokens_collected: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -242,84 +248,39 @@ impl Session {
         let hidden = output_op.projection.shape[1];
 
         // 1. Validate & deduplicate selected `(layer, head)` pairs and `(layer, ffn_column)` pairs.
-        let mut heads: Vec<(usize, usize)> = Vec::new();
-        let mut attn_edit_layers: BTreeSet<usize> = BTreeSet::new();
-        let mut head_dim_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut q_rows_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut o_key_by_layer: BTreeMap<usize, (String, String)> = BTreeMap::new();
-        for &(l, h) in &opts.heads {
-            if l >= plan.layers.len() {
+        let vt = validate_solver_targets(plan, &opts.heads, &opts.ffn_columns)?;
+        let heads = vt.heads;
+        let attn_edit_layers = vt.attn_edit_layers;
+        let heads_by_layer = vt.heads_by_layer;
+        let head_dim_by_layer = vt.head_dim_by_layer;
+        let q_rows_by_layer = vt.q_rows_by_layer;
+        let o_key_by_layer = vt.o_key_by_layer;
+        let ffn_columns = vt.ffn_columns;
+        let ffn_edit_layers = vt.ffn_edit_layers;
+        let ffn_cols_by_layer = vt.ffn_cols_by_layer;
+        let inter_by_layer = vt.inter_by_layer;
+        let w2_key_by_layer = vt.w2_key_by_layer;
+        let min_edit_layer = vt.min_edit_layer;
+
+        let base_ffn_weight = {
+            let mut w = opts.ffn_weight.unwrap_or(1.0);
+            if !w.is_finite() || w <= 0.0 {
                 return Err(LqlError::Execution(format!(
-                    "solve_head_delta: layer {l} out of range (model has {} layers)",
-                    plan.layers.len()
+                    "solve_head_delta ffn_weight must be finite and > 0, got {w}"
                 )));
             }
-            let attn = plan.layers[l].attention.softmax().ok_or_else(|| {
-                LqlError::Execution(format!(
-                    "solve_head_delta: layer {l} is not a softmax attention layer"
-                ))
-            })?;
-            if h >= attn.num_q_heads {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta: head {h} out of range for layer {l} (has {} query heads)",
-                    attn.num_q_heads
-                )));
+            if let Some(fr) = opts.ffn_ridge {
+                if !fr.is_finite() || fr <= 0.0 {
+                    return Err(LqlError::Execution(format!(
+                        "solve_head_delta ffn_ridge must be finite and > 0, got {fr}"
+                    )));
+                }
+                if opts.ridge > 0.0 {
+                    w *= opts.ridge / fr;
+                }
             }
-            if !heads.contains(&(l, h)) {
-                heads.push((l, h));
-            }
-            attn_edit_layers.insert(l);
-            head_dim_by_layer.insert(l, attn.head_dim);
-            q_rows_by_layer.insert(l, attn.num_q_heads * attn.head_dim);
-            o_key_by_layer.insert(l, (attn.o.object.clone(), attn.o.tensor.clone()));
-        }
-        let mut ffn_columns: Vec<(usize, usize)> = Vec::new();
-        let mut ffn_edit_layers: BTreeSet<usize> = BTreeSet::new();
-        let mut inter_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut w2_key_by_layer: BTreeMap<usize, (String, String)> = BTreeMap::new();
-        for &(l, c) in &opts.ffn_columns {
-            if l >= plan.layers.len() {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta: FFN layer {l} out of range (model has {} layers)",
-                    plan.layers.len()
-                )));
-            }
-            let dense = plan.layers[l]
-                .ffn
-                .as_ref()
-                .and_then(LayerFfn::dense)
-                .ok_or_else(|| {
-                    LqlError::Execution(format!(
-                        "solve_head_delta: layer {l} does not have a dense FFN"
-                    ))
-                })?;
-            let inter = dense.down.shape[1];
-            if c >= inter {
-                return Err(LqlError::Execution(format!(
-                    "solve_head_delta: FFN column {c} out of range for layer {l} (width {inter})"
-                )));
-            }
-            if !ffn_columns.contains(&(l, c)) {
-                ffn_columns.push((l, c));
-            }
-            ffn_edit_layers.insert(l);
-            inter_by_layer.insert(l, inter);
-            w2_key_by_layer.insert(l, (dense.down.object.clone(), dense.down.tensor.clone()));
-        }
-        let min_edit_layer = attn_edit_layers
-            .iter()
-            .chain(ffn_edit_layers.iter())
-            .copied()
-            .min()
-            .expect("non-empty edit targets");
-        let mut heads_by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &(l, h) in &heads {
-            heads_by_layer.entry(l).or_default().push(h);
-        }
-        let mut ffn_cols_by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for &(l, c) in &ffn_columns {
-            ffn_cols_by_layer.entry(l).or_default().push(c);
-        }
+            w
+        };
 
         // 2. Prepare active baseline operands, ballast row masks, & optional nullspace projectors.
         let (orig_ops, orig_overrides, _) =
@@ -424,6 +385,7 @@ impl Session {
             .collect();
         let mut solved_ov = None;
         let mut steps_run = 0usize;
+        let mut effective_ffn_weight = base_ffn_weight;
 
         for _step in 0..max_steps {
             let max_res = compiled
@@ -489,6 +451,32 @@ impl Session {
                 z_hat.insert(l, rows_k);
             }
 
+            // Optional trace auto-balancing so sparse FFN sniper columns compete on equal footing
+            // with wider attention head blocks in joint solves (`G = G_attn + w_ffn * G_ffn`).
+            let step_ffn_w = if opts.ffn_auto_balance
+                && !heads_by_layer.is_empty()
+                && !ffn_cols_by_layer.is_empty()
+            {
+                let mut tr_attn = 0.0f64;
+                let mut tr_ffn = 0.0f64;
+                for k in 0..m {
+                    for &l in heads_by_layer.keys() {
+                        tr_attn += dot_slice_f64(&states[k].u_by_layer[&l], &states[k].u_by_layer[&l])
+                            * dot_slice_f64(&a_hat[&l][k], &a_hat[&l][k]);
+                    }
+                    for &l in ffn_cols_by_layer.keys() {
+                        tr_ffn += dot_slice_f64(
+                            &states[k].u_ffn_by_layer[&l],
+                            &states[k].u_ffn_by_layer[&l],
+                        ) * dot_slice_f64(&z_hat[&l][k], &z_hat[&l][k]);
+                    }
+                }
+                base_ffn_weight * (tr_attn / tr_ffn.max(1e-12)).clamp(1.0, 1e6)
+            } else {
+                base_ffn_weight
+            };
+            effective_ffn_weight = step_ffn_w;
+
             let mut gram = vec![vec![0.0f64; m]; m];
             for k in 0..m {
                 for q in k..m {
@@ -498,10 +486,12 @@ impl Session {
                             * dot_slice_f64(&a_hat[&l][k], &a_hat[&l][q]);
                     }
                     for &l in ffn_cols_by_layer.keys() {
-                        acc += dot_slice_f64(
-                            &states[k].u_ffn_by_layer[&l],
-                            &states[q].u_ffn_by_layer[&l],
-                        ) * dot_slice_f64(&z_hat[&l][k], &z_hat[&l][q]);
+                        acc += step_ffn_w
+                            * dot_slice_f64(
+                                &states[k].u_ffn_by_layer[&l],
+                                &states[q].u_ffn_by_layer[&l],
+                            )
+                            * dot_slice_f64(&z_hat[&l][k], &z_hat[&l][q]);
                     }
                     gram[k][q] = acc;
                     gram[q][k] = acc;
@@ -515,7 +505,7 @@ impl Session {
 
             let alpha = solve_dual_qp(&gram, &constraints)?;
 
-            // Accumulate `ΔW_o += sum_k α_k ũ_k (P_⊥ â_k)^T` & `Δw2[:, c] += sum_k α_k ũ_k (P_⊥ ẑ_k)[c]`.
+            // Accumulate `ΔW_o += sum_k α_k ũ_k (P_⊥ â_k)^T` & `Δw2[:, c] += sum_k (w_ffn·α_k) ũ_k (P_⊥ ẑ_k)[c]`.
             for (&l, hs) in &heads_by_layer {
                 let hd = head_dim_by_layer[&l];
                 let mask = &attn_ballast_masks[&l];
@@ -562,7 +552,7 @@ impl Session {
                         if z_val == 0.0 {
                             continue;
                         }
-                        let coeff = ak_coeff * z_val;
+                        let coeff = step_ffn_w * ak_coeff * z_val;
                         let buf = ffn_deltas.get_mut(&(l, c)).expect("ffn delta buffer");
                         for r in 0..hidden {
                             if mask[r] && uk[r] != 0.0 {
@@ -782,6 +772,7 @@ impl Session {
             ballast_rows_zeroed,
             max_target_residual,
             max_protected_drift,
+            effective_ffn_weight,
             nullspace_active,
             nullspace_tokens_collected,
             nullspace_protected_rms,

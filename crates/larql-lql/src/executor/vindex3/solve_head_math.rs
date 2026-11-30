@@ -11,7 +11,7 @@ use larql_vindex::format::vindex3::opplan::exec::{
     execute_prepared_prefill_position_exits_resumed,
     execute_prepared_prefill_position_exits_with_taps, BatchTapRequest, Plane, ResumePoint,
 };
-use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, NormOp, OperandRef};
+use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, LayerFfn, NormOp, OperandRef};
 
 use super::dla_math::{load_two_rows, resolve_dla_target};
 use super::solve_head_delta::{SolveProtectedConstraint, SolveTargetConstraint};
@@ -571,6 +571,120 @@ fn norm_vjp(
                 .collect())
         }
     }
+}
+
+pub(super) struct ValidatedSolverTargets {
+    pub heads: Vec<(usize, usize)>,
+    pub attn_edit_layers: BTreeSet<usize>,
+    pub heads_by_layer: BTreeMap<usize, Vec<usize>>,
+    pub head_dim_by_layer: BTreeMap<usize, usize>,
+    pub q_rows_by_layer: BTreeMap<usize, usize>,
+    pub o_key_by_layer: BTreeMap<usize, (String, String)>,
+    pub ffn_columns: Vec<(usize, usize)>,
+    pub ffn_edit_layers: BTreeSet<usize>,
+    pub ffn_cols_by_layer: BTreeMap<usize, Vec<usize>>,
+    pub inter_by_layer: BTreeMap<usize, usize>,
+    pub w2_key_by_layer: BTreeMap<usize, (String, String)>,
+    pub min_edit_layer: usize,
+}
+
+pub(super) fn validate_solver_targets(
+    plan: &ComponentOpPlan,
+    req_heads: &[(usize, usize)],
+    req_ffn: &[(usize, usize)],
+) -> Result<ValidatedSolverTargets, LqlError> {
+    let mut heads: Vec<(usize, usize)> = Vec::new();
+    let mut attn_edit_layers: BTreeSet<usize> = BTreeSet::new();
+    let mut head_dim_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut q_rows_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut o_key_by_layer: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    for &(l, h) in req_heads {
+        if l >= plan.layers.len() {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta: layer {l} out of range (model has {} layers)",
+                plan.layers.len()
+            )));
+        }
+        let attn = plan.layers[l].attention.softmax().ok_or_else(|| {
+            LqlError::Execution(format!(
+                "solve_head_delta: layer {l} is not a softmax attention layer"
+            ))
+        })?;
+        if h >= attn.num_q_heads {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta: head {h} out of range for layer {l} (has {} query heads)",
+                attn.num_q_heads
+            )));
+        }
+        if !heads.contains(&(l, h)) {
+            heads.push((l, h));
+        }
+        attn_edit_layers.insert(l);
+        head_dim_by_layer.insert(l, attn.head_dim);
+        q_rows_by_layer.insert(l, attn.num_q_heads * attn.head_dim);
+        o_key_by_layer.insert(l, (attn.o.object.clone(), attn.o.tensor.clone()));
+    }
+    let mut ffn_columns: Vec<(usize, usize)> = Vec::new();
+    let mut ffn_edit_layers: BTreeSet<usize> = BTreeSet::new();
+    let mut inter_by_layer: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut w2_key_by_layer: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    for &(l, c) in req_ffn {
+        if l >= plan.layers.len() {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta: FFN layer {l} out of range (model has {} layers)",
+                plan.layers.len()
+            )));
+        }
+        let dense = plan.layers[l]
+            .ffn
+            .as_ref()
+            .and_then(LayerFfn::dense)
+            .ok_or_else(|| {
+                LqlError::Execution(format!(
+                    "solve_head_delta: layer {l} does not have a dense FFN"
+                ))
+            })?;
+        let inter = dense.down.shape[1];
+        if c >= inter {
+            return Err(LqlError::Execution(format!(
+                "solve_head_delta: FFN column {c} out of range for layer {l} (width {inter})"
+            )));
+        }
+        if !ffn_columns.contains(&(l, c)) {
+            ffn_columns.push((l, c));
+        }
+        ffn_edit_layers.insert(l);
+        inter_by_layer.insert(l, inter);
+        w2_key_by_layer.insert(l, (dense.down.object.clone(), dense.down.tensor.clone()));
+    }
+    let min_edit_layer = attn_edit_layers
+        .iter()
+        .chain(ffn_edit_layers.iter())
+        .copied()
+        .min()
+        .expect("non-empty edit targets");
+    let mut heads_by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(l, h) in &heads {
+        heads_by_layer.entry(l).or_default().push(h);
+    }
+    let mut ffn_cols_by_layer: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(l, c) in &ffn_columns {
+        ffn_cols_by_layer.entry(l).or_default().push(c);
+    }
+    Ok(ValidatedSolverTargets {
+        heads,
+        attn_edit_layers,
+        heads_by_layer,
+        head_dim_by_layer,
+        q_rows_by_layer,
+        o_key_by_layer,
+        ffn_columns,
+        ffn_edit_layers,
+        ffn_cols_by_layer,
+        inter_by_layer,
+        w2_key_by_layer,
+        min_edit_layer,
+    })
 }
 
 /// Assemble dense `o_proj` and FFN `w2` tensor delta maps ready for `apply_dense_deltas_to_overlay`.
