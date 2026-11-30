@@ -148,6 +148,8 @@ pub(super) struct ProbeRecord {
     pub(super) projector_out: Option<String>,
     #[serde(default)]
     pub(super) nullspace_traces: Option<Vec<Value>>,
+    #[serde(default, alias = "token_weights")]
+    pub(super) nullspace_token_weights: Option<Value>,
     #[serde(default)]
     pub(super) nullspace_rel_lam: Option<f64>,
     #[serde(default, alias = "block_diagonal")]

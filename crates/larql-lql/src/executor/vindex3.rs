@@ -74,6 +74,7 @@ pub use logit_diff_multi::{
 };
 pub use low_rank::{operand_bits_from_values, operand_origin, OperandValues, StagedLowRank};
 pub use npy::{npy_file_bytes, NpyDescr};
+pub use nullspace_math::{NullspaceTokenWeightRule, NullspaceTraceSpec};
 pub use nullspace_project::{
     NullspaceModuleStat, NullspaceProjectOptions, NullspaceProjectReport, NullspaceSpaceStat,
 };

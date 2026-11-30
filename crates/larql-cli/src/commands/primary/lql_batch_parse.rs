@@ -2,7 +2,8 @@
 
 use larql_lql::operations::{
     AuditProbeSpec, AuditTraceSpec, CaptureLayers, DlaTarget, HeadMaskProbe,
-    NullspaceProjectOptions, OverlayTargetSpec, SolveProtectedConstraint, SolveTargetConstraint,
+    NullspaceProjectOptions, NullspaceTokenWeightRule, NullspaceTraceSpec, OverlayTargetSpec,
+    SolveProtectedConstraint, SolveTargetConstraint,
 };
 use serde_json::Value;
 
@@ -611,28 +612,82 @@ pub(super) fn parse_audit_traces(val: Option<&[Value]>) -> Result<Vec<AuditTrace
     Ok(out)
 }
 
-pub(super) fn parse_string_traces(
+pub(super) fn parse_nullspace_traces(
     val: Option<&[Value]>,
     field: &str,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<NullspaceTraceSpec>, String> {
     let Some(items) = val else {
         return Ok(Vec::new());
     };
     let mut out = Vec::with_capacity(items.len());
     for (i, item) in items.iter().enumerate() {
         if let Some(s) = item.as_str() {
-            out.push(s.to_string());
-        } else if let Some(s) = item
-            .as_object()
-            .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
-            .and_then(Value::as_str)
-        {
-            out.push(s.to_string());
+            out.push(NullspaceTraceSpec {
+                text: s.to_string(),
+                weight: 1.0,
+            });
+        } else if let Some(obj) = item.as_object() {
+            let text = obj
+                .get("text")
+                .or_else(|| obj.get("prompt"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("`{field}[{i}]` missing string `text` / `prompt`"))?
+                .to_string();
+            let weight = obj.get("weight").and_then(Value::as_f64).unwrap_or(1.0);
+            out.push(NullspaceTraceSpec { text, weight });
         } else {
             return Err(format!(
-                "`{field}[{i}]` must be a string or object with `prompt`"
+                "`{field}[{i}]` must be a string or object with `text`/`prompt` (and optional `weight`)"
             ));
         }
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_token_weight_rules(
+    val: Option<&Value>,
+) -> Result<Vec<NullspaceTokenWeightRule>, String> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let items: Vec<&Value> = if let Some(arr) = v.as_array() {
+        arr.iter().collect()
+    } else if v.is_object() {
+        vec![v]
+    } else {
+        return Err(
+            "`nullspace_token_weights` must be an object or array of {contains_any, weight}".into(),
+        );
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`nullspace_token_weights[{i}]` must be an object"))?;
+        let pats = obj
+            .get("contains_any")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!("`nullspace_token_weights[{i}]` missing string array `contains_any`")
+            })?;
+        let mut contains_any = Vec::with_capacity(pats.len());
+        for p in pats {
+            let s = p.as_str().ok_or_else(|| {
+                format!("`nullspace_token_weights[{i}].contains_any` entries must be strings")
+            })?;
+            contains_any.push(s.to_string());
+        }
+        let weight = obj
+            .get("weight")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("`nullspace_token_weights[{i}]` missing numeric `weight`"))?;
+        out.push(NullspaceTokenWeightRule {
+            contains_any,
+            weight,
+        });
     }
     Ok(out)
 }
@@ -645,7 +700,8 @@ pub(super) fn parse_nullspace_options(
         .traces
         .as_deref()
         .ok_or_else(|| "`nullspace_project_overlay` requires `protected_traces`".to_string())?;
-    let protected_traces = parse_string_traces(Some(raw_traces), "protected_traces")?;
+    let protected_traces = parse_nullspace_traces(Some(raw_traces), "protected_traces")?;
+    let token_weights = parse_token_weight_rules(rec.nullspace_token_weights.as_ref())?;
     let layers = parse_optional_layer_vec(rec.layers.as_ref())?;
     let modules = rec.modules.clone().unwrap_or_default();
     let projector_out = rec
@@ -654,6 +710,7 @@ pub(super) fn parse_nullspace_options(
         .or_else(|| default_projector_out.map(|p| p.display().to_string()));
     Ok(NullspaceProjectOptions {
         protected_traces,
+        token_weights,
         layers,
         modules,
         rel_lam: rec.rel_lam.unwrap_or(0.05),

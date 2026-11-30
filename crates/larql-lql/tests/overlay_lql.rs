@@ -992,6 +992,7 @@ fn nullspace_project_overlay_suppresses_protected_output_and_exports_safetensors
     let rep = sess
         .nullspace_project_overlay(&NullspaceProjectOptions {
             protected_traces: vec!["alpha beta gamma".into()],
+            token_weights: Vec::new(),
             layers: Some(vec![1]),
             modules: vec!["o_proj".into(), "w2".into()],
             rel_lam: 1e-3,

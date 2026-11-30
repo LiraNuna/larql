@@ -5,7 +5,7 @@
 //! solving `d × d` on `C + λ I_d`), guaranteeing identical `f64` arithmetic in both regimes,
 //! plus standard Hugging Face `.safetensors` export for `--projector-out` PyTorch LoRA hooks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -13,6 +13,78 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::error::LqlError;
+
+/// One protected trace with optional scalar covariance weight (default `1.0`).
+#[derive(Debug, Clone)]
+pub struct NullspaceTraceSpec {
+    pub text: String,
+    pub weight: f64,
+}
+
+impl From<String> for NullspaceTraceSpec {
+    fn from(text: String) -> Self {
+        Self { text, weight: 1.0 }
+    }
+}
+
+impl From<&str> for NullspaceTraceSpec {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            weight: 1.0,
+        }
+    }
+}
+
+/// Token-level covariance upweighting rule (e.g., `contains_any: [".", "\n", ":"]`, `weight: 40.0`).
+#[derive(Debug, Clone)]
+pub struct NullspaceTokenWeightRule {
+    pub contains_any: Vec<String>,
+    pub weight: f64,
+}
+
+/// Compute per-token covariance weights `w_t = trace_weight * max_matching_rule_weight` using a
+/// decode cache so each unique vocab ID is decoded at most once across all traces.
+pub(super) fn compute_trace_token_weights(
+    tokenizer: &larql_inference::tokenizers::Tokenizer,
+    prompt_ids: &[u32],
+    trace_weight: f64,
+    rules: &[NullspaceTokenWeightRule],
+    tok_weight_cache: &mut HashMap<u32, f64>,
+) -> Result<Vec<f64>, LqlError> {
+    if !trace_weight.is_finite() || trace_weight <= 0.0 {
+        return Err(LqlError::Execution(format!(
+            "nullspace trace weight must be finite and > 0, got {trace_weight}"
+        )));
+    }
+    if rules.is_empty() {
+        return Ok(vec![trace_weight; prompt_ids.len()]);
+    }
+    for (ri, r) in rules.iter().enumerate() {
+        if !r.weight.is_finite() || r.weight <= 0.0 {
+            return Err(LqlError::Execution(format!(
+                "nullspace_token_weights[{ri}].weight must be finite and > 0, got {}",
+                r.weight
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(prompt_ids.len());
+    for &tid in prompt_ids {
+        let base_w = *tok_weight_cache.entry(tid).or_insert_with(|| {
+            let piece = tokenizer.decode(&[tid], false).unwrap_or_default();
+            let mut w = 1.0f64;
+            for r in rules {
+                if r.contains_any.iter().any(|pat| !pat.is_empty() && piece.contains(pat.as_str()))
+                {
+                    w = w.max(r.weight);
+                }
+            }
+            w
+        });
+        out.push(trace_weight * base_w);
+    }
+    Ok(out)
+}
 
 /// Exact AlphaEdit ridge projector `P_⊥ = λ (C + λ I)^(-1)` with `C = (1/N) X^T X`.
 pub(super) enum NullspaceProjector {
@@ -38,14 +110,24 @@ pub(super) enum NullspaceProjector {
 }
 
 impl NullspaceProjector {
-    /// Build `P_⊥ = λ (C + λ I)^(-1)` from `N` activation vectors of width `d`, with
-    /// `λ = rel_lam * (tr(C) / d)`.
-    pub(super) fn from_activations(samples: &[Vec<f32>], rel_lam: f64) -> Result<Self, LqlError> {
+    /// Build `P_⊥ = λ (C + λ I)^(-1)` from `N` token-weighted activation vectors of width `d`,
+    /// where `C = (1 / Σ w_t) Σ w_t x_t x_t^T` and `λ = rel_lam * (tr(C) / d)`.
+    pub(super) fn from_weighted_activations(
+        samples: &[Vec<f32>],
+        weights: &[f64],
+        rel_lam: f64,
+    ) -> Result<Self, LqlError> {
         let n = samples.len();
         if n == 0 {
             return Err(LqlError::Execution(
                 "nullspace_project_overlay: zero activation tokens collected".into(),
             ));
+        }
+        if weights.len() != n {
+            return Err(LqlError::Execution(format!(
+                "nullspace weights length {} != samples length {n}",
+                weights.len()
+            )));
         }
         let d = samples[0].len();
         if d == 0 {
@@ -53,21 +135,32 @@ impl NullspaceProjector {
                 "nullspace_project_overlay: zero activation dimension".into(),
             ));
         }
+        let sum_w: f64 = weights.iter().copied().sum();
+        if !sum_w.is_finite() || sum_w <= 0.0 {
+            return Err(LqlError::Execution(format!(
+                "nullspace total token weight must be finite and > 0, got {sum_w}"
+            )));
+        }
+        // Scale rows by `sqrt(w_t)` so `C = (1 / sum_w) X_tilde^T X_tilde` identically in both paths.
         let x_rows: Vec<Vec<f64>> = samples
             .par_iter()
-            .map(|r| r.iter().map(|&v| v as f64).collect())
+            .zip(weights.par_iter())
+            .map(|(r, &w)| {
+                let sw = w.max(0.0).sqrt();
+                r.iter().map(|&v| (v as f64) * sw).collect()
+            })
             .collect();
         let total_sq: f64 = x_rows
             .par_iter()
             .map(|r| r.iter().map(|v| v * v).sum::<f64>())
             .sum();
-        let trace_c = total_sq / (n as f64);
+        let trace_c = total_sq / sum_w;
         let mean_eig = (trace_c / (d as f64)).max(1e-12);
         let lam = (rel_lam * mean_eig).max(1e-12);
 
         if n < d {
-            // Exact Woodbury Gram matrix lower triangle `M = X X^T + (N * λ) I_N`.
-            let n_lam = (n as f64) * lam;
+            // Exact Woodbury Gram matrix lower triangle `M = X̃ X̃^T + (sum_w * λ) I_N`.
+            let w_lam = sum_w * lam;
             let gram: Vec<Vec<f64>> = (0..n)
                 .into_par_iter()
                 .map(|i| {
@@ -75,7 +168,7 @@ impl NullspaceProjector {
                     let mut row = vec![0.0f64; i + 1];
                     for j in 0..=i {
                         let dot: f64 = xi.iter().zip(&x_rows[j]).map(|(a, b)| a * b).sum();
-                        row[j] = if i == j { dot + n_lam } else { dot };
+                        row[j] = if i == j { dot + w_lam } else { dot };
                     }
                     row
                 })
@@ -90,14 +183,14 @@ impl NullspaceProjector {
                 chol_l,
             })
         } else {
-            // Direct covariance lower triangle `C + λ I_d = (1/N) X^T X + λ I_d`.
-            let inv_n = 1.0 / (n as f64);
+            // Direct covariance lower triangle `C + λ I_d = (1 / sum_w) X̃^T X̃ + λ I_d`.
+            let inv_w = 1.0 / sum_w;
             let cov: Vec<Vec<f64>> = (0..d)
                 .into_par_iter()
                 .map(|i| {
                     let mut row = vec![0.0f64; i + 1];
                     for x in &x_rows {
-                        let xi = x[i] * inv_n;
+                        let xi = x[i] * inv_w;
                         if xi == 0.0 {
                             continue;
                         }
@@ -282,32 +375,35 @@ impl NullspaceProjector {
     }
 }
 
-/// RMS output perturbation `sqrt((1/N) sum_t ||ΔW x_t||^2)` on the protected activation samples.
-pub(super) fn protected_output_rms(
+/// RMS output perturbation `sqrt((1/Σw) sum_t w_t ||ΔW x_t||^2)` on weighted protected samples.
+pub(super) fn protected_output_rms_weighted(
     delta: &[f64],
     rows: usize,
     cols: usize,
     samples: &[Vec<f32>],
+    weights: &[f64],
 ) -> f64 {
-    if samples.is_empty() {
+    let sum_w: f64 = weights.iter().copied().sum();
+    if samples.is_empty() || sum_w <= 0.0 {
         return 0.0;
     }
     let total_sq: f64 = samples
         .par_iter()
-        .map(|x| {
+        .zip(weights.par_iter())
+        .map(|(x, &w)| {
             let mut sq = 0.0f64;
             for r in 0..rows {
                 let row = &delta[r * cols..(r + 1) * cols];
                 let mut dot = 0.0f64;
-                for (&w, &xi) in row.iter().zip(x) {
-                    dot += w * (xi as f64);
+                for (&wv, &xi) in row.iter().zip(x) {
+                    dot += wv * (xi as f64);
                 }
                 sq += dot * dot;
             }
-            sq
+            w * sq
         })
         .sum();
-    (total_sq / (samples.len() as f64)).sqrt()
+    (total_sq / sum_w).sqrt()
 }
 
 /// Lower-triangular Cholesky factorization `A = L L^T` for symmetric positive-definite `A`.

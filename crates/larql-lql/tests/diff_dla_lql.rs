@@ -1489,6 +1489,7 @@ fn solve_head_delta_hits_target_margin_with_zero_protected_drift_and_zero_ballas
         zero_ballast: true,
         dry_run: false,
         nullspace_traces: Vec::new(),
+        nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 0.02,
         nullspace_block_diagonal: false,
         projector_path: None,
@@ -1619,6 +1620,7 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
         zero_ballast: true,
         dry_run: false,
         nullspace_traces: vec!["beta alpha".into()],
+        nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 1e-3,
         nullspace_block_diagonal: false,
         projector_path: None,
@@ -1653,6 +1655,7 @@ fn solve_head_delta_nullspace_hits_target_while_preserving_unseen_protected_trac
     let proj_file = dir.path().join("o_proj_projector.safetensors");
     sess.nullspace_project_overlay(&NullspaceProjectOptions {
         protected_traces: vec!["beta alpha".into()],
+        token_weights: Vec::new(),
         layers: Some(vec![1]),
         modules: vec!["o_proj".into()],
         rel_lam: 1e-3,
@@ -1741,6 +1744,7 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         zero_ballast: true,
         dry_run: false,
         nullspace_traces: Vec::new(),
+        nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 0.02,
         nullspace_block_diagonal: false,
         projector_path: None,
@@ -1787,6 +1791,7 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         zero_ballast: true,
         dry_run: false,
         nullspace_traces: vec!["beta alpha".into()],
+        nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 1e-3,
         nullspace_block_diagonal: false,
         projector_path: None,
@@ -1871,6 +1876,7 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
         zero_ballast: true,
         dry_run: false,
         nullspace_traces: Vec::new(),
+        nullspace_token_weights: Vec::new(),
         nullspace_rel_lam: 0.02,
         nullspace_block_diagonal: false,
         projector_path: None,
@@ -1897,11 +1903,18 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
         "overshooting inequality TGT_SLACK must report 0.0 violation"
     );
 
-    // Also test block-diagonal per-head nullspace projector + `save_projector_path` -> reload!
+    // Also test block-diagonal per-head nullspace projector + token weighting + `save_projector_path` -> reload!
     sess.execute(&parse("OVERLAY CLEAR;").unwrap()).unwrap();
     let saved_proj = _dir.path().join("block_diag_proj.safetensors");
     let bd_opts = SolveHeadDeltaOptions {
-        nullspace_traces: vec!["beta alpha".into()],
+        nullspace_traces: vec![larql_lql::operations::NullspaceTraceSpec {
+            text: "beta alpha".into(),
+            weight: 2.0,
+        }],
+        nullspace_token_weights: vec![larql_lql::operations::NullspaceTokenWeightRule {
+            contains_any: vec!["beta".into()],
+            weight: 40.0,
+        }],
         nullspace_rel_lam: 1e-3,
         nullspace_block_diagonal: true,
         save_projector_path: Some(saved_proj.display().to_string()),

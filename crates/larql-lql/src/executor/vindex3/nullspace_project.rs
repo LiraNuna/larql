@@ -7,7 +7,7 @@
 //! PyTorch LoRA hooks (`--projector-out`), and projects the active candidate overlay delta
 //! `ΔW ← ΔW · P_⊥` (with ballast rows zeroed!) so `||ΔW h_prot|| ≈ 0` before any nonlinear layer runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use larql_vindex::format::vindex3::knowledge::apply_dense_deltas_to_overlay;
@@ -19,7 +19,8 @@ use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, LayerFfn, OperandRe
 use serde::Serialize;
 
 use super::nullspace_math::{
-    protected_output_rms, write_projectors_safetensors, NullspaceProjector,
+    compute_trace_token_weights, protected_output_rms_weighted, write_projectors_safetensors,
+    NullspaceProjector, NullspaceTokenWeightRule, NullspaceTraceSpec,
 };
 use super::ref_overlay::resolve_diff_ref;
 use super::{encode_raw_prompt, v3_continuation};
@@ -31,7 +32,8 @@ const BALLAST_NORM_EPS: f32 = 1e-3;
 /// Options controlling [`Session::nullspace_project_overlay`].
 #[derive(Debug, Clone)]
 pub struct NullspaceProjectOptions {
-    pub protected_traces: Vec<String>,
+    pub protected_traces: Vec<NullspaceTraceSpec>,
+    pub token_weights: Vec<NullspaceTokenWeightRule>,
     pub layers: Option<Vec<usize>>,
     /// Module names to project (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `w2`).
     pub modules: Vec<String>,
@@ -206,14 +208,24 @@ impl Session {
         }
 
         let mut samples_by_space: BTreeMap<(usize, InputSpace), Vec<Vec<f32>>> = BTreeMap::new();
+        let mut sample_weights: Vec<f64> = Vec::new();
+        let mut tok_w_cache: HashMap<u32, f64> = HashMap::new();
         let mut tokens_collected = 0usize;
-        for (ti, text) in opts.protected_traces.iter().enumerate() {
-            let prompt_ids = encode_raw_prompt(tokenizer, text, *bos_token)?;
+        for (ti, spec) in opts.protected_traces.iter().enumerate() {
+            let prompt_ids = encode_raw_prompt(tokenizer, &spec.text, *bos_token)?;
             if prompt_ids.is_empty() {
                 return Err(LqlError::Execution(format!(
                     "nullspace_project_overlay: protected trace {ti} encoded to zero tokens"
                 )));
             }
+            let tw = compute_trace_token_weights(
+                tokenizer,
+                &prompt_ids,
+                spec.weight,
+                &opts.token_weights,
+                &mut tok_w_cache,
+            )?;
+            sample_weights.extend(tw);
             tokens_collected += prompt_ids.len();
             let mut kv = v3_continuation(runtime)?.build();
             let mut tap_out = BatchTapOutput::default();
@@ -251,7 +263,11 @@ impl Session {
         let mut export_tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         for &(l, sp) in &spaces_needed {
             let samps = &samples_by_space[&(l, sp)];
-            let proj = NullspaceProjector::from_activations(samps, opts.rel_lam)?;
+            let proj = NullspaceProjector::from_weighted_activations(
+                samps,
+                &sample_weights,
+                opts.rel_lam,
+            )?;
             let tensor_key = format!("layers.{l}.{}.projector", sp.label());
             space_stats.push(NullspaceSpaceStat {
                 layer: l,
@@ -364,10 +380,22 @@ impl Session {
 
                 let proj = &projectors[&(b.layer, b.space)];
                 let samps = &samples_by_space[&(b.layer, b.space)];
-                let rms_before = protected_output_rms(&delta, b.rows, b.cols, samps);
+                let rms_before = protected_output_rms_weighted(
+                    &delta,
+                    b.rows,
+                    b.cols,
+                    samps,
+                    &sample_weights,
+                );
                 let delta_proj =
                     proj.project_matrix_right(&delta, b.rows, b.cols, row_mask.as_deref());
-                let rms_after = protected_output_rms(&delta_proj, b.rows, b.cols, samps);
+                let rms_after = protected_output_rms_weighted(
+                    &delta_proj,
+                    b.rows,
+                    b.cols,
+                    samps,
+                    &sample_weights,
+                );
                 let sq_after: f64 = delta_proj.iter().map(|v| v * v).sum();
 
                 total_sq_before += sq_before;

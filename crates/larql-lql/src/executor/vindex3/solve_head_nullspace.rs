@@ -2,7 +2,7 @@
 //! [`super::solve_head_delta`], supporting coupled `(H·d_h)×(H·d_h)` AND fast block-diagonal
 //! per-head `d_h×d_h` projectors alongside dense FFN `w2` columns in one shared forward pass.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
@@ -12,8 +12,8 @@ use larql_vindex::format::vindex3::opplan::exec::{
 use rayon::prelude::*;
 
 use super::nullspace_math::{
-    protected_output_rms, read_projectors_safetensors, write_projectors_safetensors,
-    NullspaceProjector,
+    compute_trace_token_weights, protected_output_rms_weighted, read_projectors_safetensors,
+    write_projectors_safetensors, NullspaceProjector, NullspaceTokenWeightRule, NullspaceTraceSpec,
 };
 use super::{encode_raw_prompt, v3_continuation, V3Runtime};
 use crate::error::LqlError;
@@ -51,6 +51,7 @@ pub(super) struct SolverNullspaceBundle {
     pub attn_samples: BTreeMap<usize, Vec<Vec<f32>>>,
     pub ffn_projectors: BTreeMap<usize, NullspaceProjector>,
     pub ffn_samples: BTreeMap<usize, Vec<Vec<f32>>>,
+    pub sample_weights: Vec<f64>,
     pub tokens_collected: usize,
     pub saved_projector_path: Option<String>,
 }
@@ -82,7 +83,13 @@ impl SolverNullspaceBundle {
                         .copy_from_slice(&hbuf[r * hd..(r + 1) * hd]);
                 }
             }
-            let rms = protected_output_rms(&packed_delta, hidden, cols, samples);
+            let rms = protected_output_rms_weighted(
+                &packed_delta,
+                hidden,
+                cols,
+                samples,
+                &self.sample_weights,
+            );
             sum_sq += rms * rms;
         }
         for (&l, samples) in &self.ffn_samples {
@@ -95,7 +102,13 @@ impl SolverNullspaceBundle {
                     packed_delta[r * cols + ci] = v;
                 }
             }
-            let rms = protected_output_rms(&packed_delta, hidden, cols, samples);
+            let rms = protected_output_rms_weighted(
+                &packed_delta,
+                hidden,
+                cols,
+                samples,
+                &self.sample_weights,
+            );
             sum_sq += rms * rms;
         }
         Some(sum_sq.sqrt())
@@ -111,7 +124,8 @@ pub(super) fn build_solver_nullspace_projectors(
     heads_by_layer: &BTreeMap<usize, Vec<usize>>,
     head_dim_by_layer: &BTreeMap<usize, usize>,
     ffn_cols_by_layer: &BTreeMap<usize, Vec<usize>>,
-    nullspace_traces: &[String],
+    nullspace_traces: &[NullspaceTraceSpec],
+    token_weight_rules: &[NullspaceTokenWeightRule],
     nullspace_rel_lam: f64,
     block_diagonal: bool,
     projector_path: Option<&str>,
@@ -153,14 +167,24 @@ pub(super) fn build_solver_nullspace_projectors(
 
     let mut attn_samples: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
     let mut ffn_samples: BTreeMap<usize, Vec<Vec<f32>>> = BTreeMap::new();
+    let mut sample_weights: Vec<f64> = Vec::new();
+    let mut tok_w_cache: HashMap<u32, f64> = HashMap::new();
     let mut tokens_collected = 0usize;
-    for (ti, text) in nullspace_traces.iter().enumerate() {
-        let prompt_ids = encode_raw_prompt(tokenizer, text, bos_token)?;
+    for (ti, spec) in nullspace_traces.iter().enumerate() {
+        let prompt_ids = encode_raw_prompt(tokenizer, &spec.text, bos_token)?;
         if prompt_ids.is_empty() {
             return Err(LqlError::Execution(format!(
                 "solve_head_delta: nullspace trace {ti} encoded to zero tokens"
             )));
         }
+        let tw = compute_trace_token_weights(
+            tokenizer,
+            &prompt_ids,
+            spec.weight,
+            token_weight_rules,
+            &mut tok_w_cache,
+        )?;
+        sample_weights.extend(tw);
         tokens_collected += prompt_ids.len();
         let mut kv = v3_continuation(runtime)?.build();
         let mut tap_out = BatchTapOutput::default();
@@ -218,7 +242,11 @@ pub(super) fn build_solver_nullspace_projectors(
                         .iter()
                         .map(|r| r[hi * hd..(hi + 1) * hd].to_vec())
                         .collect();
-                    NullspaceProjector::from_activations(&h_samples, nullspace_rel_lam)
+                    NullspaceProjector::from_weighted_activations(
+                        &h_samples,
+                        &sample_weights,
+                        nullspace_rel_lam,
+                    )
                 })
                 .collect();
             attn_projectors.insert(
@@ -229,13 +257,21 @@ pub(super) fn build_solver_nullspace_projectors(
                 },
             );
         } else {
-            let proj = NullspaceProjector::from_activations(samples, nullspace_rel_lam)?;
+            let proj = NullspaceProjector::from_weighted_activations(
+                samples,
+                &sample_weights,
+                nullspace_rel_lam,
+            )?;
             attn_projectors.insert(l, AttnLayerProjector::Coupled(proj));
         }
     }
     let mut ffn_projectors = BTreeMap::new();
     for (&l, samples) in &ffn_samples {
-        let proj = NullspaceProjector::from_activations(samples, nullspace_rel_lam)?;
+        let proj = NullspaceProjector::from_weighted_activations(
+            samples,
+            &sample_weights,
+            nullspace_rel_lam,
+        )?;
         ffn_projectors.insert(l, proj);
     }
 
@@ -261,6 +297,7 @@ pub(super) fn build_solver_nullspace_projectors(
         attn_samples,
         ffn_projectors,
         ffn_samples,
+        sample_weights,
         tokens_collected,
         saved_projector_path,
     }))
@@ -478,6 +515,7 @@ fn load_projectors_from_file(
         attn_samples: BTreeMap::new(),
         ffn_projectors,
         ffn_samples: BTreeMap::new(),
+        sample_weights: Vec::new(),
         tokens_collected,
         saved_projector_path: None,
     })

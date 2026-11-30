@@ -64,7 +64,7 @@ pub mod operations {
         HeadMaskProbe, LogitDiffReport, MarginFlipEvent, MultiDiffLogitDiffEntry,
         MultiDiffLogitDiffReport, MultiLogitDiffEntry, MultiLogitDiffReport, NpyDescr,
         NullspaceModuleStat, NullspaceProjectOptions, NullspaceProjectReport, NullspaceSpaceStat,
-        OperandValues, OverlayTargetSpec, Prediction, Predictions, ProjectOutSummary, SeqKlBucket,
+        NullspaceTokenWeightRule, NullspaceTraceSpec, OperandValues, OverlayTargetSpec, Prediction, Predictions, ProjectOutSummary, SeqKlBucket,
         SeqKlPosition, SeqKlTeacher, SoftPromptSummary, SolveHeadDeltaOptions,
         SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint,
         SolvedColumnDeltaStat, SolvedHeadDeltaStat, SolvedProbeOutcome, SolvedProtectedSummary,

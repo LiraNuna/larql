@@ -23,6 +23,7 @@ use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, Prep
 use larql_vindex::format::vindex3::opplan::LayerFfn;
 use serde::Serialize;
 
+use super::nullspace_math::{NullspaceTokenWeightRule, NullspaceTraceSpec};
 use super::solve_head_math::{
     assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes, dot_slice_f64,
     group_unique_prompts, observe_probes_dedup,
@@ -73,7 +74,9 @@ pub struct SolveHeadDeltaOptions {
     pub dry_run: bool,
     /// Optional protected text traces used to build per-layer AlphaEdit nullspace projectors
     /// `P_⊥^(L) = λ (C_prot^(L) + λ I)^(-1)` directly inside the solver (`ΔW = ΔZ · P_⊥`).
-    pub nullspace_traces: Vec<String>,
+    pub nullspace_traces: Vec<NullspaceTraceSpec>,
+    /// Optional token-level covariance upweighting rules (e.g. `contains_any: [".", "\n", ":"]`).
+    pub nullspace_token_weights: Vec<NullspaceTokenWeightRule>,
     /// Relative ridge damping `λ = nullspace_rel_lam * (tr(C) / d)` (default `0.02`).
     pub nullspace_rel_lam: f64,
     /// Build/apply independent per-head `d_h × d_h` block-diagonal projectors (`~256×` faster!).
@@ -351,6 +354,7 @@ impl Session {
             &head_dim_by_layer,
             &ffn_cols_by_layer,
             &opts.nullspace_traces,
+            &opts.nullspace_token_weights,
             opts.nullspace_rel_lam,
             opts.nullspace_block_diagonal,
             opts.projector_path.as_deref(),
