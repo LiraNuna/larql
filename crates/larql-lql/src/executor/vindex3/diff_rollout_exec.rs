@@ -9,7 +9,10 @@ use larql_kv::CanonicalKvState;
 use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::kv::KvState;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
-use larql_vindex::format::vindex3::opplan::exec::{prefill_prepared, prefill_prepared_embeds};
+use larql_vindex::format::vindex3::opplan::exec::{
+    prefill_prepared, prefill_prepared_embeds, prefill_prepared_observed_with_taps,
+    BatchTapOutput, BatchTapRequest,
+};
 use larql_vindex::tokenizers::Tokenizer;
 use sha2::{Digest, Sha256};
 
@@ -152,7 +155,8 @@ pub(super) fn build_stop_sets(
 }
 
 /// Run greedy rollouts across one or more cutoffs of the same `full_ids`, sharing ONE incremental
-/// `CanonicalKvState` prefill when `cuts.len() > 1` (zero redundant prefill tokens!).
+/// `CanonicalKvState` prefill when `cuts.len() > 1` and optionally sharing frozen `0..dirty_layer`
+/// continuation states across Reference and Candidate checkpoints (`first_dirty_layer` resume).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_shared_multi_anchor_rollouts(
     runtime: &V3Runtime,
@@ -160,6 +164,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
     prepared_cache: &PreparedCache,
     cache_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&SoftPromptState>,
+    dirty_ctx: Option<(&str, usize)>,
     tokenizer: &Tokenizer,
     full_ids: &[u32],
     cuts_in_order: &[usize],
@@ -168,7 +173,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
     stop_strings: &[String],
     closure_token_id: Option<u32>,
     sim_bf16: bool,
-) -> Result<Vec<CachedRefRollout>, LqlError> {
+) -> Result<Vec<(CachedRefRollout, bool)>, LqlError> {
     if cuts_in_order.is_empty() {
         return Ok(Vec::new());
     }
@@ -181,6 +186,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
                 prepared_cache,
                 cache_key,
                 soft_prompt,
+                dirty_ctx,
                 tokenizer,
                 &full_ids[..cut],
                 max_new_tokens,
@@ -196,25 +202,104 @@ pub(super) fn run_shared_multi_anchor_rollouts(
     // Sort indices by ascending cutoff so ONE `CanonicalKvState` advances strictly forward!
     let mut order: Vec<usize> = (0..cuts_in_order.len()).collect();
     order.sort_by_key(|&i| cuts_in_order[i]);
+    let effective_dirty = dirty_ctx.filter(|_| soft_prompt.is_none());
 
     with_sim_bf16_residual(sim_bf16, || {
+        // Fast path: if every anchor cutoff already has a frozen `0..dirty_layer` KV snapshot in RAM,
+        // resume each anchor directly from `dirty_layer` (skipping `0..dirty_layer` completely!).
+        if let Some((pfp, dl)) = effective_dirty {
+            let pcache = prepared_cache.prefix();
+            let all_cached = cuts_in_order.iter().all(|&cut| {
+                pcache
+                    .get_dirty_prefix_kv(pfp, dl, sim_bf16, &full_ids[..cut])
+                    .is_some()
+            });
+            if all_cached {
+                let mut out = Vec::with_capacity(cuts_in_order.len());
+                for &cut in cuts_in_order {
+                    let (mut kv, logits, resumed) = prefix_cache::prefill_with_dirty_layer_cache(
+                        runtime,
+                        ops,
+                        pcache,
+                        pfp,
+                        dl,
+                        sim_bf16,
+                        &full_ids[..cut],
+                    )?;
+                    let trace = decode_from_kv(
+                        runtime,
+                        ops,
+                        tokenizer,
+                        &mut kv,
+                        logits,
+                        &full_ids[..cut],
+                        max_new_tokens,
+                        stop_ids,
+                        stop_strings,
+                        closure_token_id,
+                    )?;
+                    out.push((trace, resumed));
+                }
+                return Ok(out);
+            }
+        }
+
         let mut shared_kv = CanonicalKvState::new();
         if let Some(sp) = soft_prompt {
             prefill_prepared_embeds(runtime.plan(), ops, &sp.embeds, runtime.backend(), &mut shared_kv)
                 .map_err(|e| LqlError::exec("diff_rollout soft-prompt prefill failed", e))?;
         }
-        let mut results: Vec<Option<CachedRefRollout>> = vec![None; cuts_in_order.len()];
+        let mut results: Vec<Option<(CachedRefRollout, bool)>> = vec![None; cuts_in_order.len()];
         let mut prev_cut = 0usize;
         let mut prev_logits: Option<Vec<f32>> = None;
+        let mut accum_layer_rows: Vec<Vec<f32>> = Vec::new();
 
         for idx in order {
             let cut = cuts_in_order[idx];
             if cut > prev_cut {
                 let delta = &full_ids[prev_cut..cut];
-                let l = prefill_prepared(runtime.plan(), ops, delta, runtime.backend(), &mut shared_kv)
-                    .map_err(|e| LqlError::exec("diff_rollout shared incremental prefill failed", e))?
-                    .logits
-                    .ok_or_else(|| LqlError::Execution("component carries no output head".into()))?;
+                let l = if let Some((pfp, dl)) = effective_dirty {
+                    let req = BatchTapRequest {
+                        layer_inputs: std::collections::BTreeSet::from([dl]),
+                        ..Default::default()
+                    };
+                    let mut taps = BatchTapOutput::default();
+                    let out = prefill_prepared_observed_with_taps(
+                        runtime.plan(),
+                        ops,
+                        delta,
+                        runtime.backend(),
+                        &mut shared_kv,
+                        &mut |_| Ok(()),
+                        Some((&req, &mut taps)),
+                    )
+                    .map_err(|e| LqlError::exec("diff_rollout shared dirty-tap prefill failed", e))?;
+                    if let Some(rows) = taps.layer_inputs.remove(&dl) {
+                        accum_layer_rows.extend(rows);
+                        if accum_layer_rows.len() == cut {
+                            prepared_cache.prefix().put_dirty_prefix_kv(
+                                pfp,
+                                dl,
+                                sim_bf16,
+                                full_ids[..cut].to_vec(),
+                                shared_kv.clone(),
+                                accum_layer_rows.clone(),
+                            );
+                        }
+                    }
+                    out.logits.ok_or_else(|| {
+                        LqlError::Execution("component carries no output head".into())
+                    })?
+                } else {
+                    prefill_prepared(runtime.plan(), ops, delta, runtime.backend(), &mut shared_kv)
+                        .map_err(|e| {
+                            LqlError::exec("diff_rollout shared incremental prefill failed", e)
+                        })?
+                        .logits
+                        .ok_or_else(|| {
+                            LqlError::Execution("component carries no output head".into())
+                        })?
+                };
                 prev_cut = cut;
                 prev_logits = Some(l);
             }
@@ -234,7 +319,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
                 stop_strings,
                 closure_token_id,
             )?;
-            results[idx] = Some(trace);
+            results[idx] = Some((trace, false));
         }
         Ok(results.into_iter().map(|r| r.expect("populated anchor")).collect())
     })
@@ -247,6 +332,7 @@ pub(super) fn run_tracked_greedy(
     prepared_cache: &PreparedCache,
     cache_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&SoftPromptState>,
+    dirty_ctx: Option<(&str, usize)>,
     tokenizer: &Tokenizer,
     prompt_ids: &[u32],
     max_new_tokens: usize,
@@ -254,9 +340,23 @@ pub(super) fn run_tracked_greedy(
     stop_strings: &[String],
     closure_token_id: Option<u32>,
     sim_bf16: bool,
-) -> Result<CachedRefRollout, LqlError> {
+) -> Result<(CachedRefRollout, bool), LqlError> {
     with_sim_bf16_residual(sim_bf16, || {
-        let (mut kv, logits): (Box<dyn KvState>, Vec<f32>) = if !sim_bf16 {
+        let (mut kv, logits, resumed): (Box<dyn KvState>, Vec<f32>, bool) = if let Some((pfp, dl)) =
+            dirty_ctx.filter(|_| {
+                soft_prompt.is_none() && prefix_cache::plan_supports_prefix_cache(runtime)
+            }) {
+            let (state, l, res) = prefix_cache::prefill_with_dirty_layer_cache(
+                runtime,
+                ops,
+                prepared_cache.prefix(),
+                pfp,
+                dl,
+                sim_bf16,
+                prompt_ids,
+            )?;
+            (Box::new(state), l, res)
+        } else if !sim_bf16 {
             if let Some(wkey) = cache_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime))
             {
                 let pkey = prepared_cache.prefix_key(wkey.clone());
@@ -268,14 +368,16 @@ pub(super) fn run_tracked_greedy(
                     soft_prompt,
                     prompt_ids,
                 )?;
-                (Box::new(state), l)
+                (Box::new(state), l, false)
             } else {
-                prefill_fresh(runtime, ops, soft_prompt, prompt_ids)?
+                let (st, l) = prefill_fresh(runtime, ops, soft_prompt, prompt_ids)?;
+                (st, l, false)
             }
         } else {
-            prefill_fresh(runtime, ops, soft_prompt, prompt_ids)?
+            let (st, l) = prefill_fresh(runtime, ops, soft_prompt, prompt_ids)?;
+            (st, l, false)
         };
-        decode_from_kv(
+        let trace = decode_from_kv(
             runtime,
             ops,
             tokenizer,
@@ -286,7 +388,8 @@ pub(super) fn run_tracked_greedy(
             stop_ids,
             stop_strings,
             closure_token_id,
-        )
+        )?;
+        Ok((trace, resumed))
     })
 }
 
@@ -426,6 +529,7 @@ pub(super) fn compare_rollouts(
     c: &CachedRefRollout,
     ref_self: Option<&CachedRefRollout>,
     ref_cached: bool,
+    prefill_resumed: bool,
     borderline_margin: f32,
     low_margin_thr: f32,
     include_text: bool,
@@ -515,6 +619,7 @@ pub(super) fn compare_rollouts(
         full_prompt_tokens,
         anchor_matched,
         ref_cached,
+        prefill_resumed,
         ref_tokens: r.generated_ids.len(),
         cand_tokens: c.generated_ids.len(),
         ref_stopped_reason: r.stopped_reason.clone(),

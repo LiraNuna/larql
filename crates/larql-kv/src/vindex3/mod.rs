@@ -169,6 +169,30 @@ impl CanonicalKvState {
     pub fn geometry(&self) -> Vec<LayerKvGeometry> {
         self.geometry.iter().flatten().cloned().collect()
     }
+
+    /// Reset continuation state for all layers `>= start_layer` (clearing KV matrices, zeroing
+    /// recurrent buffers, and emptying latent rows) and rewind `position` to `0`, while preserving
+    /// layers `0..start_layer` verbatim.
+    ///
+    /// Used to share frozen `0..start_layer` prefill continuation states across checkpoints whose
+    /// earliest weight edit is at `start_layer`: after calling `reset_layers_from(start_layer)`,
+    /// resuming a prefill from `ResumePoint { next_layer: start_layer, hidden: layer_inputs }`
+    /// recomputes only `start_layer..num_layers` at positions `0..tokens.len()` and restores
+    /// `position == tokens.len()`.
+    pub fn reset_layers_from(&mut self, start_layer: usize) {
+        for slot in self.cache.layers.iter_mut().skip(start_layer) {
+            *slot = None;
+        }
+        for rs in self.recurrent.iter_mut().skip(start_layer).flatten() {
+            for bi in 0..rs.len() {
+                rs.buffer_mut(bi).cells_mut().fill(0.0);
+            }
+        }
+        for lat in self.latent.iter_mut().skip(start_layer).flatten() {
+            *lat = LatentKvRows::default();
+        }
+        self.cache.next_position = 0;
+    }
 }
 
 impl KvState for CanonicalKvState {

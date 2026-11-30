@@ -19,8 +19,9 @@ use super::diff_rollout_exec::{
     rollout_cache_key, run_shared_multi_anchor_rollouts, ResolvedAnchor,
 };
 use super::diff_seq_kl_math::DEFAULT_BORDERLINE_MARGIN;
+use super::disk_cache::prefix_state_fingerprint;
 use super::generate::{GreedyPromptSpec, GreedyStopToken};
-use super::ref_overlay::resolve_diff_ref;
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
 use super::{prepared_operands_for_session, PreparedCache, PreparedCacheKey, SoftPromptState, V3Runtime};
 use crate::error::LqlError;
 use crate::executor::Session;
@@ -111,6 +112,7 @@ pub struct DiffRolloutItem {
     pub full_prompt_tokens: usize,
     pub anchor_matched: bool,
     pub ref_cached: bool,
+    pub prefill_resumed: bool,
     pub ref_tokens: usize,
     pub cand_tokens: usize,
     pub ref_stopped_reason: String,
@@ -203,6 +205,7 @@ pub struct DiffRolloutReport {
     pub ref_closed_count: usize,
     pub cand_closed_count: usize,
     pub ref_cached_count: usize,
+    pub prefill_resumed_count: usize,
     pub items: Vec<DiffRolloutItem>,
     pub elapsed_ms: f64,
 }
@@ -236,9 +239,25 @@ impl Session {
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
             self.v3_text_program("DIFF ROLLOUT")?;
         let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
-        let (cand_ops, _, cand_key) =
+        let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
+        let dirty_ctx: Option<(String, usize)> = if soft_prompt.is_none() {
+            first_dirty_layer_between(
+                runtime,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            )
+            .filter(|&l| l > 0)
+            .and_then(|l| {
+                prefix_state_fingerprint(runtime.plan(), Some(&ref_state.key), None, l)
+                    .map(|fp| (fp, l))
+            })
+        } else {
+            None
+        };
 
         let (stop_ids, stop_strings) = build_stop_sets(tokenizer, &opts.stop_tokens);
         let closure_token_id = opts
@@ -268,6 +287,7 @@ impl Session {
                 &cand_ops,
                 cand_key.as_ref(),
                 soft_prompt.as_deref(),
+                dirty_ctx.as_ref().map(|(fp, l)| (fp.as_str(), *l)),
                 bos_token,
                 &opts.prompts[pi],
                 opts.prompt_starts.get(pi).and_then(Option::as_ref).or(opts.default_start.as_ref()),
@@ -326,6 +346,7 @@ impl Session {
         let mut ref_closed_count = 0usize;
         let mut cand_closed_count = 0usize;
         let mut ref_cached_count = 0usize;
+        let mut prefill_resumed_count = 0usize;
         let mut closure_drift_sum = 0.0f64;
         let mut closure_drift_steps = 0usize;
         let mut max_abs_closure_drift: Option<f32> = None;
@@ -344,6 +365,9 @@ impl Session {
             for item in pr.items {
                 if item.ref_cached {
                     ref_cached_count += 1;
+                }
+                if item.prefill_resumed {
+                    prefill_resumed_count += 1;
                 }
                 tot_low_margin_steps += item.low_margin_steps;
                 if item.min_cand_margin < global_min_margin {
@@ -445,6 +469,7 @@ impl Session {
             ref_closed_count,
             cand_closed_count,
             ref_cached_count,
+            prefill_resumed_count,
             items,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
@@ -460,6 +485,7 @@ fn eval_prompt_anchors(
     cand_ops: &larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands,
     cand_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&SoftPromptState>,
+    dirty_ctx: Option<(&str, usize)>,
     bos_token: Option<u32>,
     spec: &GreedyPromptSpec,
     single_spec: Option<&RolloutStartSpec>,
@@ -520,6 +546,7 @@ fn eval_prompt_anchors(
             prepared_cache,
             Some(&ref_state.key),
             None,
+            dirty_ctx,
             tokenizer,
             &full_ids,
             &miss_cuts,
@@ -529,7 +556,7 @@ fn eval_prompt_anchors(
             closure_token_id,
             sim_bf16_ref,
         )?;
-        for ((ai, rkey), trace) in miss_idx.into_iter().zip(miss_keys).zip(fresh) {
+        for ((ai, rkey), (trace, _)) in miss_idx.into_iter().zip(miss_keys).zip(fresh) {
             let arc = prepared_cache.put_rollout_ref(&ref_state.state_fp, rkey, trace);
             ref_traces[ai] = Some(arc);
         }
@@ -566,6 +593,7 @@ fn eval_prompt_anchors(
                 prepared_cache,
                 Some(&ref_state.key),
                 None,
+                dirty_ctx,
                 tokenizer,
                 &full_ids,
                 &s_miss_cuts,
@@ -575,14 +603,14 @@ fn eval_prompt_anchors(
                 closure_token_id,
                 true,
             )?;
-            for ((ai, skey), trace) in s_miss_idx.into_iter().zip(s_miss_keys).zip(fresh) {
+            for ((ai, skey), (trace, _)) in s_miss_idx.into_iter().zip(s_miss_keys).zip(fresh) {
                 let arc = prepared_cache.put_rollout_ref(&ref_state.state_fp, skey, trace);
                 ref_self_traces[ai] = Some(arc);
             }
         }
     }
 
-    // 3. Candidate rollouts across all anchors sharing ONE incremental prefill!
+    // 3. Candidate rollouts across all anchors (sharing `0..dirty_layer` prefill KV when cached!).
     let all_cuts: Vec<usize> = anchors.iter().map(|a| a.cut).collect();
     let cand_traces = run_shared_multi_anchor_rollouts(
         runtime,
@@ -590,6 +618,7 @@ fn eval_prompt_anchors(
         prepared_cache,
         cand_key,
         soft_prompt,
+        dirty_ctx,
         tokenizer,
         &full_ids,
         &all_cuts,
@@ -610,7 +639,7 @@ fn eval_prompt_anchors(
 
     for (ai, anch) in anchors.into_iter().enumerate() {
         let r = ref_traces[ai].as_ref().expect("ref trace");
-        let c = &cand_traces[ai];
+        let (c, prefill_resumed) = &cand_traces[ai];
         let rs = ref_self_traces[ai].as_deref();
         let item_id = if multi_mode {
             format!("{}@{}", spec.id, anch.label.as_deref().unwrap_or("a"))
@@ -627,6 +656,7 @@ fn eval_prompt_anchors(
             c,
             rs,
             ref_cached_flags[ai],
+            *prefill_resumed,
             borderline_margin,
             low_margin_thr,
             include_text,

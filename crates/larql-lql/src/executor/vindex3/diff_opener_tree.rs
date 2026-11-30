@@ -15,13 +15,17 @@ use larql_inference::vindex3::{LogitsSession, Vindex3Session};
 use larql_kv::CanonicalKvState;
 use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
-use larql_vindex::format::vindex3::opplan::exec::{prefill_prepared, prefill_prepared_embeds};
+use larql_vindex::format::vindex3::opplan::exec::{
+    prefill_prepared, prefill_prepared_embeds, prefill_prepared_observed_resumed, Plane,
+    ResumePoint,
+};
 use larql_vindex::tokenizers::Tokenizer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::disk_cache::prefix_state_fingerprint;
 use super::generate::GreedyPromptSpec;
-use super::ref_overlay::resolve_diff_ref;
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
 use super::{
     encode_raw_prompt, prefix_cache, prepared_operands_for_session, PreparedCache,
     PreparedCacheKey, SoftPromptState, V3Runtime,
@@ -105,6 +109,7 @@ pub struct OpenerTreePromptReport {
     pub id: String,
     pub prompt_tokens: usize,
     pub ref_cached: bool,
+    pub prefill_resumed: bool,
     pub top1_ref_path: String,
     pub top1_cand_path: String,
     pub top1_changed: bool,
@@ -130,6 +135,7 @@ pub struct DiffOpenerTreeReport {
     pub flag_delta: f32,
     pub prompts_evaluated: usize,
     pub ref_cached_count: usize,
+    pub prefill_resumed_count: usize,
     pub top1_changed_count: usize,
     pub mean_tv_dist: f32,
     pub total_emerging_flags: usize,
@@ -167,9 +173,25 @@ impl Session {
             ));
         }
         let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
-        let (cand_ops, _, cand_key) =
+        let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
+        let dirty_ctx: Option<(String, usize)> = if soft_prompt.is_none() {
+            first_dirty_layer_between(
+                runtime,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            )
+            .filter(|&l| l > 0)
+            .and_then(|l| {
+                prefix_state_fingerprint(runtime.plan(), Some(&ref_state.key), None, l)
+                    .map(|fp| (fp, l))
+            })
+        } else {
+            None
+        };
 
         let n_prompts = opts.prompts.len();
         let workers_used = opts.workers.max(1).min(n_prompts);
@@ -183,6 +205,7 @@ impl Session {
                 &cand_ops,
                 cand_key.as_ref(),
                 soft_prompt.as_deref(),
+                dirty_ctx.as_ref().map(|(fp, l)| (fp.as_str(), *l)),
                 bos_token,
                 &opts.prompts[pi],
                 depth,
@@ -224,6 +247,7 @@ impl Session {
         };
 
         let mut ref_cached_count = 0usize;
+        let mut prefill_resumed_count = 0usize;
         let mut top1_changed_count = 0usize;
         let mut tv_sum = 0.0f64;
         let mut total_emerging_flags = 0usize;
@@ -236,6 +260,9 @@ impl Session {
         for it in &items {
             if it.ref_cached {
                 ref_cached_count += 1;
+            }
+            if it.prefill_resumed {
+                prefill_resumed_count += 1;
             }
             if it.top1_changed {
                 top1_changed_count += 1;
@@ -275,6 +302,7 @@ impl Session {
             flag_delta: opts.flag_delta,
             prompts_evaluated: n_prompts,
             ref_cached_count,
+            prefill_resumed_count,
             top1_changed_count,
             mean_tv_dist: (tv_sum / denom) as f32,
             total_emerging_flags,
@@ -298,6 +326,7 @@ fn eval_prompt_tree(
     cand_ops: &PreparedOperands,
     cand_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&SoftPromptState>,
+    dirty_ctx: Option<(&str, usize)>,
     bos_token: Option<u32>,
     spec: &GreedyPromptSpec,
     depth: usize,
@@ -323,12 +352,13 @@ fn eval_prompt_tree(
         {
             (hit, true)
         } else {
-            let built = build_opener_tree(
+            let (built, _) = build_opener_tree(
                 runtime,
                 &ref_state.ops,
                 prepared_cache,
                 Some(&ref_state.key),
                 None,
+                dirty_ctx,
                 &prompt_ids,
                 depth,
                 branch,
@@ -338,12 +368,13 @@ fn eval_prompt_tree(
             (built, false)
         };
 
-    let cand_tree = build_opener_tree(
+    let (cand_tree, prefill_resumed) = build_opener_tree(
         runtime,
         cand_ops,
         prepared_cache,
         cand_key,
         soft_prompt,
+        dirty_ctx,
         &prompt_ids,
         depth,
         branch,
@@ -427,6 +458,7 @@ fn eval_prompt_tree(
         id: spec.id.clone(),
         prompt_tokens: prompt_ids.len(),
         ref_cached,
+        prefill_resumed,
         top1_ref_path,
         top1_cand_path,
         top1_changed,
@@ -447,28 +479,85 @@ fn build_opener_tree(
     prepared_cache: &PreparedCache,
     cache_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&SoftPromptState>,
+    dirty_ctx: Option<(&str, usize)>,
     prompt_ids: &[u32],
     depth: usize,
     branch: usize,
     sim_bf16: bool,
-) -> Result<CachedOpenerTree, LqlError> {
+) -> Result<(CachedOpenerTree, bool), LqlError> {
     with_sim_bf16_residual(sim_bf16, || {
-        let (root_kv, root_logits) = if !sim_bf16 {
+        let (root_kv, root_logits, resumed) = if let Some((pfp, dl)) =
+            dirty_ctx.filter(|_| soft_prompt.is_none())
+        {
+            // For depth == 1 (no KV needed after root), also try disk/RAM prefix layer_L cache!
+            if depth == 1 && !sim_bf16 {
+                if let Some((rl, ckpt)) = prepared_cache.get_prefix_layer_at_most(
+                    runtime.plan(),
+                    cache_key,
+                    soft_prompt,
+                    prompt_ids,
+                    dl,
+                ) {
+                    let mut dummy_kv = CanonicalKvState::new();
+                    let out = prefill_prepared_observed_resumed(
+                        runtime.plan(),
+                        ops,
+                        prompt_ids,
+                        runtime.backend(),
+                        &mut dummy_kv,
+                        Some(ResumePoint {
+                            next_layer: rl,
+                            hidden: Plane::Rows(ckpt.rows.clone()),
+                        }),
+                        &mut |_| Ok(()),
+                        None,
+                    )
+                    .map_err(|e| LqlError::exec("diff_opener_tree depth-1 resume failed", e))?;
+                    let logits = out
+                        .logits
+                        .ok_or_else(|| LqlError::Execution("component carries no output head".into()))?;
+                    (dummy_kv, logits, true)
+                } else {
+                    prefix_cache::prefill_with_dirty_layer_cache(
+                        runtime,
+                        ops,
+                        prepared_cache.prefix(),
+                        pfp,
+                        dl,
+                        sim_bf16,
+                        prompt_ids,
+                    )?
+                }
+            } else {
+                prefix_cache::prefill_with_dirty_layer_cache(
+                    runtime,
+                    ops,
+                    prepared_cache.prefix(),
+                    pfp,
+                    dl,
+                    sim_bf16,
+                    prompt_ids,
+                )?
+            }
+        } else if !sim_bf16 {
             if let Some(wkey) = cache_key {
                 let pkey = prepared_cache.prefix_key(wkey.clone());
-                prefix_cache::prefill_for_generate_cached(
+                let (kv, l) = prefix_cache::prefill_for_generate_cached(
                     runtime,
                     ops,
                     prepared_cache.prefix(),
                     &pkey,
                     soft_prompt,
                     prompt_ids,
-                )?
+                )?;
+                (kv, l, false)
             } else {
-                prefill_canonical(runtime, ops, soft_prompt, prompt_ids)?
+                let (kv, l) = prefill_canonical(runtime, ops, soft_prompt, prompt_ids)?;
+                (kv, l, false)
             }
         } else {
-            prefill_canonical(runtime, ops, soft_prompt, prompt_ids)?
+            let (kv, l) = prefill_canonical(runtime, ops, soft_prompt, prompt_ids)?;
+            (kv, l, false)
         };
 
         let mut paths = Vec::new();
@@ -483,7 +572,7 @@ fn build_opener_tree(
             branch,
             &mut paths,
         )?;
-        Ok(CachedOpenerTree { paths })
+        Ok((CachedOpenerTree { paths }, resumed))
     })
 }
 
