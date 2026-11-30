@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use larql_vindex::format::vindex3::export_delta::{
+    apply_overlay_delta as vindex_apply_overlay_delta,
+    export_overlay_delta as vindex_export_overlay_delta, ApplyDeltaReport, SparseDeltaExportReport,
+};
 use larql_vindex::format::vindex3::export_safetensors::{
     export_safetensors as vindex_export_safetensors, LiveTensorOverrides, SafetensorsExportOptions,
     SafetensorsExportReport, DEFAULT_MAX_SHARD_BYTES,
@@ -101,6 +105,80 @@ impl Session {
 
         vindex_export_safetensors(root, Path::new(output), &opts)
             .map_err(|e| LqlError::Execution(format!("{STATEMENT} failed: {e}")))
+    }
+
+    /// Export ONLY the tensors modified in the active overlay (or modified relative to the active
+    /// `set_ref_overlay` when `diff_ref == true`) into a compact `~16–32 MB` `.safetensors` patch
+    /// file ready for fast LAN sync and [`Session::apply_overlay_delta`].
+    pub fn export_overlay_delta(
+        &self,
+        output_file: &str,
+        diff_ref: bool,
+    ) -> Result<SparseDeltaExportReport, LqlError> {
+        let (root, overlay, prepared_cache) = match &self.backend {
+            Backend::Vindex3 {
+                path,
+                overlay,
+                prepared_cache,
+                ..
+            } => (path.as_path(), overlay, prepared_cache),
+            Backend::None => return Err(LqlError::NoBackend),
+            Backend::Vindex { .. } | Backend::Weight { .. } | Backend::Remote { .. } => {
+                return Err(LqlError::Execution(
+                    "export_overlay_delta requires a bound VINDEX3 container".into(),
+                ));
+            }
+        };
+        if overlay.has_knowledge_state() {
+            return Err(LqlError::Execution(
+                "export_overlay_delta refused: knowledge edits are pending".into(),
+            ));
+        }
+
+        let mut live_map: LiveTensorOverrides = BTreeMap::new();
+        if let Ok(Some(view)) = overlay.live_weights() {
+            for tensor in view.tensors() {
+                live_map.insert(
+                    (tensor.object.clone(), tensor.tensor.clone()),
+                    (Arc::clone(&tensor.bytes), tensor.sha256.clone()),
+                );
+            }
+        }
+        let ref_map: Option<LiveTensorOverrides> = if diff_ref {
+            prepared_cache.ref_overlay().map(|rov| {
+                let mut m = BTreeMap::new();
+                for tensor in rov.overlay.tensors() {
+                    m.insert(
+                        (tensor.object.clone(), tensor.tensor.clone()),
+                        (Arc::clone(&tensor.bytes), tensor.sha256.clone()),
+                    );
+                }
+                m
+            })
+        } else {
+            None
+        };
+
+        vindex_export_overlay_delta(root, Path::new(output_file), &live_map, ref_map.as_ref())
+            .map_err(|e| LqlError::Execution(format!("export_overlay_delta failed: {e}")))
+    }
+
+    /// Apply a sparse `.safetensors` delta file exported by [`Session::export_overlay_delta`] onto
+    /// `base_checkpoint`, writing a complete bit-exact Hugging Face checkpoint to `output_dir`.
+    pub fn apply_overlay_delta(
+        &self,
+        base_checkpoint: &str,
+        delta_file: &str,
+        output_dir: &str,
+        overwrite: bool,
+    ) -> Result<ApplyDeltaReport, LqlError> {
+        vindex_apply_overlay_delta(
+            Path::new(base_checkpoint),
+            Path::new(delta_file),
+            Path::new(output_dir),
+            overwrite,
+        )
+        .map_err(|e| LqlError::Execution(format!("apply_overlay_delta failed: {e}")))
     }
 
     pub(crate) fn exec_export_safetensors(

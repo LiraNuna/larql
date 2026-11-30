@@ -76,6 +76,9 @@ pub mod operations {
     pub use crate::ast::{
         CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,
     };
+    pub use larql_vindex::format::vindex3::export_delta::{
+        ApplyDeltaReport, SparseDeltaExportReport,
+    };
     pub use larql_vindex::format::vindex3::knowledge::{
         HeadInterference, OrthogonalGranularity, OverlayInterferenceReport, OverlayMutationResult,
         TensorInterference,

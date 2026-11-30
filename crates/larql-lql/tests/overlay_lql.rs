@@ -1048,3 +1048,94 @@ fn nullspace_project_overlay_suppresses_protected_output_and_exports_safetensors
         serde_json::json!([INTERMEDIATE, INTERMEDIATE])
     );
 }
+
+#[test]
+fn export_overlay_delta_and_apply_overlay_delta_roundtrip_bit_identically() {
+    use larql_lql::operations::OverlayTargetSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base_ckpt = dir.path().join("base");
+    let ref_ckpt = dir.path().join("ref_champ");
+    let delta_file = dir.path().join("strike.delta.safetensors");
+    let applied_ckpt = dir.path().join("applied_out");
+    for d in [&base_ckpt, &ref_ckpt] {
+        std::fs::create_dir_all(d).unwrap();
+        write_lfm3_config_and_tok(d);
+    }
+    std::fs::write(ref_ckpt.join("modeling_custom.py"), "# custom\n").unwrap();
+
+    let base_w = write_lfm3_shard(&base_ckpt, None, None);
+    let mod_w2: Vec<f32> = base_w.w2_l1.iter().map(|&v| v + 0.08).collect();
+    let mod_o: Vec<f32> = base_w.o_proj_l1.iter().map(|&v| v - 0.06).collect();
+    write_lfm3_shard(&ref_ckpt, Some(&mod_w2), Some(&mod_o));
+
+    let base_vindex = dir.path().join("base.vindex3");
+    encode_checkpoint(&base_ckpt, &base_vindex).unwrap();
+
+    // Mount `ref_ckpt` as BOTH reference and candidate, then mutate ONLY head 0 of `L1.o_proj`.
+    let mut sess = Session::new();
+    sess.execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+    sess.set_ref_overlay(&ref_ckpt.display().to_string()).unwrap();
+    sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ref_ckpt))).unwrap())
+        .unwrap();
+    sess.scale_delta(
+        &[OverlayTargetSpec {
+            layer: Some(1),
+            head: Some(0),
+            ..Default::default()
+        }],
+        0.5,
+    )
+    .unwrap();
+    let expected_ld = sess
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+
+    // Sparse delta vs `ref_ckpt` must export ONLY the 1 modified tensor (`L1.o_proj`), NOT `w2`!
+    let exp = sess
+        .export_overlay_delta(&delta_file.display().to_string(), true)
+        .unwrap();
+    assert!(exp.diffed_against_ref);
+    assert_eq!(
+        exp.tensor_count, 1,
+        "only L1.o_proj changed relative to ref_ckpt, got {:?}",
+        exp.tensors
+    );
+    assert!(delta_file.is_file());
+
+    // Apply sparse delta onto `ref_ckpt` -> must copy `modeling_custom.py` & match logits bit-for-bit!
+    let app = sess
+        .apply_overlay_delta(
+            &ref_ckpt.display().to_string(),
+            &delta_file.display().to_string(),
+            &applied_ckpt.display().to_string(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(app.tensors_replaced, 1);
+    assert!(applied_ckpt.join("modeling_custom.py").is_file());
+
+    let mut check = Session::new();
+    check
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
+        .unwrap();
+    check
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&applied_ckpt))).unwrap())
+        .unwrap();
+    let reloaded_ld = check
+        .logit_diff(
+            "alpha beta",
+            DlaTarget::Text("gamma".into()),
+            DlaTarget::Text("alpha".into()),
+        )
+        .unwrap();
+    assert_eq!(
+        reloaded_ld.logit_diff.to_bits(),
+        expected_ld.logit_diff.to_bits()
+    );
+}

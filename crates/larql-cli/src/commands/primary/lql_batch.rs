@@ -635,6 +635,48 @@ fn exec_probe(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&summary).map_err(|e| e.to_string())
         }
+        "export_overlay_delta" => {
+            let output = rec
+                .output
+                .as_deref()
+                .or(rec.path.as_deref())
+                .ok_or_else(|| {
+                    "`export_overlay_delta` requires `output` (or `path`) .safetensors file path"
+                        .to_string()
+                })?;
+            let diff_ref = rec.diff_ref.unwrap_or(true);
+            let report = session
+                .export_overlay_delta(output, diff_ref)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
+        "apply_overlay_delta" => {
+            let base = rec
+                .base_checkpoint
+                .as_deref()
+                .or(rec.path_a.as_deref())
+                .ok_or_else(|| {
+                    "`apply_overlay_delta` requires `base_checkpoint` (or `base`) directory"
+                        .to_string()
+                })?;
+            let delta = rec
+                .delta_file
+                .as_deref()
+                .or(rec.path_b.as_deref())
+                .or(rec.path.as_deref())
+                .ok_or_else(|| {
+                    "`apply_overlay_delta` requires `delta_file` (or `delta` / `path`)".to_string()
+                })?;
+            let output = rec
+                .output
+                .as_deref()
+                .ok_or_else(|| "`apply_overlay_delta` requires `output` directory".to_string())?;
+            let overwrite = rec.overwrite.unwrap_or(false);
+            let report = session
+                .apply_overlay_delta(base, delta, output, overwrite)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
         "export_overlay_safetensors" | "export_safetensors" => {
             let output = rec
                 .output
