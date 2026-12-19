@@ -56,7 +56,7 @@ pub(crate) const HELP_GROUPS: &[HelpGroup] = &[
     },
     HelpGroup {
         heading: "Server",
-        commands: &["server-capabilities", "serve-session"],
+        commands: &["server-capabilities", "serve-session", "serve-stdio"],
     },
     HelpGroup {
         heading: "Factory",

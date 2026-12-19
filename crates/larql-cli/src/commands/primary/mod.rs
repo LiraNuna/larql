@@ -40,6 +40,7 @@ pub mod run_cmd_speak;
 pub mod run_cmd_vindex3;
 pub mod serve_cmd;
 pub mod serve_resolve;
+pub mod serve_stdio;
 pub mod server_capabilities_cmd;
 #[cfg(unix)]
 pub mod session_service;

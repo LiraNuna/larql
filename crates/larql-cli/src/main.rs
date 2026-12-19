@@ -171,6 +171,11 @@ enum Commands {
     /// log. Not an OS sandbox.
     ServeSession(session_service::ServeSessionArgs),
 
+    #[command(next_help_heading = "Server", name = "serve-stdio")]
+    /// Persistent stdin/stdout JSON-RPC 2.0 / NDJSON worker keeping one
+    /// VINDEX3 session, Base operands, and prefix-trie caches hot across requests.
+    ServeStdio(serve_stdio::ServeStdioArgs),
+
     // ── Build / extract ─────────────────────────────────────────────
     #[command(next_help_heading = "Build")]
     /// Build a .vindex by decompiling a HuggingFace model.
@@ -641,6 +646,7 @@ fn real_main() -> i32 {
 
         #[cfg(unix)]
         Commands::ServeSession(args) => session_service::run(args),
+        Commands::ServeStdio(args) => serve_stdio::run(args),
 
         // ── Factory ──
         Commands::Recipe(cmd) => recipe_cmd::run(cmd),
