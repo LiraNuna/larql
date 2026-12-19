@@ -231,7 +231,7 @@ pub(super) fn forward_final_hidden_capturing(
     prompt_ids: &[u32],
     capture_layer: Option<(usize, &str)>,
 ) -> Result<Vec<f32>, LqlError> {
-    let (hidden, _) = forward_final_hidden_capturing_with_tap(
+    let (hidden, _, _) = forward_final_hidden_capturing_with_tap(
         runtime,
         ops,
         prepared_cache,
@@ -240,11 +240,13 @@ pub(super) fn forward_final_hidden_capturing(
         prompt_ids,
         capture_layer,
         None,
+        None,
     )?;
     Ok(hidden)
 }
 
 pub(super) type EphemeralLayerTap = (usize, Arc<BaseLayerCheckpoint>);
+pub(super) type ForwardTapOut = (Vec<f32>, Option<EphemeralLayerTap>, Option<Vec<f32>>);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward_final_hidden_capturing_with_tap(
@@ -256,7 +258,8 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
     prompt_ids: &[u32],
     capture_layer: Option<(usize, &str)>,
     ephemeral_tap_layer: Option<usize>,
-) -> Result<(Vec<f32>, Option<EphemeralLayerTap>), LqlError> {
+    attn_tap_layer: Option<usize>,
+) -> Result<ForwardTapOut, LqlError> {
     let plan = runtime.plan();
     let want_layer = capture_layer.filter(|&(l, fp)| {
         l > 0
@@ -272,7 +275,7 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
     let run_with_taps = |prefix_len: usize,
                          kv: &mut dyn larql_vindex::format::vindex3::opplan::exec::kv::KvState,
                          do_ephemeral: Option<usize>|
-     -> Result<(Vec<f32>, Option<EphemeralLayerTap>), LqlError> {
+     -> Result<ForwardTapOut, LqlError> {
         let sink_limit = want_layer
             .map(|(l, _)| l)
             .unwrap_or(0)
@@ -283,6 +286,9 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
         }
         if let Some(el) = do_ephemeral {
             tap_req.layer_inputs.insert(el);
+        }
+        if let Some(al) = attn_tap_layer {
+            tap_req.attn_weights.insert(al);
         }
         let mut tap_out = BatchTapOutput::default();
         let mut emb_last: Option<Vec<f32>> = None;
@@ -306,7 +312,7 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
             }
             Ok(())
         };
-        let out = if sink_limit > 0 {
+        let out = if sink_limit > 0 || attn_tap_layer.is_some() {
             prefill_prepared_hidden_resumed(
                 plan,
                 ops,
@@ -322,6 +328,12 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
         }
         .map_err(|e| LqlError::exec("LOGIT DIFF forward pass failed", e))?;
         let hidden = extract_final_hidden(out.exit)?;
+        let attn_row = attn_tap_layer.and_then(|al| {
+            tap_out
+                .attn_weights
+                .remove(&al)
+                .and_then(|mut rows| rows.pop())
+        });
         let eph = do_ephemeral.and_then(|el| {
             let rows = tap_out.layer_inputs.get(&el)?;
             build_ephemeral_ckpt(
@@ -348,7 +360,7 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
                 );
             }
         }
-        Ok((hidden, eph))
+        Ok((hidden, eph, attn_row))
     };
 
     if let Some(wkey) = weight_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime)) {
@@ -356,9 +368,9 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
             weights: wkey.clone(),
             soft_prompt_sha256: soft_prompt.map(|sp| sp.sha256.clone()),
         };
-        if want_layer.is_none() {
+        if want_layer.is_none() && attn_tap_layer.is_none() {
             if let Some(hit) = prepared_cache.prefix().find_exact_hidden(&pkey, prompt_ids) {
-                return Ok((hit, None));
+                return Ok((hit, None, None));
             }
         }
         let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state_capturing(
@@ -376,14 +388,14 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
         } else {
             None
         };
-        let (hidden, eph) = run_with_taps(prefix_len, &mut kv, do_ephemeral)?;
+        let (hidden, eph, attn_row) = run_with_taps(prefix_len, &mut kv, do_ephemeral)?;
         prepared_cache.prefix().record_snapshot_hidden(
             &pkey,
             prompt_ids.to_vec(),
             kv,
             hidden.clone(),
         );
-        return Ok((hidden, eph));
+        return Ok((hidden, eph, attn_row));
     }
 
     let mut kv = v3_continuation(runtime)?.build();
@@ -435,7 +447,8 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
     ckpt: &BaseLayerCheckpoint,
     upgrade_capture: Option<(usize, &str)>,
     ephemeral_tap_layer: Option<usize>,
-) -> Result<(Vec<f32>, Option<EphemeralLayerTap>), LqlError> {
+    attn_tap_layer: Option<usize>,
+) -> Result<ForwardTapOut, LqlError> {
     let plan = runtime.plan();
     let want_upgrade = upgrade_capture.filter(|&(ul, fp)| {
         ul > resume_layer
@@ -446,12 +459,13 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
     });
     let want_ephemeral =
         ephemeral_tap_layer.filter(|&el| el > resume_layer && el < plan.layers.len());
+    let want_attn = attn_tap_layer.filter(|&al| al >= resume_layer && al < plan.layers.len());
 
     let run_resumed_with_taps =
         |kv: &mut dyn larql_vindex::format::vindex3::opplan::exec::kv::KvState,
          do_upgrade: Option<(usize, &str)>,
          do_ephemeral: Option<usize>|
-         -> Result<(Vec<f32>, Option<EphemeralLayerTap>), LqlError> {
+         -> Result<ForwardTapOut, LqlError> {
             let sink_limit = do_upgrade
                 .map(|(ul, _)| ul)
                 .unwrap_or(0)
@@ -462,6 +476,9 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
             }
             if let Some(el) = do_ephemeral {
                 tap_req.layer_inputs.insert(el);
+            }
+            if let Some(al) = want_attn {
+                tap_req.attn_weights.insert(al);
             }
             let mut tap_out = BatchTapOutput::default();
             let mut post_attn: Vec<Option<Vec<f32>>> = vec![None; sink_limit];
@@ -491,6 +508,7 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
                 next_layer: resume_layer,
                 hidden: Plane::Rows(ckpt.rows.clone()),
             };
+            let need_taps = sink_limit > 0 || want_attn.is_some();
             let out = prefill_prepared_hidden_resumed(
                 plan,
                 ops,
@@ -499,10 +517,16 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
                 kv,
                 Some(resume),
                 &mut sink,
-                (sink_limit > 0).then_some((&tap_req, &mut tap_out)),
+                need_taps.then_some((&tap_req, &mut tap_out)),
             )
             .map_err(|e| LqlError::exec("LOGIT DIFF resumed forward pass failed", e))?;
             let hidden = extract_final_hidden(out.exit)?;
+            let attn_row = want_attn.and_then(|al| {
+                tap_out
+                    .attn_weights
+                    .remove(&al)
+                    .and_then(|mut rows| rows.pop())
+            });
             let eph = do_ephemeral.and_then(|el| {
                 let rows = tap_out.layer_inputs.get(&el)?;
                 build_ephemeral_ckpt(
@@ -529,7 +553,7 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
                     );
                 }
             }
-            Ok((hidden, eph))
+            Ok((hidden, eph, attn_row))
         };
 
     if want_upgrade.is_none() {
@@ -556,6 +580,11 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
                 next_layer: resume_layer,
                 hidden: Plane::Rows(ckpt.rows[prefix_len..].to_vec()),
             };
+            let mut tap_req = BatchTapRequest::default();
+            if let Some(al) = want_attn {
+                tap_req.attn_weights.insert(al);
+            }
+            let mut tap_out = BatchTapOutput::default();
             let out = prefill_prepared_hidden_resumed(
                 plan,
                 ops,
@@ -564,17 +593,23 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
                 &mut kv,
                 Some(resume),
                 &mut |_| Ok(()),
-                None,
+                want_attn.is_some().then_some((&tap_req, &mut tap_out)),
             )
             .map_err(|e| LqlError::exec("LOGIT DIFF resumed forward pass failed", e))?;
-            return Ok((extract_final_hidden(out.exit)?, None));
+            let attn_row = want_attn.and_then(|al| {
+                tap_out
+                    .attn_weights
+                    .remove(&al)
+                    .and_then(|mut rows| rows.pop())
+            });
+            return Ok((extract_final_hidden(out.exit)?, None, attn_row));
         }
-        if want_ephemeral.is_some() {
+        if want_ephemeral.is_some() || want_attn.is_some() {
             let mut kv = v3_continuation(runtime)?.build();
             return run_resumed_with_taps(&mut *kv, None, want_ephemeral);
         }
         let h = forward_final_hidden_resumed(runtime, ops, prompt_ids, resume_layer, &ckpt.rows)?;
-        return Ok((h, None));
+        return Ok((h, None, None));
     }
 
     let mut kv = v3_continuation(runtime)?.build();

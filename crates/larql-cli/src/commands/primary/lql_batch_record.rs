@@ -1,8 +1,8 @@
 //! JSONL probe record schema for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    AttnKeySpan, BlendComponent, ConditionalDlaSpec, FrozenSpec, GreedyPromptSpec, GreedyStopToken,
-    OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
+    AttnKeySpan, AttnSpanProbeSpec, BlendComponent, ConditionalDlaSpec, FrozenSpec,
+    GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -315,6 +315,64 @@ pub(super) struct ProbeRecord {
     pub(super) assert_frozen: Option<Value>,
     #[serde(default)]
     pub(super) spans: Option<Vec<Value>>,
+    #[serde(default, alias = "attn_probe")]
+    pub(super) attn_spans: Option<Value>,
+}
+
+pub(super) fn parse_attn_probe_spec(
+    rec: &ProbeRecord,
+) -> Result<Option<AttnSpanProbeSpec>, String> {
+    let Some(ref raw) = rec.attn_spans else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "`attn_spans` must be a JSON object".to_string())?;
+    let layer =
+        obj.get("layer")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "`attn_spans` requires integer `layer`".to_string())? as usize;
+    let heads = match obj.get("heads") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let h = item
+                    .as_u64()
+                    .ok_or_else(|| format!("`attn_spans.heads[{i}]` must be an integer"))?
+                    as usize;
+                out.push(h);
+            }
+            Some(out)
+        }
+        Some(Value::Number(n)) => Some(vec![n
+            .as_u64()
+            .ok_or_else(|| "`attn_spans.heads` must be a non-negative integer".to_string())?
+            as usize]),
+        Some(_) => return Err("`attn_spans.heads` must be an array of integers".to_string()),
+    };
+    let top_k = match obj.get("top_k") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| "`attn_spans.top_k` must be a positive integer".to_string())?
+                as usize,
+        ),
+    };
+    let spans = match obj.get("spans") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => parse_attn_spans(Some(arr))?,
+        Some(_) => return Err("`attn_spans.spans` must be an array of span objects".to_string()),
+    };
+    Ok(Some(AttnSpanProbeSpec {
+        layer,
+        heads,
+        top_k,
+        spans,
+    }))
 }
 
 pub(super) fn parse_attn_spans(val: Option<&[Value]>) -> Result<Vec<AttnKeySpan>, String> {

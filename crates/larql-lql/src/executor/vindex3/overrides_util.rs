@@ -229,4 +229,55 @@ impl super::PreparedCache {
     pub(crate) fn ref_overlay(&self) -> Option<std::sync::Arc<super::ref_overlay::RefOverlaySlot>> {
         self.ref_overlay.lock().ok().and_then(|g| g.clone())
     }
+
+    pub(crate) fn get_state_attn_row(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        query_pos: usize,
+    ) -> Option<Vec<f32>> {
+        let key = (state_fp.to_string(), prompt_ids.to_vec(), layer, query_pos);
+        if let Some(hit) = self
+            .state_attn_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+        {
+            return Some(hit);
+        }
+        let disk_hit = self.disk_cache().lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|dc| dc.get_attn_row(state_fp, prompt_ids, layer, query_pos))
+        })?;
+        if let Ok(mut guard) = self.state_attn_cache.lock() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key, disk_hit.clone());
+        }
+        Some(disk_hit)
+    }
+
+    pub(crate) fn put_state_attn_row(
+        &self,
+        state_fp: &str,
+        prompt_ids: Vec<u32>,
+        layer: usize,
+        query_pos: usize,
+        weights: Vec<f32>,
+    ) {
+        if let Ok(guard) = self.disk_cache().lock() {
+            if let Some(dc) = guard.as_ref() {
+                dc.put_attn_row(state_fp, &prompt_ids, layer, query_pos, &weights);
+            }
+        }
+        if let Ok(mut guard) = self.state_attn_cache.lock() {
+            let key = (state_fp.to_string(), prompt_ids, layer, query_pos);
+            if guard.len() >= 64 && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, weights);
+        }
+    }
 }

@@ -23,8 +23,8 @@ use super::lql_batch_parse::{
 };
 use super::lql_batch_plan::{execute_planned_items, parse_jsonl_items};
 use super::lql_batch_record::{
-    parse_attn_spans, parse_conditional_dla, parse_frozen_spec, parse_greedy_prompts_and_stops,
-    ProbeRecord,
+    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, parse_frozen_spec,
+    parse_greedy_prompts_and_stops, ProbeRecord,
 };
 
 pub fn run_prompts_jsonl(
@@ -306,9 +306,9 @@ pub(super) fn exec_probe(
                 .as_deref()
                 .ok_or_else(|| format!("`{op}` requires `prompt`"))?;
             if rec.pairs.is_some() || rec.positions.is_some() {
-                if rec.dla_if.is_some() {
+                if rec.dla_if.is_some() || rec.attn_spans.is_some() {
                     return Err(format!(
-                        "`{op}` does not support `dla_if` together with multi-pair `pairs`/`positions`"
+                        "`{op}` does not support `dla_if`/`attn_spans` together with multi-pair `pairs`/`positions`"
                     ));
                 }
                 let pairs = parse_pairs(rec)?;
@@ -327,14 +327,21 @@ pub(super) fn exec_probe(
                 let ta = parse_target(rec.for_target.as_ref(), "for")?;
                 let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
                 let cond = parse_conditional_dla(rec)?;
+                let attn_probe = parse_attn_probe_spec(rec)?;
                 if op == "diff_logit_diff" {
                     let report = session
-                        .diff_logit_diff_with_conditional_dla(prompt, ta, tb, cond.as_ref())
+                        .diff_logit_diff_with_options(
+                            prompt,
+                            ta,
+                            tb,
+                            cond.as_ref(),
+                            attn_probe.as_ref(),
+                        )
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(&report).map_err(|e| e.to_string())
                 } else {
                     let report = session
-                        .logit_diff_with_conditional_dla(prompt, ta, tb, cond.as_ref())
+                        .logit_diff_with_options(prompt, ta, tb, cond.as_ref(), attn_probe.as_ref())
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(&report).map_err(|e| e.to_string())
                 }

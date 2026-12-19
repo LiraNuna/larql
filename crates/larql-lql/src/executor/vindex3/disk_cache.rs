@@ -25,6 +25,7 @@ use super::overrides::{BaseDlaCacheKey, BaseLayerCheckpoint, PreparedCacheKey};
 use super::SoftPromptState;
 
 const HIDDEN_MAGIC: &[u8; 8] = b"LQHB0001";
+const ATTN_ROW_MAGIC: &[u8; 8] = b"LQAT0001";
 const LAYER_MAGIC: &[u8; 8] = b"LQLC0001";
 const SEQKL_NORM_MAGIC: &[u8; 8] = b"SQNM0001";
 const DIRTY_KV_MAGIC: &[u8; 8] = b"LQDK0001";
@@ -162,7 +163,7 @@ impl DiskBaseCache {
     pub(crate) fn get_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
         let path = self.hidden_path(state_fp, prompt_ids)?;
         let bytes = fs::read(&path).ok()?;
-        decode_hidden(&bytes)
+        decode_f32_vec(&bytes, HIDDEN_MAGIC)
     }
 
     pub(crate) fn put_hidden(&self, state_fp: &str, prompt_ids: &[u32], hidden: &[f32]) {
@@ -172,12 +173,37 @@ impl DiskBaseCache {
         let Some(path) = self.hidden_path(state_fp, prompt_ids) else {
             return;
         };
-        let mut buf = Vec::with_capacity(8 + 4 + hidden.len() * 4);
-        buf.extend_from_slice(HIDDEN_MAGIC);
-        buf.extend_from_slice(&(hidden.len() as u32).to_le_bytes());
-        for &v in hidden {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
+        let buf = encode_f32_vec(hidden, HIDDEN_MAGIC);
+        let _ = write_atomic(dir, &path, &buf);
+    }
+
+    pub(crate) fn get_attn_row(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        query_pos: usize,
+    ) -> Option<Vec<f32>> {
+        let path = self.attn_row_path(state_fp, prompt_ids, layer, query_pos)?;
+        let bytes = fs::read(&path).ok()?;
+        decode_f32_vec(&bytes, ATTN_ROW_MAGIC)
+    }
+
+    pub(crate) fn put_attn_row(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        query_pos: usize,
+        weights: &[f32],
+    ) {
+        let Some(dir) = self.dir_for_state(state_fp) else {
+            return;
+        };
+        let Some(path) = self.attn_row_path(state_fp, prompt_ids, layer, query_pos) else {
+            return;
+        };
+        let buf = encode_f32_vec(weights, ATTN_ROW_MAGIC);
         let _ = write_atomic(dir, &path, &buf);
     }
 
@@ -405,6 +431,23 @@ impl DiskBaseCache {
         )))
     }
 
+    fn attn_row_path(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        query_pos: usize,
+    ) -> Option<PathBuf> {
+        Some(self.dir_for_state(state_fp)?.join(format!(
+            "attn_{}{}_{}_L{}_q{}.bin",
+            self.fingerprint,
+            state_suffix(state_fp),
+            prompt_hash(prompt_ids),
+            layer,
+            query_pos
+        )))
+    }
+
     fn dla_path(&self, state_fp: &str, key: &BaseDlaCacheKey) -> Option<PathBuf> {
         Some(self.dir_for_state(state_fp)?.join(format!(
             "dla_{}{}_{}.json",
@@ -518,8 +561,18 @@ fn write_atomic(dir: &Path, target: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn decode_hidden(bytes: &[u8]) -> Option<Vec<f32>> {
-    if bytes.len() < 12 || &bytes[..8] != HIDDEN_MAGIC {
+fn encode_f32_vec(vals: &[f32], magic: &[u8; 8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(12 + vals.len() * 4);
+    buf.extend_from_slice(magic);
+    buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf
+}
+
+fn decode_f32_vec(bytes: &[u8], magic: &[u8; 8]) -> Option<Vec<f32>> {
+    if bytes.len() < 12 || &bytes[..8] != magic {
         return None;
     }
     let len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;

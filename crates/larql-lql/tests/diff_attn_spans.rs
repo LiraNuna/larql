@@ -294,3 +294,129 @@ fn diff_attn_with_spans_tracks_upstream_mass_shift_validates_bounds_and_honors_s
         cwd.candidate_mass.to_bits()
     );
 }
+
+#[test]
+fn fused_logit_diff_attn_spans_matches_standalone_diff_attn_bit_for_bit_with_trie_and_disk_cache() {
+    use larql_lql::operations::AttnSpanProbeSpec;
+
+    let (dir, vindex, ov_l2) = build_fixture();
+    let cache_dir = dir.path().join("base_cache");
+
+    // Reference standalone diff_attn on `p_long` (8 tokens sharing 6-token prefix with `p_sib`)
+    let p_sib = "t1 t2 t3 t4 t5 t6 t9 t10";
+    let p_long = "t1 t2 t3 t4 t5 t6 t7 t8";
+    let spans = vec![
+        AttnKeySpan {
+            name: "cwd".into(),
+            start: 0,
+            end: 3,
+        },
+        AttnKeySpan {
+            name: "rest".into(),
+            start: 3,
+            end: 8,
+        },
+    ];
+    let spec = AttnSpanProbeSpec {
+        layer: 3,
+        heads: Some(vec![2]),
+        top_k: Some(4),
+        spans: spans.clone(),
+    };
+
+    let mut cold = Session::new();
+    cold.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    cold.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l2))).unwrap())
+        .unwrap();
+    let expected = cold
+        .diff_attn_with_spans(p_long, 3, Some(&[2]), Some(-1), 4, &spans)
+        .unwrap();
+
+    // Session 1: primes --base-cache (including L2 layer checkpoint + Ref attn row) via diff_logit_diff_with_options
+    let mut s1 = Session::new();
+    s1.set_base_cache_dir(Some(cache_dir.clone()));
+    s1.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s1.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l2))).unwrap())
+        .unwrap();
+    let d1 = s1
+        .diff_logit_diff_with_options(p_long, "t7", "t8", None, Some(&spec))
+        .unwrap();
+    let a1 = d1
+        .attn
+        .as_ref()
+        .expect("fused diff_logit_diff must emit attn");
+    assert_eq!(a1.heads[0].span_masses, expected.heads[0].span_masses);
+    assert_eq!(
+        a1.heads[0].tv_distance.to_bits(),
+        expected.heads[0].tv_distance.to_bits()
+    );
+    // Verify Ref attn row was persisted to --base-cache
+    let attn_files: Vec<String> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+        .filter(|n| n.starts_with("attn_") && n.ends_with("_L3_q7.bin"))
+        .collect();
+    assert!(
+        !attn_files.is_empty(),
+        "expected Ref attn row persisted in --base-cache"
+    );
+
+    // Session 2 (fresh RAM, warm --base-cache + batch prefix trie) mounting a BRAND-NEW L2 overlay
+    // (`ov_l2_b`): primes sibling `p_sib` first so `p_long` rides the resumed prefix-trie KV
+    // snapshot (running only 2 suffix tokens!) and fuses L3 attn while hitting Base's disk `attn_`!
+    let ov_l2_b = dir.path().join("ov_l2_b");
+    std::fs::create_dir_all(&ov_l2_b).unwrap();
+    let mut ov_b_shard = ShardBuilder::new();
+    push_bf16(
+        &mut ov_b_shard,
+        "model.layers.2.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &lcg_values(HIDDEN * INTERMEDIATE, 9999),
+    );
+    ov_b_shard.write(&ov_l2_b);
+
+    let mut cold_b = Session::new();
+    cold_b
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    cold_b
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l2_b))).unwrap())
+        .unwrap();
+    let expected_b = cold_b
+        .diff_attn_with_spans(p_long, 3, Some(&[2]), Some(-1), 4, &spans)
+        .unwrap();
+
+    let mut s2 = Session::new();
+    s2.set_base_cache_dir(Some(cache_dir));
+    s2.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s2.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l2_b))).unwrap())
+        .unwrap();
+    let plan = s2.plan_batch_prefix_trie(&[p_sib, p_long]).unwrap();
+    assert_eq!(plan.shared_prefixes.len(), 1);
+    s2.set_planned_prefixes(plan.shared_prefixes.into_iter().map(|(p, _)| p).collect());
+
+    let _ = s2.logit_diff(p_sib, "t7", "t8").unwrap();
+    let d2 = s2
+        .logit_diff_with_options(p_long, "t7", "t8", None, Some(&spec))
+        .unwrap();
+    assert_eq!(d2.resume_layer, Some(2));
+    let a2 = d2
+        .attn
+        .as_ref()
+        .expect("fused plain logit_diff must emit attn");
+    assert_eq!(
+        a2.heads[0].span_masses[0].ref_mass.to_bits(),
+        expected_b.heads[0].span_masses[0].ref_mass.to_bits()
+    );
+    assert_eq!(
+        a2.heads[0].span_masses[0].candidate_mass.to_bits(),
+        expected_b.heads[0].span_masses[0].candidate_mass.to_bits()
+    );
+    assert_eq!(
+        a2.heads[0].tv_distance.to_bits(),
+        expected_b.heads[0].tv_distance.to_bits()
+    );
+}

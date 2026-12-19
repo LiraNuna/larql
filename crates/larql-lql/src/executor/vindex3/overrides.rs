@@ -76,6 +76,7 @@ pub(crate) struct BaseLayerCheckpoint {
 }
 
 type StateHiddenMap = std::collections::HashMap<(String, Vec<u32>), Vec<f32>>;
+type StateAttnMap = std::collections::HashMap<(String, Vec<u32>, usize, usize), Vec<f32>>;
 type StateDlaMap = std::collections::HashMap<(String, BaseDlaCacheKey), super::DlaReport>;
 type StateLayerMap = std::collections::HashMap<(String, Vec<u32>, usize), Arc<BaseLayerCheckpoint>>;
 type OverlayBankMap = std::collections::HashMap<String, Arc<ExternalWeightOverlay>>;
@@ -94,6 +95,7 @@ pub(crate) struct PreparedCache {
     patched: Mutex<Option<CachedPrepared>>,
     soft_prompt: Mutex<Option<Arc<super::SoftPromptState>>>,
     state_hidden_cache: Mutex<StateHiddenMap>,
+    pub(super) state_attn_cache: Mutex<StateAttnMap>,
     state_dla_cache: Mutex<StateDlaMap>,
     state_layer_cache: Mutex<StateLayerMap>,
     seq_kl_ref_logits: Mutex<SeqKlRefLogitsMap>,
@@ -132,6 +134,9 @@ impl PreparedCache {
 
     pub(crate) fn clear_state_caches(&self) {
         if let Ok(mut g) = self.state_hidden_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.state_attn_cache.lock() {
             g.clear();
         }
         if let Ok(mut g) = self.state_dla_cache.lock() {

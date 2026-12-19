@@ -14,6 +14,7 @@ use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residua
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use serde::Serialize;
 
+use super::diff_attn::{finalize_fused_attn, validate_attn_spec, AttnSpanProbeSpec};
 use super::dla::compute_dla_on;
 use super::dla_math::{
     min_dla_tap_layer, plan_plain_dla_checkpoint_opts, resolve_dla_layers, DlaCheckpointOpts,
@@ -47,6 +48,8 @@ pub struct LogitDiffReport {
     pub resume_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dla: Option<super::DlaReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attn: Option<super::DiffAttnReport>,
     pub elapsed_ms: f64,
 }
 
@@ -84,6 +87,8 @@ pub struct DiffLogitDiffReport {
     pub resume_layer: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dla: Option<super::DlaDiffReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attn: Option<super::DiffAttnReport>,
     pub elapsed_ms: f64,
 }
 
@@ -109,6 +114,21 @@ impl Session {
         target_b: impl Into<DlaTarget>,
         conditional_dla: Option<&ConditionalDlaSpec>,
     ) -> Result<LogitDiffReport, LqlError> {
+        self.logit_diff_with_options(prompt, target_a, target_b, conditional_dla, None)
+    }
+
+    /// Fast forward-only `LOGIT DIFF` with optional single-pass conditional DLA (`WITH DLA IF`)
+    /// and/or fused last-token attention-span capture (`attn_probe`), capturing softmax attention
+    /// weights during Stage 1 at ~0 extra FLOPs (reusing prefix-trie KV snapshots and cached Ref
+    /// attention rows).
+    pub fn logit_diff_with_options(
+        &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        conditional_dla: Option<&ConditionalDlaSpec>,
+        attn_probe: Option<&AttnSpanProbeSpec>,
+    ) -> Result<LogitDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
@@ -129,6 +149,19 @@ impl Session {
             Some(spec) => min_dla_tap_layer(runtime.plan(), spec)?,
             None => None,
         };
+        let validated_attn = match attn_probe {
+            Some(ap) => Some(validate_attn_spec(
+                runtime,
+                prompt_ids.len(),
+                ap.layer,
+                ap.heads.as_deref(),
+                Some(-1),
+                ap.top_k.unwrap_or(8),
+                &ap.spans,
+            )?),
+            None => None,
+        };
+        let attn_tap_layer = validated_attn.as_ref().map(|v| v.layer);
 
         let start = std::time::Instant::now();
         with_sim_bf16_residual(self.sim_bf16, || {
@@ -137,15 +170,24 @@ impl Session {
             let soft_prompt = prepared_cache.soft_prompt();
             let executes_patched = overrides.is_some();
             let has_soft_prompt = soft_prompt.is_some();
+            let sp_len = soft_prompt.as_ref().map_or(0, |sp| sp.embeds.len());
 
             let state_fp =
                 super::disk_cache::state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref());
+            let cached_attn = validated_attn.as_ref().and_then(|vs| {
+                state_fp.as_deref().and_then(|fp| {
+                    prepared_cache
+                        .get_state_attn_row(fp, &prompt_ids, vs.layer, vs.query_pos)
+                        .filter(|w| w.len() >= vs.num_q_heads * (sp_len + prompt_ids.len()))
+                })
+            });
             let mut resume_layer = None;
-            let (final_hidden, cand_tap) = if let Some(cached) = state_fp
+            let (final_hidden, cand_tap, cand_attn_row) = if let Some(cached) = state_fp
                 .as_deref()
+                .filter(|_| validated_attn.is_none() || cached_attn.is_some())
                 .and_then(|fp| prepared_cache.get_state_hidden(fp, &prompt_ids))
             {
-                (cached, None)
+                (cached, None, cached_attn)
             } else {
                 let dirty_layer = (!has_soft_prompt && executes_patched)
                     .then(|| {
@@ -160,7 +202,7 @@ impl Session {
                         l,
                     )
                 });
-                let (h, tap) = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
+                let (h, tap, attn_row) = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
                     prepared_cache.get_prefix_layer_at_most(
                         runtime.plan(),
                         cache_key.as_ref(),
@@ -181,6 +223,7 @@ impl Session {
                         &ckpt,
                         upgrade,
                         ephemeral_tap,
+                        attn_tap_layer,
                     )?
                 } else {
                     forward_final_hidden_capturing_with_tap(
@@ -192,12 +235,13 @@ impl Session {
                         &prompt_ids,
                         dirty_layer.zip(dirty_pfp.as_deref()),
                         ephemeral_tap,
+                        attn_tap_layer,
                     )?
                 };
                 if let Some(fp) = state_fp.as_deref() {
                     prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
                 }
-                (h, tap)
+                (h, tap, attn_row.or(cached_attn))
             };
             let source = match &overrides {
                 Some(ov) => OperandSource::overlaid(runtime.store(), ov),
@@ -206,6 +250,30 @@ impl Session {
             let eval =
                 evaluate_contrastive_pair(runtime, tokenizer, &ops, &source, &final_hidden, &plan)?;
             let diff = eval.logit_a - eval.logit_b;
+
+            let attn = if let (Some(ap), Some(vs)) = (attn_probe, validated_attn.as_ref()) {
+                let attn_t0 = std::time::Instant::now();
+                let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+                Some(finalize_fused_attn(
+                    runtime,
+                    tokenizer,
+                    prepared_cache,
+                    &ref_state,
+                    &ops,
+                    overrides.as_ref(),
+                    cache_key.as_ref(),
+                    state_fp.as_deref(),
+                    soft_prompt.as_deref(),
+                    &prompt_ids,
+                    vs,
+                    &ap.spans,
+                    cand_attn_row,
+                    resume_layer,
+                    attn_t0.elapsed().as_secs_f64() * 1000.0,
+                )?)
+            } else {
+                None
+            };
 
             let dla = match conditional_dla.filter(|spec| spec.matches(f64::from(diff), None)) {
                 Some(spec) => {
@@ -276,6 +344,7 @@ impl Session {
                 has_soft_prompt,
                 resume_layer,
                 dla,
+                attn,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             })
         })
@@ -302,6 +371,19 @@ impl Session {
         target_b: impl Into<DlaTarget>,
         conditional_dla: Option<&ConditionalDlaSpec>,
     ) -> Result<DiffLogitDiffReport, LqlError> {
+        self.diff_logit_diff_with_options(prompt, target_a, target_b, conditional_dla, None)
+    }
+
+    /// Fast forward-only `DIFF LOGIT DIFF` with optional single-pass conditional `DIFF DLA`
+    /// (`WITH DLA IF`) and/or fused last-token attention-span capture (`attn_probe`).
+    pub fn diff_logit_diff_with_options(
+        &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        conditional_dla: Option<&ConditionalDlaSpec>,
+        attn_probe: Option<&AttnSpanProbeSpec>,
+    ) -> Result<DiffLogitDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
@@ -322,6 +404,19 @@ impl Session {
             Some(spec) => min_dla_tap_layer(runtime.plan(), spec)?,
             None => None,
         };
+        let validated_attn = match attn_probe {
+            Some(ap) => Some(validate_attn_spec(
+                runtime,
+                prompt_ids.len(),
+                ap.layer,
+                ap.heads.as_deref(),
+                Some(-1),
+                ap.top_k.unwrap_or(8),
+                &ap.spans,
+            )?),
+            None => None,
+        };
+        let attn_tap_layer = validated_attn.as_ref().map(|v| v.layer);
 
         let start = std::time::Instant::now();
         let mut cand_tap = None;
@@ -332,6 +427,7 @@ impl Session {
             let soft_prompt = prepared_cache.soft_prompt();
             let candidate_has_weight_edits = cand_overrides.is_some();
             let candidate_has_soft_prompt = soft_prompt.is_some();
+            let sp_len = soft_prompt.as_ref().map_or(0, |sp| sp.embeds.len());
 
             let dirty_layer = (!candidate_has_soft_prompt)
                 .then(|| {
@@ -353,12 +449,18 @@ impl Session {
                     l,
                 )
             });
-            let (base_hidden, base_cached) = if let Some(cached) =
-                prepared_cache.get_state_hidden(&ref_state.state_fp, &prompt_ids)
+            let cached_ref_attn = validated_attn.as_ref().and_then(|vs| {
+                prepared_cache
+                    .get_state_attn_row(&ref_state.state_fp, &prompt_ids, vs.layer, vs.query_pos)
+                    .filter(|w| w.len() >= vs.num_q_heads * prompt_ids.len())
+            });
+            let (base_hidden, base_cached) = if let Some(cached) = prepared_cache
+                .get_state_hidden(&ref_state.state_fp, &prompt_ids)
+                .filter(|_| validated_attn.is_none() || cached_ref_attn.is_some())
             {
                 (cached, true)
             } else {
-                let h = forward_final_hidden_capturing(
+                let (h, _, ref_attn) = forward_final_hidden_capturing_with_tap(
                     runtime,
                     &ref_state.ops,
                     prepared_cache,
@@ -366,8 +468,19 @@ impl Session {
                     None,
                     &prompt_ids,
                     dirty_layer.zip(dirty_pfp.as_deref()),
+                    None,
+                    attn_tap_layer,
                 )?;
                 prepared_cache.put_state_hidden(&ref_state.state_fp, prompt_ids.clone(), h.clone());
+                if let (Some(vs), Some(rw)) = (validated_attn.as_ref(), ref_attn) {
+                    prepared_cache.put_state_attn_row(
+                        &ref_state.state_fp,
+                        prompt_ids.clone(),
+                        vs.layer,
+                        vs.query_pos,
+                        rw,
+                    );
+                }
                 (h, false)
             };
             let ref_source_op = match &ref_state.overrides {
@@ -389,6 +502,14 @@ impl Session {
             let cand_fp =
                 super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
             let same_as_ref = cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
+            let cached_cand_attn = validated_attn.as_ref().and_then(|vs| {
+                cand_fp.as_deref().and_then(|fp| {
+                    prepared_cache
+                        .get_state_attn_row(fp, &prompt_ids, vs.layer, vs.query_pos)
+                        .filter(|w| w.len() >= vs.num_q_heads * (sp_len + prompt_ids.len()))
+                })
+            });
+            let mut cand_attn_row: Option<Vec<f32>> = cached_cand_attn.clone();
             let cand_eval = if same_as_ref {
                 candidate_cached = base_cached;
                 EvaluatedPair {
@@ -402,20 +523,22 @@ impl Session {
             } else {
                 let cand_hidden = if let Some(cached) = cand_fp
                     .as_deref()
+                    .filter(|_| validated_attn.is_none() || cached_cand_attn.is_some())
                     .and_then(|fp| prepared_cache.get_state_hidden(fp, &prompt_ids))
                 {
                     candidate_cached = true;
                     cached
                 } else {
-                    let (h, tap) = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
-                        prepared_cache.get_prefix_layer_at_most(
-                            runtime.plan(),
-                            Some(&ref_state.key),
-                            None,
-                            &prompt_ids,
-                            max_l,
-                        )
-                    }) {
+                    let (h, tap, attn_row) = if let Some((rl, ckpt)) =
+                        dirty_layer.and_then(|max_l| {
+                            prepared_cache.get_prefix_layer_at_most(
+                                runtime.plan(),
+                                Some(&ref_state.key),
+                                None,
+                                &prompt_ids,
+                                max_l,
+                            )
+                        }) {
                         resume_layer = Some(rl);
                         let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
                         forward_final_hidden_resumed_upgrading_with_tap(
@@ -428,6 +551,7 @@ impl Session {
                             &ckpt,
                             upgrade,
                             ephemeral_tap,
+                            attn_tap_layer,
                         )?
                     } else {
                         forward_final_hidden_capturing_with_tap(
@@ -439,9 +563,13 @@ impl Session {
                             &prompt_ids,
                             dirty_layer.zip(dirty_pfp.as_deref()),
                             ephemeral_tap,
+                            attn_tap_layer,
                         )?
                     };
                     cand_tap = tap;
+                    if attn_row.is_some() {
+                        cand_attn_row = attn_row;
+                    }
                     if let Some(fp) = cand_fp.as_deref() {
                         prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
                     }
@@ -462,6 +590,29 @@ impl Session {
             };
             let candidate_logit_diff = cand_eval.logit_a - cand_eval.logit_b;
             let show_base_targets = plan.uses_max_other();
+
+            let attn = if let (Some(ap), Some(vs)) = (attn_probe, validated_attn.as_ref()) {
+                let attn_t0 = std::time::Instant::now();
+                Some(finalize_fused_attn(
+                    runtime,
+                    tokenizer,
+                    prepared_cache,
+                    &ref_state,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    cand_fp.as_deref(),
+                    soft_prompt.as_deref(),
+                    &prompt_ids,
+                    vs,
+                    &ap.spans,
+                    cand_attn_row,
+                    resume_layer,
+                    attn_t0.elapsed().as_secs_f64() * 1000.0,
+                )?)
+            } else {
+                None
+            };
 
             Ok::<DiffLogitDiffReport, LqlError>(DiffLogitDiffReport {
                 prompt_ids,
@@ -487,6 +638,7 @@ impl Session {
                 ref_source: ref_state.ref_source,
                 resume_layer,
                 dla: None,
+                attn,
                 elapsed_ms: 0.0,
             })
         })?;
