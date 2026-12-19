@@ -370,6 +370,24 @@ fn overlay_emits_exact_per_head_kv_and_relative_ballast_and_assert_frozen_enforc
     assert_eq!(attn3.kv_total[0], 0.0);
     assert!(attn3.kv_total[1] > 0.0);
 
+    // Per-layer ||ΔAttn||_F and ||ΔFFN||_F must decompose L3 exactly (Pythagorean identity)
+    // since L3 norms are untouched in `clean_dir`.
+    let l3_attn = *summary
+        .per_layer_attn_frob
+        .get(&3)
+        .expect("L3 attn frob norm must be emitted");
+    let l3_ffn = *summary
+        .per_layer_ffn_frob
+        .get(&3)
+        .expect("L3 ffn frob norm must be emitted");
+    let l3_tot = *summary.per_layer_norms.get(&3).unwrap();
+    assert!(l3_attn > 0.0 && l3_ffn > 0.0);
+    assert!(
+        ((l3_attn * l3_attn + l3_ffn * l3_ffn).sqrt() - l3_tot).abs() < 1e-9,
+        "attn^2 + ffn^2 must equal total^2: attn={l3_attn}, ffn={l3_ffn}, tot={l3_tot}"
+    );
+    assert!(!summary.per_layer_attn_frob.contains_key(&0));
+
     // Clean ASSERT FROZEN passes (L0..L2, embeddings, norms, short_conv, ballast, L3.H00/H02/KV0)
     let pass_spec = FrozenSpec {
         layers: vec![0, 1, 2],
@@ -423,6 +441,19 @@ fn overlay_emits_exact_per_head_kv_and_relative_ballast_and_assert_frozen_enforc
     // Absolute ballast is 0.0 (since 0.05 >= 1e-3), but RELATIVE ballast catches it!
     assert_eq!(sum_dirty.max_ballast_drift, 0.0);
     assert!(sum_dirty.max_rel_ballast_drift > 0.1);
+    assert!(
+        sum_dirty
+            .per_layer_attn_frob
+            .get(&0)
+            .copied()
+            .unwrap_or(0.0)
+            > 0.0,
+        "L0 ShortConv edit must appear in per_layer_attn_frob[0]"
+    );
+    assert!(
+        sum_dirty.per_layer_ffn_frob.get(&3).copied().unwrap_or(0.0) > 0.0,
+        "L3 w2 edit must appear in per_layer_ffn_frob[3]"
+    );
 
     let out = run_batch_json_in(&mut sess, "ASSERT FROZEN LAYERS 0-1 SHORT_CONV BALLAST;");
     assert_eq!(

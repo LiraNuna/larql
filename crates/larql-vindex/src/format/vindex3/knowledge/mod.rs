@@ -55,6 +55,7 @@ pub mod overlay_interference;
 pub mod overlay_merge;
 pub mod overlay_ops;
 pub mod overlay_stats;
+mod overlay_stats_math;
 pub mod postings;
 pub mod reconcile;
 mod top_token_search;

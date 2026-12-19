@@ -43,6 +43,10 @@ pub struct ExternalOverlaySummary {
     pub delta_frobenius_norm: f64,
     pub per_layer_norms: BTreeMap<usize, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_layer_attn_frob: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_layer_ffn_frob: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub per_tensor_norms: BTreeMap<String, f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub per_layer_attn_norms: BTreeMap<usize, AttentionLayerDeltaNorms>,
@@ -89,6 +93,8 @@ impl ExternalWeightOverlay {
                 .collect(),
             delta_frobenius_norm: self.integrity.delta_frobenius_norm,
             per_layer_norms: self.integrity.per_layer_norms.clone(),
+            per_layer_attn_frob: self.integrity.per_layer_attn_frob.clone(),
+            per_layer_ffn_frob: self.integrity.per_layer_ffn_frob.clone(),
             per_tensor_norms: self.integrity.per_tensor_norms.clone(),
             per_layer_attn_norms: self.integrity.per_layer_attn_norms.clone(),
             max_ballast_drift: self.integrity.max_ballast_drift,
