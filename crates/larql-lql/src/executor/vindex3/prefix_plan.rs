@@ -20,12 +20,17 @@ use super::{encode_raw_prompt, PreparedCache, V3Runtime};
 use crate::error::LqlError;
 use crate::executor::Session;
 
-/// Planned execution permutation and internal LCP split nodes for a batch of prompts.
+/// Planned execution permutation, independent parallelizable subtrees, and internal LCP split
+/// nodes for a batch of prompts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixTriePlan {
     /// Permutation of input indices `0..n` sorted lexicographically by token IDs so every
     /// shared-prefix cluster executes contiguously.
     pub execution_order: Vec<usize>,
+    /// Partition of `execution_order` into independent top-level shared-prefix subtrees, sorted
+    /// descending by estimated effective token cost (LPT scheduling) so parallel workers balance
+    /// cleanly while preserving exact intra-subtree LCP reuse.
+    pub subtrees: Vec<Vec<usize>>,
     /// Distinct internal trie branch prefixes (`len >= MIN_SHARED_PREFIX_TOKENS`) shared by
     /// `>= 2` prompts in the batch, paired with how many prompts start with each prefix.
     pub shared_prefixes: Vec<(Vec<u32>, usize)>,
@@ -34,13 +39,19 @@ pub struct PrefixTriePlan {
     pub estimated_tokens_saved: usize,
 }
 
-/// Compute a lexicographic prefix-trie execution order and all internal LCP split nodes
-/// (`len >= MIN_SHARED_PREFIX_TOKENS`) for `token_seqs`.
+/// Minimum shared-prefix length to group two long prompts into the same serial subtree (avoids
+/// serializing unrelated prompts that only share a 3–8 token chat template header).
+const SUBTREE_CLUSTER_MIN_LCP: usize = 16;
+
+/// Compute a lexicographic prefix-trie execution order, independent top-level subtrees, and
+/// all internal LCP split nodes (`len >= MIN_SHARED_PREFIX_TOKENS`) for `token_seqs`.
 pub fn plan_prefix_trie_order(token_seqs: &[Vec<u32>]) -> PrefixTriePlan {
     let n = token_seqs.len();
     if n <= 1 {
+        let subtrees = if n == 1 { vec![vec![0]] } else { Vec::new() };
         return PrefixTriePlan {
             execution_order: (0..n).collect(),
+            subtrees,
             shared_prefixes: Vec::new(),
             estimated_tokens_saved: 0,
         };
@@ -57,7 +68,6 @@ pub fn plan_prefix_trie_order(token_seqs: &[Vec<u32>]) -> PrefixTriePlan {
         let c = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
         lcp[k] = c;
         if c >= MIN_SHARED_PREFIX_TOKENS {
-            // Identical prompts share up to `len - 1` tokens in prefix prefill (plus exact cache).
             let effective = if c == a.len() && c == b.len() {
                 c.saturating_sub(1)
             } else {
@@ -66,6 +76,32 @@ pub fn plan_prefix_trie_order(token_seqs: &[Vec<u32>]) -> PrefixTriePlan {
             estimated_tokens_saved += effective;
         }
     }
+
+    // Partition `execution_order` into independent top-level subtrees wherever adjacent prompts
+    // do not share a substantial prefix, then sort clusters descending by effective token work.
+    let mut raw_subtrees: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut cur_cluster = vec![execution_order[0]];
+    let mut cur_work = token_seqs[execution_order[0]].len();
+    for k in 0..n - 1 {
+        let a_len = token_seqs[execution_order[k]].len();
+        let b_len = token_seqs[execution_order[k + 1]].len();
+        let c = lcp[k];
+        let same_subtree = c >= MIN_SHARED_PREFIX_TOKENS
+            && (c >= SUBTREE_CLUSTER_MIN_LCP || c.saturating_mul(2) >= a_len.min(b_len));
+        if same_subtree {
+            cur_cluster.push(execution_order[k + 1]);
+            cur_work += b_len.saturating_sub(c);
+        } else {
+            raw_subtrees.push((cur_work, std::mem::take(&mut cur_cluster)));
+            cur_cluster.push(execution_order[k + 1]);
+            cur_work = b_len;
+        }
+    }
+    if !cur_cluster.is_empty() {
+        raw_subtrees.push((cur_work, cur_cluster));
+    }
+    raw_subtrees.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1[0].cmp(&b.1[0])));
+    let subtrees: Vec<Vec<usize>> = raw_subtrees.into_iter().map(|(_, c)| c).collect();
 
     // Collect every distinct strict internal branch prefix shared by >= 2 prompts.
     let mut prefix_counts: HashMap<Vec<u32>, usize> = HashMap::new();
@@ -108,6 +144,7 @@ pub fn plan_prefix_trie_order(token_seqs: &[Vec<u32>]) -> PrefixTriePlan {
 
     PrefixTriePlan {
         execution_order,
+        subtrees,
         shared_prefixes,
         estimated_tokens_saved,
     }
@@ -319,5 +356,23 @@ mod tests {
         let plan = plan_prefix_trie_order(&seqs);
         assert_eq!(plan.shared_prefixes, vec![(vec![1, 2, 3, 4, 5], 2)]);
         assert_eq!(plan.estimated_tokens_saved, 5);
+    }
+
+    #[test]
+    fn subtrees_partition_independent_branches_and_sort_descending_by_work() {
+        // Subtree A (indices 0, 2): 20-token shared prefix + 5t / 6t suffixes -> effective work 25 + 6 = 31
+        // Subtree B (index 1): unrelated 40-token prompt -> effective work 40 (largest -> first!)
+        // Subtree C (index 3): unrelated 10-token prompt -> effective work 10 (smallest -> last!)
+        let mut a1: Vec<u32> = (100..120).collect();
+        a1.extend([1, 2, 3, 4, 5]);
+        let mut a2: Vec<u32> = (100..120).collect();
+        a2.extend([9, 8, 7, 6, 5, 4]);
+        let b: Vec<u32> = (200..240).collect();
+        let c: Vec<u32> = (300..310).collect();
+        let plan = plan_prefix_trie_order(&[a1, b, a2, c]);
+        assert_eq!(plan.subtrees.len(), 3);
+        assert_eq!(plan.subtrees[0], vec![1]);
+        assert_eq!(plan.subtrees[1], vec![0, 2]);
+        assert_eq!(plan.subtrees[2], vec![3]);
     }
 }

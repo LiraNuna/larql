@@ -95,31 +95,7 @@ pub struct DiffLogitDiffReport {
     pub elapsed_ms: f64,
 }
 
-impl Session {
-    /// Fast forward-only `logit(target_a) - logit(target_b)` at the prompt's final position.
-    pub fn logit_diff(
-        &self,
-        prompt: &str,
-        target_a: impl Into<DlaTarget>,
-        target_b: impl Into<DlaTarget>,
-    ) -> Result<LogitDiffReport, LqlError> {
-        self.logit_diff_with_conditional_dla(prompt, target_a, target_b, None)
-    }
-
-    /// Fast forward-only `LOGIT DIFF` with an optional single-pass conditional DLA trigger
-    /// (`WITH DLA IF ...`). When triggered, reuses an ephemeral layer-input tap captured during
-    /// Stage 1 (or the active prefix-trie KV snapshot + frozen-prefix checkpoint) in the same
-    /// hot session with zero subprocess or remount overhead.
-    pub fn logit_diff_with_conditional_dla(
-        &self,
-        prompt: &str,
-        target_a: impl Into<DlaTarget>,
-        target_b: impl Into<DlaTarget>,
-        conditional_dla: Option<&ConditionalDlaSpec>,
-    ) -> Result<LogitDiffReport, LqlError> {
-        self.logit_diff_with_options(prompt, target_a, target_b, conditional_dla, None)
-    }
-
+impl super::V3ReadOnlyView<'_> {
     /// Fast forward-only `LOGIT DIFF` with optional single-pass conditional DLA (`WITH DLA IF`)
     /// and/or fused last-token attention-span capture (`attn_probe`), capturing softmax attention
     /// weights during Stage 1 at ~0 extra FLOPs (reusing prefix-trie KV snapshots and cached Ref
@@ -134,8 +110,13 @@ impl Session {
     ) -> Result<LogitDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("LOGIT DIFF")?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
         let output_op =
             runtime.plan().output.as_ref().ok_or_else(|| {
                 LqlError::Execution("the component carries no output head".into())
@@ -353,30 +334,6 @@ impl Session {
         })
     }
 
-    /// Fast forward-only `DIFF LOGIT DIFF` comparing the session's active state against the
-    /// untouched Base container (using resident `cache.base` and skipping full-vocab GEMV for
-    /// concrete token pairs, or resolving `MAX_OTHER [EXCEPT (...)]` over the cached hidden state).
-    pub fn diff_logit_diff(
-        &self,
-        prompt: &str,
-        target_a: impl Into<DlaTarget>,
-        target_b: impl Into<DlaTarget>,
-    ) -> Result<DiffLogitDiffReport, LqlError> {
-        self.diff_logit_diff_with_conditional_dla(prompt, target_a, target_b, None)
-    }
-
-    /// Fast forward-only `DIFF LOGIT DIFF` with an optional single-pass conditional `DIFF DLA`
-    /// trigger (`WITH DLA IF ...`) reusing Stage-1 layer residuals in the same hot session.
-    pub fn diff_logit_diff_with_conditional_dla(
-        &self,
-        prompt: &str,
-        target_a: impl Into<DlaTarget>,
-        target_b: impl Into<DlaTarget>,
-        conditional_dla: Option<&ConditionalDlaSpec>,
-    ) -> Result<DiffLogitDiffReport, LqlError> {
-        self.diff_logit_diff_with_options(prompt, target_a, target_b, conditional_dla, None)
-    }
-
     /// Fast forward-only `DIFF LOGIT DIFF` with optional single-pass conditional `DIFF DLA`
     /// (`WITH DLA IF`) and/or fused last-token attention-span capture (`attn_probe`).
     pub fn diff_logit_diff_with_options(
@@ -389,8 +346,13 @@ impl Session {
     ) -> Result<DiffLogitDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DIFF LOGIT DIFF")?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
         let output_op =
             runtime.plan().output.as_ref().ok_or_else(|| {
                 LqlError::Execution("the component carries no output head".into())
@@ -689,7 +651,9 @@ impl Session {
         report.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(report)
     }
+}
 
+impl Session {
     pub(crate) fn exec_logit_diff(
         &self,
         prompt: &str,

@@ -24,17 +24,20 @@ use crate::error::LqlError;
 /// Minimum shared prefix length (in tokens) before splitting a prefill to snapshot the prefix.
 pub(super) const MIN_SHARED_PREFIX_TOKENS: usize = 4;
 /// Maximum number of prefix snapshots kept resident in one session (keeps RAM bounded while
-/// supporting interleaved multi-domain batches: 5-shot GSM8K, tool schemas, math pairs).
-const MAX_SNAPSHOTS: usize = 32;
+/// supporting concurrent Reference + Candidate keys across interleaved multi-domain batches).
+const MAX_SNAPSHOTS: usize = 48;
 /// Maximum number of resumed-layer prefix snapshots kept resident in one session.
-const MAX_RESUMED_SNAPSHOTS: usize = 16;
+const MAX_RESUMED_SNAPSHOTS: usize = 32;
 /// Number of recent prompts remembered for longest-common-prefix detection across interleaved ops.
-const MAX_RECENT_PROMPTS: usize = 32;
+const MAX_RECENT_PROMPTS: usize = 64;
+/// Maximum number of soft-prompt base KV states kept resident across distinct cache keys.
+const MAX_SOFT_BASES: usize = 8;
 /// Maximum number of frozen-prefix `(0..dirty_layer)` KV + residual checkpoints kept in RAM across
 /// Reference / Candidate comparisons in one session.
 const MAX_DIRTY_PREFIX_KV: usize = 32;
 
 struct PrefixSnapshot {
+    key: PrefixCacheKey,
     tokens: Vec<u32>,
     kv: CanonicalKvState,
     last_logits: Option<Vec<f32>>,
@@ -60,10 +63,9 @@ struct DirtyPrefixKvEntry {
 
 #[derive(Default)]
 struct PrefixCacheInner {
-    key: Option<PrefixCacheKey>,
-    soft_base: Option<CanonicalKvState>,
+    soft_bases: Vec<(PrefixCacheKey, CanonicalKvState)>,
     entries: Vec<PrefixSnapshot>,
-    recent_prompts: Vec<Vec<u32>>,
+    recent_prompts: Vec<(PrefixCacheKey, Vec<u32>)>,
 }
 
 /// Thread-safe per-session cache of prefix `CanonicalKvState` snapshots.
@@ -84,8 +86,7 @@ pub(crate) struct PrefixStateCache {
 impl PrefixStateCache {
     pub(crate) fn clear(&self) {
         if let Ok(mut guard) = self.inner.lock() {
-            guard.key = None;
-            guard.soft_base = None;
+            guard.soft_bases.clear();
             guard.entries.clear();
             guard.recent_prompts.clear();
         }
@@ -106,6 +107,11 @@ impl PrefixStateCache {
     pub(crate) fn clear_planned_splits(&self) {
         if let Ok(mut guard) = self.planned_splits.lock() {
             guard.clear();
+        }
+        if let Ok(mut guard) = self.inner.lock() {
+            for e in &mut guard.entries {
+                e.is_planned = false;
+            }
         }
     }
 
@@ -239,21 +245,18 @@ impl PrefixStateCache {
         });
     }
 
-    fn ensure_key(&self, key: &PrefixCacheKey) {
-        let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            guard.key = Some(key.clone());
-            guard.soft_base = None;
-            guard.entries.clear();
-            guard.recent_prompts.clear();
-        }
-    }
-
-    fn push_recent(recent: &mut Vec<Vec<u32>>, tokens: &[u32]) {
+    fn push_recent(
+        recent: &mut Vec<(PrefixCacheKey, Vec<u32>)>,
+        key: &PrefixCacheKey,
+        tokens: &[u32],
+    ) {
         if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
             return;
         }
-        if let Some(pos) = recent.iter().position(|p| p.as_slice() == tokens) {
+        if let Some(pos) = recent
+            .iter()
+            .position(|(k, p)| k == key && p.as_slice() == tokens)
+        {
             let item = recent.remove(pos);
             recent.push(item);
             return;
@@ -261,7 +264,7 @@ impl PrefixStateCache {
         if recent.len() >= MAX_RECENT_PROMPTS {
             recent.remove(0);
         }
-        recent.push(tokens.to_vec());
+        recent.push((key.clone(), tokens.to_vec()));
     }
 
     fn find_exact_with_logits(
@@ -270,13 +273,10 @@ impl PrefixStateCache {
         tokens: &[u32],
     ) -> Option<(CanonicalKvState, Vec<f32>)> {
         let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return None;
-        }
         let pos = guard
             .entries
             .iter()
-            .rposition(|e| e.tokens == tokens && e.last_logits.is_some())?;
+            .rposition(|e| e.key == *key && e.tokens == tokens && e.last_logits.is_some())?;
         let hit = (
             guard.entries[pos].kv.clone(),
             guard.entries[pos].last_logits.clone().unwrap(),
@@ -293,11 +293,8 @@ impl PrefixStateCache {
         tokens: &[u32],
     ) -> Option<Vec<f32>> {
         let guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return None;
-        }
         guard.entries.iter().rev().find_map(|e| {
-            if e.tokens == tokens {
+            if e.key == *key && e.tokens == tokens {
                 e.last_hidden.clone()
             } else {
                 None
@@ -312,16 +309,16 @@ impl PrefixStateCache {
         max_prefix_len: usize,
     ) -> Option<(usize, CanonicalKvState)> {
         let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return None;
-        }
         let limit = max_prefix_len.min(tokens.len().saturating_sub(1));
         let best_idx = guard
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                !e.tokens.is_empty() && e.tokens.len() <= limit && tokens.starts_with(&e.tokens)
+                e.key == *key
+                    && !e.tokens.is_empty()
+                    && e.tokens.len() <= limit
+                    && tokens.starts_with(&e.tokens)
             })
             .max_by_key(|(_, e)| e.tokens.len())
             .map(|(i, _)| i)?;
@@ -342,31 +339,33 @@ impl PrefixStateCache {
         max_prefix_len: usize,
     ) -> usize {
         let guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return 0;
-        }
         let limit = max_prefix_len.min(tokens.len().saturating_sub(1));
         guard
             .recent_prompts
             .iter()
-            .map(|prev| common_prefix_len(prev, tokens).min(limit))
+            .filter(|(k, _)| k == key)
+            .map(|(_, prev)| common_prefix_len(prev, tokens).min(limit))
             .max()
             .unwrap_or(0)
     }
 
     fn cached_soft_base(&self, key: &PrefixCacheKey) -> Option<CanonicalKvState> {
-        let guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return None;
-        }
-        guard.soft_base.clone()
+        let mut guard = self.inner.lock().unwrap();
+        let pos = guard.soft_bases.iter().rposition(|(k, _)| k == key)?;
+        let kv = guard.soft_bases[pos].1.clone();
+        let item = guard.soft_bases.remove(pos);
+        guard.soft_bases.push(item);
+        Some(kv)
     }
 
     fn record_soft_base(&self, key: &PrefixCacheKey, kv: CanonicalKvState) {
         let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() == Some(key) {
-            guard.soft_base = Some(kv);
+        if let Some(pos) = guard.soft_bases.iter().position(|(k, _)| k == key) {
+            guard.soft_bases.remove(pos);
+        } else if guard.soft_bases.len() >= MAX_SOFT_BASES {
+            guard.soft_bases.remove(0);
         }
+        guard.soft_bases.push((key.clone(), kv));
     }
 
     pub(crate) fn record_snapshot(
@@ -377,24 +376,34 @@ impl PrefixStateCache {
         last_logits: Option<Vec<f32>>,
     ) {
         let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return;
-        }
-        Self::push_recent(&mut guard.recent_prompts, &tokens);
+        Self::push_recent(&mut guard.recent_prompts, key, &tokens);
         if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
             return;
         }
-        if let Some(pos) = guard.entries.iter().position(|e| e.tokens == tokens) {
-            guard.entries.remove(pos);
-        } else if guard.entries.len() >= MAX_SNAPSHOTS {
-            evict_one_snapshot(&mut guard.entries);
-        }
+        let (merged_logits, merged_hidden, merged_planned) = if let Some(pos) = guard
+            .entries
+            .iter()
+            .position(|e| e.key == *key && e.tokens == tokens)
+        {
+            let prev = guard.entries.remove(pos);
+            (
+                last_logits.or(prev.last_logits),
+                prev.last_hidden,
+                prev.is_planned,
+            )
+        } else {
+            if guard.entries.len() >= MAX_SNAPSHOTS {
+                evict_one_snapshot(&mut guard.entries);
+            }
+            (last_logits, None, false)
+        };
         guard.entries.push(PrefixSnapshot {
+            key: key.clone(),
             tokens,
             kv,
-            last_logits,
-            last_hidden: None,
-            is_planned: false,
+            last_logits: merged_logits,
+            last_hidden: merged_hidden,
+            is_planned: merged_planned,
         });
     }
 
@@ -406,21 +415,27 @@ impl PrefixStateCache {
         last_hidden: Vec<f32>,
     ) {
         let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return;
-        }
-        Self::push_recent(&mut guard.recent_prompts, &tokens);
-        if let Some(pos) = guard.entries.iter().position(|e| e.tokens == tokens) {
-            guard.entries.remove(pos);
-        } else if guard.entries.len() >= MAX_SNAPSHOTS {
-            evict_one_snapshot(&mut guard.entries);
-        }
+        Self::push_recent(&mut guard.recent_prompts, key, &tokens);
+        let (merged_logits, merged_planned) = if let Some(pos) = guard
+            .entries
+            .iter()
+            .position(|e| e.key == *key && e.tokens == tokens)
+        {
+            let prev = guard.entries.remove(pos);
+            (prev.last_logits, prev.is_planned)
+        } else {
+            if guard.entries.len() >= MAX_SNAPSHOTS {
+                evict_one_snapshot(&mut guard.entries);
+            }
+            (None, false)
+        };
         guard.entries.push(PrefixSnapshot {
+            key: key.clone(),
             tokens,
             kv,
-            last_logits: None,
+            last_logits: merged_logits,
             last_hidden: Some(last_hidden),
-            is_planned: false,
+            is_planned: merged_planned,
         });
     }
 
@@ -436,28 +451,36 @@ impl PrefixStateCache {
             return;
         }
         let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() != Some(key) {
-            return;
-        }
-        if let Some(pos) = guard.entries.iter().position(|e| e.tokens == tokens) {
-            guard.entries.remove(pos);
-        } else if guard.entries.len() >= MAX_SNAPSHOTS {
-            evict_one_snapshot(&mut guard.entries);
-        }
+        let (merged_logits, merged_hidden, merged_planned) = if let Some(pos) = guard
+            .entries
+            .iter()
+            .position(|e| e.key == *key && e.tokens == tokens)
+        {
+            let prev = guard.entries.remove(pos);
+            (
+                last_logits.or(prev.last_logits),
+                prev.last_hidden,
+                prev.is_planned || is_planned,
+            )
+        } else {
+            if guard.entries.len() >= MAX_SNAPSHOTS {
+                evict_one_snapshot(&mut guard.entries);
+            }
+            (last_logits, None, is_planned)
+        };
         guard.entries.push(PrefixSnapshot {
+            key: key.clone(),
             tokens,
             kv,
-            last_logits,
-            last_hidden: None,
-            is_planned,
+            last_logits: merged_logits,
+            last_hidden: merged_hidden,
+            is_planned: merged_planned,
         });
     }
 
     pub(crate) fn record_last_prompt(&self, key: &PrefixCacheKey, tokens: &[u32]) {
         let mut guard = self.inner.lock().unwrap();
-        if guard.key.as_ref() == Some(key) {
-            Self::push_recent(&mut guard.recent_prompts, tokens);
-        }
+        Self::push_recent(&mut guard.recent_prompts, key, tokens);
     }
 }
 
@@ -517,7 +540,6 @@ pub(crate) fn acquire_prefix_state_capturing(
     max_prefix_len: usize,
     capture_layer: Option<(&PreparedCache, usize, &str)>,
 ) -> Result<(CanonicalKvState, usize), LqlError> {
-    cache.ensure_key(key);
     let limit = max_prefix_len.min(prompt_ids.len().saturating_sub(1));
     let (cached_len, cached_kv) = match cache.find_longest_prefix(key, prompt_ids, limit) {
         Some((p, st)) => (p, Some(st)),
@@ -690,7 +712,6 @@ pub(crate) fn prefill_for_generate_cached(
     soft_prompt: Option<&SoftPromptState>,
     prompt_ids: &[u32],
 ) -> Result<(CanonicalKvState, Vec<f32>), LqlError> {
-    cache.ensure_key(key);
     if let Some(hit) = cache.find_exact_with_logits(key, prompt_ids) {
         cache.record_last_prompt(key, prompt_ids);
         return Ok(hit);

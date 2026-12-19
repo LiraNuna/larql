@@ -9,13 +9,20 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
+use larql_lql::operations::V3ReadOnlyView;
 use larql_lql::Session;
 use serde_json::{json, Value};
 
 use super::lql_batch::exec_probe;
-use super::lql_batch_parse::format_progress_meta;
-use super::lql_batch_record::ProbeRecord;
+use super::lql_batch_parse::{
+    format_progress_meta, parse_layers, parse_optional_usize_vec, parse_target,
+};
+use super::lql_batch_record::{
+    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, ProbeRecord,
+};
 
 pub(super) enum ParsedBatchItem {
     Valid {
@@ -47,6 +54,17 @@ fn is_reorderable_prompt_op(op_name: &str, rec: &ProbeRecord) -> bool {
                 | "diff_attn"
                 | "diff_seq_kl"
         )
+}
+
+/// Pure read-only single-prompt ops supported by [`V3ReadOnlyView`] for parallel
+/// independent-subtree execution (`--batch-workers > 1`).
+fn is_parallel_read_only_op(op_name: &str, rec: &ProbeRecord) -> bool {
+    rec.prompt.is_some()
+        && match op_name {
+            "logit_diff" | "diff_logit_diff" => rec.pairs.is_none() && rec.positions.is_none(),
+            "dla" | "diff_dla" | "diff_attn" => true,
+            _ => false,
+        }
 }
 
 /// Resolve the default operation name for a parsed [`ProbeRecord`].
@@ -109,8 +127,10 @@ pub(super) fn execute_planned_items(
     default_head_mask_out: Option<&Path>,
     default_projector_out: Option<&Path>,
     stream_jsonl: bool,
+    workers: usize,
 ) -> (Vec<Value>, usize) {
     let total = items.len();
+    let eff_workers = workers.max(1);
     let mut slots: Vec<Option<Value>> = if stream_jsonl {
         Vec::new()
     } else {
@@ -156,7 +176,7 @@ pub(super) fn execute_planned_items(
         }
         let seg = &items[seg_start..idx];
 
-        let order: Vec<usize> = if seg.len() >= 2 {
+        let (order, subtrees, shared_nodes, est_saved) = if seg.len() >= 2 {
             let prompts: Vec<&str> = seg
                 .iter()
                 .map(|it| match it {
@@ -166,42 +186,98 @@ pub(super) fn execute_planned_items(
                 .collect();
             match session.plan_batch_prefix_trie(&prompts) {
                 Ok(plan) => {
+                    let shared_nodes = plan.shared_prefixes.len();
+                    let est_saved = plan.estimated_tokens_saved;
                     if !plan.shared_prefixes.is_empty() {
-                        eprintln!(
-                            "[larql trie] planned {} probes -> {} shared LCP node(s), ~{} prompt tokens shared",
-                            seg.len(),
-                            plan.shared_prefixes.len(),
-                            plan.estimated_tokens_saved
-                        );
                         let splits: Vec<Vec<u32>> =
                             plan.shared_prefixes.into_iter().map(|(p, _)| p).collect();
                         session.set_planned_prefixes(splits);
                     }
-                    plan.execution_order
+                    (plan.execution_order, plan.subtrees, shared_nodes, est_saved)
                 }
-                Err(_) => (0..seg.len()).collect(),
+                Err(_) => (
+                    (0..seg.len()).collect(),
+                    vec![(0..seg.len()).collect()],
+                    0,
+                    0,
+                ),
             }
         } else {
-            (0..seg.len()).collect()
+            (
+                (0..seg.len()).collect(),
+                vec![(0..seg.len()).collect()],
+                0,
+                0,
+            )
         };
 
-        for local_idx in order {
-            step += 1;
-            let item = &seg[local_idx];
-            let orig_index = match item {
-                ParsedBatchItem::Valid { orig_index, .. }
-                | ParsedBatchItem::ParseError { orig_index, .. } => *orig_index,
+        let all_parallel_ops = seg.iter().all(|it| {
+            matches!(
+                it,
+                ParsedBatchItem::Valid { op_name, rec, .. } if is_parallel_read_only_op(op_name, rec)
+            )
+        });
+        let can_parallel = eff_workers > 1 && subtrees.len() >= 2 && all_parallel_ops;
+        let has_diff_op = seg.iter().any(|it| {
+            matches!(
+                it,
+                ParsedBatchItem::Valid { op_name, rec, .. }
+                    if op_name.starts_with("diff_") || rec.attn_spans.is_some()
+            )
+        });
+        let parallel_view = if can_parallel {
+            session.v3_read_only_view(has_diff_op).ok()
+        } else {
+            None
+        };
+
+        if shared_nodes > 0 || parallel_view.is_some() {
+            let active_w = if parallel_view.is_some() {
+                eff_workers.min(subtrees.len())
+            } else {
+                1
             };
-            let val = run_single_item(
-                session,
-                item,
-                step,
+            eprintln!(
+                "[larql trie] planned {} probes -> {} shared LCP node(s), {} subtrees (workers={}), ~{} prompt tokens shared",
+                seg.len(),
+                shared_nodes,
+                subtrees.len(),
+                active_w,
+                est_saved
+            );
+        }
+
+        if let Some(view) = parallel_view {
+            run_parallel_subtrees(
+                view,
+                seg,
+                &subtrees,
+                eff_workers,
+                &mut step,
                 total,
-                default_head_mask_out,
-                default_projector_out,
+                stream_jsonl,
+                &mut slots,
                 &mut errors,
             );
-            emit_result(val, orig_index, stream_jsonl, &mut slots);
+        } else {
+            for local_idx in order {
+                step += 1;
+                let item = &seg[local_idx];
+                let orig_index = match item {
+                    ParsedBatchItem::Valid { orig_index, .. }
+                    | ParsedBatchItem::ParseError { orig_index, .. } => *orig_index,
+                };
+                let val = run_single_item(
+                    session,
+                    item,
+                    step,
+                    total,
+                    default_head_mask_out,
+                    default_projector_out,
+                    &mut errors,
+                );
+                emit_result(val, orig_index, stream_jsonl, &mut slots);
+            }
         }
         session.clear_planned_prefixes();
     }
@@ -212,6 +288,213 @@ pub(super) fn execute_planned_items(
         slots.into_iter().flatten().collect()
     };
     (probes, errors)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_parallel_subtrees(
+    view: V3ReadOnlyView<'_>,
+    seg: &[ParsedBatchItem],
+    subtrees: &[Vec<usize>],
+    workers: usize,
+    step: &mut usize,
+    total: usize,
+    stream_jsonl: bool,
+    slots: &mut [Option<Value>],
+    errors: &mut usize,
+) {
+    let n_threads = workers.max(1).min(subtrees.len());
+    let next_subtree = AtomicUsize::new(0);
+    let step_counter = AtomicUsize::new(*step);
+    let err_counter = AtomicUsize::new(0);
+    let stdout_lock = Mutex::new(());
+    let collected: Mutex<Vec<(usize, Value)>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..n_threads {
+            let next_ref = &next_subtree;
+            let step_ref = &step_counter;
+            let err_ref = &err_counter;
+            let out_lock = &stdout_lock;
+            let col_ref = &collected;
+            scope.spawn(move || {
+                let mut local_out: Vec<(usize, Value)> = Vec::new();
+                loop {
+                    let st_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if st_idx >= subtrees.len() {
+                        break;
+                    }
+                    // Execute each subtree strictly sequentially so intra-subtree LCP
+                    // snapshots are guaranteed to warm before sibling prompts arrive.
+                    for &local_idx in &subtrees[st_idx] {
+                        let ParsedBatchItem::Valid {
+                            orig_index,
+                            id,
+                            op_name,
+                            rec,
+                        } = &seg[local_idx]
+                        else {
+                            continue;
+                        };
+                        let t0 = std::time::Instant::now();
+                        let res = exec_read_only_probe(&view, op_name, rec);
+                        let elapsed_s = t0.elapsed().as_secs_f64();
+                        let cur_step = step_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        let val = match res {
+                            Ok(data) => {
+                                let meta = format_progress_meta(&data);
+                                eprintln!(
+                                    "[larql {cur_step}/{total}] {id} ({op_name}) {elapsed_s:.2}s{meta}"
+                                );
+                                json!({
+                                    "id": id,
+                                    "op": op_name,
+                                    "ok": true,
+                                    "step": cur_step,
+                                    "total": total,
+                                    "elapsed_ms": elapsed_s * 1000.0,
+                                    "data": data,
+                                })
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[larql {cur_step}/{total}] {id} ({op_name}) {elapsed_s:.2}s ERROR: {err}"
+                                );
+                                err_ref.fetch_add(1, Ordering::Relaxed);
+                                json!({
+                                    "id": id,
+                                    "op": op_name,
+                                    "ok": false,
+                                    "step": cur_step,
+                                    "total": total,
+                                    "elapsed_ms": elapsed_s * 1000.0,
+                                    "error": err,
+                                })
+                            }
+                        };
+                        if stream_jsonl {
+                            let line = serde_json::to_string(&val).unwrap();
+                            let _guard = out_lock.lock().unwrap();
+                            println!("{line}");
+                            let _ = std::io::stdout().flush();
+                        } else {
+                            local_out.push((*orig_index, val));
+                        }
+                    }
+                }
+                if !local_out.is_empty() {
+                    col_ref.lock().unwrap().extend(local_out);
+                }
+            });
+        }
+    });
+
+    *step = step_counter.load(Ordering::Relaxed);
+    *errors += err_counter.load(Ordering::Relaxed);
+    if !stream_jsonl {
+        for (orig_index, val) in collected.into_inner().unwrap() {
+            if let Some(slot) = slots.get_mut(orig_index) {
+                *slot = Some(val);
+            }
+        }
+    }
+}
+
+fn exec_read_only_probe(
+    view: &V3ReadOnlyView<'_>,
+    op: &str,
+    rec: &ProbeRecord,
+) -> Result<Value, String> {
+    let prompt = rec
+        .prompt
+        .as_deref()
+        .ok_or_else(|| format!("`{op}` requires `prompt`"))?;
+    match op {
+        "logit_diff" | "diff_logit_diff" => {
+            let ta = parse_target(rec.for_target.as_ref(), "for")?;
+            let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+            let cond = parse_conditional_dla(rec)?;
+            let attn_probe = parse_attn_probe_spec(rec)?;
+            if op == "diff_logit_diff" {
+                let report = view
+                    .diff_logit_diff_with_options(
+                        prompt,
+                        ta,
+                        tb,
+                        cond.as_ref(),
+                        attn_probe.as_ref(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(&report).map_err(|e| e.to_string())
+            } else {
+                let report = view
+                    .logit_diff_with_options(prompt, ta, tb, cond.as_ref(), attn_probe.as_ref())
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(&report).map_err(|e| e.to_string())
+            }
+        }
+        "dla" | "diff_dla" => {
+            let ta = parse_target(rec.for_target.as_ref(), "for")?;
+            let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+            let layers = parse_layers(rec.layers.as_ref())?;
+            if op == "diff_dla" {
+                let report = view
+                    .diff_dla(
+                        prompt,
+                        ta,
+                        tb,
+                        layers.as_ref(),
+                        rec.top_columns,
+                        rec.top_heads,
+                        rec.top_channels,
+                    )
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(&report).map_err(|e| e.to_string())
+            } else {
+                let report = view
+                    .dla(
+                        prompt,
+                        ta,
+                        tb,
+                        layers.as_ref(),
+                        rec.top_columns,
+                        rec.top_heads,
+                        rec.top_channels,
+                    )
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(&report).map_err(|e| e.to_string())
+            }
+        }
+        "diff_attn" => {
+            let layer = rec
+                .layer
+                .ok_or_else(|| "`diff_attn` requires integer `layer`".to_string())?;
+            let heads_vec: Option<Vec<usize>> = match (
+                parse_optional_usize_vec(rec.heads.as_ref(), "heads")?,
+                rec.head,
+            ) {
+                (Some(hs), _) => Some(hs),
+                (None, Some(h)) => Some(vec![h]),
+                (None, None) => None,
+            };
+            let top_k = rec
+                .top_k
+                .or_else(|| rec.top.map(|t| t as usize))
+                .unwrap_or(12);
+            let spans = parse_attn_spans(rec.spans.as_deref())?;
+            let report = view
+                .diff_attn_with_spans(
+                    prompt,
+                    layer,
+                    heads_vec.as_deref(),
+                    rec.position,
+                    top_k,
+                    &spans,
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unsupported read-only parallel op `{other}`")),
+    }
 }
 
 fn run_single_item(

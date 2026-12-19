@@ -472,3 +472,179 @@ fn batch_prefix_trie_planning_snapshots_internal_lcp_and_stacks_with_layer_resum
     }
     s2.clear_planned_prefixes();
 }
+
+#[test]
+fn per_key_prefix_cache_and_parallel_read_only_subtrees_match_serial_bit_for_bit() {
+    use larql_lql::ast::{ConditionalDlaSpec, ThresholdOp};
+    use larql_lql::operations::{AttnKeySpan, AttnSpanProbeSpec};
+
+    let (dir, container) = build_lfm3_container();
+    let base_cache = dir.path().join("base_cache");
+    let ref_cache = dir.path().join("ref_cache");
+
+    let make_ov = |name: &str, seed: u64| {
+        let out = dir.path().join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut sh = ShardBuilder::new();
+        push_bf16(
+            &mut sh,
+            "model.layers.2.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            &lcg_values(HIDDEN * INTERMEDIATE, seed),
+        );
+        push_bf16(
+            &mut sh,
+            "model.layers.3.self_attn.o_proj.weight",
+            &[HIDDEN, Q_HEADS * HEAD_DIM],
+            &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, seed + 1),
+        );
+        sh.write(&out);
+        out
+    };
+    let ov_ref = make_ov("ov_ref", 9201);
+    let ov_cand = make_ov("ov_cand", 9202);
+
+    // 3 independent top-level subtrees (2 shared-prefix pairs + 2 unrelated singletons).
+    let prompts = [
+        "[1] [2] [3] [4] [5] [6] [7] [8] [10] [11]",
+        "[12] [13] [14] [15] [16] [17] [18] [19] [20]",
+        "[1] [2] [3] [4] [5] [6] [7] [8] [21] [22] [23]",
+        "[24] [25] [26] [27] [28] [29] [30] [31]",
+        "[12] [13] [14] [15] [16] [17] [18] [19] [25] [26]",
+        "[9] [8] [7] [6] [5] [4]",
+    ];
+
+    for sim_bf16 in [false, true] {
+        // Compute serial reference reports on an isolated session with no parallel workers.
+        let mut serial = open(&container);
+        serial.set_sim_bf16(sim_bf16);
+        serial.set_ref_overlay(ov_ref.to_str().unwrap()).unwrap();
+        serial
+            .execute(&parse(&format!("OVERLAY SAFETENSORS \"{}\";", q(&ov_cand))).unwrap())
+            .unwrap();
+
+        let cond_trigger = ConditionalDlaSpec {
+            op: ThresholdOp::Gt,
+            threshold: -1000.0,
+            band_tol: None,
+            layers: None,
+            top_columns: Some(4),
+            top_heads: Some(2),
+            top_channels: None,
+        };
+        let attn_spec = AttnSpanProbeSpec {
+            layer: 3,
+            heads: Some(vec![0, 1]),
+            top_k: Some(4),
+            spans: vec![
+                AttnKeySpan {
+                    name: "head".into(),
+                    start: 0,
+                    end: 4,
+                },
+                AttnKeySpan {
+                    name: "tail".into(),
+                    start: 4,
+                    end: 10,
+                },
+            ],
+        };
+
+        let expected: Vec<_> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let cond = (i == 1).then_some(&cond_trigger);
+                let attn = (i == 0).then_some(&attn_spec);
+                serial
+                    .diff_logit_diff_with_options(p, 5u32, 12u32, cond, attn)
+                    .unwrap()
+            })
+            .collect();
+
+        // Now run the exact same batch across parallel subtree workers via V3ReadOnlyView,
+        // exercising per-key Ref/Cand prefix coexistence + shared disk caches.
+        let mut par = open(&container);
+        par.set_sim_bf16(sim_bf16);
+        par.set_base_cache_dir(Some(base_cache.clone()));
+        par.set_ref_cache_dir(Some(ref_cache.clone()));
+        par.set_ref_overlay(ov_ref.to_str().unwrap()).unwrap();
+        par.execute(&parse(&format!("OVERLAY SAFETENSORS \"{}\";", q(&ov_cand))).unwrap())
+            .unwrap();
+
+        let plan = par.plan_batch_prefix_trie(&prompts).unwrap();
+        assert!(
+            plan.subtrees.len() >= 3,
+            "expected >= 3 independent subtrees, got {:?}",
+            plan.subtrees
+        );
+        par.set_planned_prefixes(
+            plan.shared_prefixes
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect(),
+        );
+
+        let view = par.v3_read_only_view(true).unwrap();
+        let results: std::sync::Mutex<Vec<(usize, larql_lql::operations::DiffLogitDiffReport)>> =
+            std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for subtree in &plan.subtrees {
+                let res_ref = &results;
+                let cond_ref = &cond_trigger;
+                let attn_ref = &attn_spec;
+                scope.spawn(move || {
+                    for &idx in subtree {
+                        let cond = (idx == 1).then_some(cond_ref);
+                        let attn = (idx == 0).then_some(attn_ref);
+                        let rep = view
+                            .diff_logit_diff_with_options(prompts[idx], 5u32, 12u32, cond, attn)
+                            .unwrap();
+                        res_ref.lock().unwrap().push((idx, rep));
+                    }
+                });
+            }
+        });
+        par.clear_planned_prefixes();
+
+        let mut got = results.into_inner().unwrap();
+        got.sort_by_key(|(idx, _)| *idx);
+        assert_eq!(got.len(), prompts.len());
+        for (idx, rep) in got {
+            let exp = &expected[idx];
+            assert_eq!(
+                rep.candidate_logit_diff.to_bits(),
+                exp.candidate_logit_diff.to_bits(),
+                "parallel cand mismatch on prompt {idx} (sim_bf16={sim_bf16})"
+            );
+            assert_eq!(
+                rep.base_logit_diff.to_bits(),
+                exp.base_logit_diff.to_bits(),
+                "parallel ref mismatch on prompt {idx} (sim_bf16={sim_bf16})"
+            );
+            assert_eq!(
+                rep.delta_logit_diff.to_bits(),
+                exp.delta_logit_diff.to_bits(),
+                "parallel delta mismatch on prompt {idx} (sim_bf16={sim_bf16})"
+            );
+            if idx == 1 {
+                let got_dla = rep.dla.as_ref().expect("expected triggered cond DLA");
+                let exp_dla = exp.dla.as_ref().unwrap();
+                assert_eq!(
+                    got_dla.delta_logit_diff.to_bits(),
+                    exp_dla.delta_logit_diff.to_bits(),
+                    "parallel cond DLA mismatch (sim_bf16={sim_bf16})"
+                );
+            }
+            if idx == 0 {
+                let got_attn = rep.attn.as_ref().expect("expected fused attn");
+                let exp_attn = exp.attn.as_ref().unwrap();
+                assert_eq!(
+                    got_attn.heads[0].tv_distance.to_bits(),
+                    exp_attn.heads[0].tv_distance.to_bits(),
+                    "parallel fused attn mismatch (sim_bf16={sim_bf16})"
+                );
+            }
+        }
+    }
+}

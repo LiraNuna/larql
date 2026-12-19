@@ -224,8 +224,29 @@ impl Session {
         top_k: usize,
         spans: &[AttnKeySpan],
     ) -> Result<DiffAttnReport, LqlError> {
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DIFF ATTN")?;
+        self.v3_read_only_raw("DIFF ATTN")?
+            .diff_attn_with_spans(prompt, layer, heads, query_pos, top_k, spans)
+    }
+}
+
+impl super::V3ReadOnlyView<'_> {
+    /// Thread-safe (`Sync`) per-head softmax attention diff over a read-only VINDEX3 view.
+    pub fn diff_attn_with_spans(
+        &self,
+        prompt: &str,
+        layer: usize,
+        heads: Option<&[usize]>,
+        query_pos: Option<isize>,
+        top_k: usize,
+        spans: &[AttnKeySpan],
+    ) -> Result<DiffAttnReport, LqlError> {
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
         let prompt_ids = encode_raw_prompt(tokenizer, prompt, bos_token)?;
         let spec = validate_attn_spec(
             runtime,

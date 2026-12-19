@@ -34,6 +34,7 @@ pub fn run_prompts_jsonl(
     default_head_mask_out: Option<&Path>,
     default_projector_out: Option<&Path>,
     stream_jsonl: bool,
+    workers: usize,
 ) -> i32 {
     let mut setup_results = Vec::new();
     if let Some(stmt) = setup_statement.map(str::trim).filter(|s| !s.is_empty()) {
@@ -79,6 +80,7 @@ pub fn run_prompts_jsonl(
         default_head_mask_out,
         default_projector_out,
         stream_jsonl,
+        workers,
     );
 
     if stream_jsonl {

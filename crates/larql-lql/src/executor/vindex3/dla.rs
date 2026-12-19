@@ -99,9 +99,8 @@ pub struct DlaReport {
     pub elapsed_ms: f64,
 }
 
-impl Session {
-    /// Typed direct logit attribution for `target_a` vs `target_b` (text literal or explicit token ID)
-    /// at the prompt's final position.
+impl super::V3ReadOnlyView<'_> {
+    /// Thread-safe (`Sync`) direct logit attribution over a read-only VINDEX3 view.
     #[allow(clippy::too_many_arguments)]
     pub fn dla(
         &self,
@@ -115,8 +114,13 @@ impl Session {
     ) -> Result<DlaReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DLA")?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
         let start = std::time::Instant::now();
         with_sim_bf16_residual(self.sim_bf16, || {
             let (ops, overrides, cache_key) =

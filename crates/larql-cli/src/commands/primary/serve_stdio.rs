@@ -428,7 +428,7 @@ fn dispatch_rpc(
                 }
             }
             let (probes, errors) =
-                execute_planned_items(session, items, head_mask_out, projector_out, false);
+                execute_planned_items(session, items, head_mask_out, projector_out, false, 1);
             (
                 rpc_ok(
                     id,

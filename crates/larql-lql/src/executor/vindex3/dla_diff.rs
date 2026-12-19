@@ -150,10 +150,66 @@ impl Session {
         top_channels: Option<u32>,
         cand_resume_override: Option<(usize, Arc<super::BaseLayerCheckpoint>)>,
     ) -> Result<DlaDiffReport, LqlError> {
+        self.v3_read_only_raw("DIFF DLA")?
+            .diff_dla_with_cand_resume(
+                prompt,
+                target_a,
+                target_b,
+                layers,
+                top_columns,
+                top_heads,
+                top_channels,
+                cand_resume_override,
+            )
+    }
+}
+
+impl super::V3ReadOnlyView<'_> {
+    /// Thread-safe (`Sync`) `DIFF DLA` over a read-only VINDEX3 view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_dla(
+        &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        layers: Option<&CaptureLayers>,
+        top_columns: Option<u32>,
+        top_heads: Option<u32>,
+        top_channels: Option<u32>,
+    ) -> Result<DlaDiffReport, LqlError> {
+        self.diff_dla_with_cand_resume(
+            prompt,
+            target_a,
+            target_b,
+            layers,
+            top_columns,
+            top_heads,
+            top_channels,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn diff_dla_with_cand_resume(
+        &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        layers: Option<&CaptureLayers>,
+        top_columns: Option<u32>,
+        top_heads: Option<u32>,
+        top_channels: Option<u32>,
+        cand_resume_override: Option<(usize, Arc<super::BaseLayerCheckpoint>)>,
+    ) -> Result<DlaDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DIFF DLA")?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
         let start = std::time::Instant::now();
         with_sim_bf16_residual(self.sim_bf16, || {
             // Build immutable Base DLA cache key so multi-checkpoint overlay sweeps reuse Base DLA!
@@ -504,7 +560,9 @@ impl Session {
             })
         })
     }
+}
 
+impl Session {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn exec_diff_dla(
         &self,

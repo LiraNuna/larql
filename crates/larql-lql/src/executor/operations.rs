@@ -33,7 +33,7 @@ pub use super::vindex3::{
     SolvedProbeOutcome, SolvedProtectedSummary, SolvedTargetSummary, StagedLowRank,
     StagedWeightDelta, SuggestHeadMaskReport, SuperpositionAuditReport, SuperpositionProbeRow,
     SwigluCvGridEntry, SwigluCvReport, SwigluNegLeak, SwigluNeuronFitOutcome, SwigluNeuronSpec,
-    SwigluQuantSafety, SwigluTokenDeltaOutcome, TopTokenDiff, WeightRead,
+    SwigluQuantSafety, SwigluTokenDeltaOutcome, TopTokenDiff, V3ReadOnlyView, WeightRead,
 };
 pub use crate::ast::{
     CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, ConditionalDlaSpec,

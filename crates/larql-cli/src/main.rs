@@ -445,6 +445,12 @@ struct LqlArgs {
     /// probe finishes (enables live per-trace progress and `--fail-fast` early termination).
     #[arg(long)]
     stream_jsonl: bool,
+
+    /// Number of parallel worker threads for independent top-level prefix-trie subtrees in
+    /// `--prompts-jsonl` mode (`1` = sequential, `2..=8` = concurrent subtrees sharing read-only
+    /// `PreparedOperands` and per-key prefix/disk caches).
+    #[arg(long, default_value_t = 1)]
+    batch_workers: usize,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -621,6 +627,7 @@ fn real_main() -> i32 {
                     args.head_mask_out.as_deref(),
                     args.projector_out.as_deref(),
                     args.stream_jsonl,
+                    args.batch_workers,
                 );
             }
             let stmt = args.statement.as_deref().unwrap_or_default();
