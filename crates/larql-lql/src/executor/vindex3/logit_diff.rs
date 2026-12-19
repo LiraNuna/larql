@@ -2,29 +2,35 @@
 //!
 //! Runs a single zero-tap forward pass stopping at the final-normed hidden state
 //! (`prefill_prepared_hidden`), skipping all per-layer taps, weight dequantization, and the
-//! full 128K-row vocabulary projection — evaluating ONLY the 2 requested target rows via
+//! full 128K-row vocabulary projection — evaluating ONLY the 2 target rows via
 //! `PreparedOperands::head_over_normed_for_tokens` with bit-exact parity against `DLA` and `INFER`.
 //!
 //! Both plain `LOGIT DIFF` and `DIFF LOGIT DIFF` honor `first_dirty_layer` + `--base-cache`
-//! layer-boundary checkpoint resume (`layer_<fp>_<ph>_L<dirty>.bin`), skipping frozen prefix
-//! layers whenever layers `0..dirty` match Base (or a mounted Reference overlay).
+//! layer-boundary checkpoint resume (`layer_<fp>_<ph>_L<dirty>.bin`) and support single-pass
+//! conditional DLA (`WITH DLA IF <op> <thresh>`) reusing Stage-1 layer residuals or prefix-trie
+//! KV snapshots inside the same hot session.
 
 use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use serde::Serialize;
 
+use super::dla::compute_dla_on;
+use super::dla_math::{
+    min_dla_tap_layer, plan_plain_dla_checkpoint_opts, resolve_dla_layers, DlaCheckpointOpts,
+};
 pub(super) use super::logit_diff_eval::{
     evaluate_contrastive_pair, forward_final_hidden, forward_final_hidden_capturing,
-    forward_final_hidden_resumed, forward_final_hidden_resumed_upgrading, plan_contrastive_targets,
-    ContrastivePlan, EvaluatedPair,
+    forward_final_hidden_capturing_with_tap, forward_final_hidden_resumed,
+    forward_final_hidden_resumed_upgrading_with_tap, plan_contrastive_targets, ContrastivePlan,
+    EvaluatedPair,
 };
 use super::ref_overlay::{best_plain_dirty_layer, first_dirty_layer_between, resolve_diff_ref};
 use super::{encode_raw_prompt, prepared_operands_for_session};
-use crate::ast::DlaTarget;
+use crate::ast::{ConditionalDlaSpec, DlaTarget};
 use crate::error::LqlError;
 use crate::executor::Session;
 
-/// Structured result of `LOGIT DIFF "<prompt>" FOR <A> VS <B>;`.
+/// Structured result of `LOGIT DIFF "<prompt>" FOR <A> VS <B> [WITH DLA IF ...];`.
 #[derive(Debug, Clone, Serialize)]
 pub struct LogitDiffReport {
     pub prompt_ids: Vec<u32>,
@@ -39,10 +45,12 @@ pub struct LogitDiffReport {
     pub has_soft_prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dla: Option<super::DlaReport>,
     pub elapsed_ms: f64,
 }
 
-/// Structured result of `DIFF LOGIT DIFF "<prompt>" FOR <A> VS <B>;`.
+/// Structured result of `DIFF LOGIT DIFF "<prompt>" FOR <A> VS <B> [WITH DLA IF ...];`.
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffLogitDiffReport {
     pub prompt_ids: Vec<u32>,
@@ -74,6 +82,8 @@ pub struct DiffLogitDiffReport {
     pub ref_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_layer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dla: Option<super::DlaDiffReport>,
     pub elapsed_ms: f64,
 }
 
@@ -84,6 +94,20 @@ impl Session {
         prompt: &str,
         target_a: impl Into<DlaTarget>,
         target_b: impl Into<DlaTarget>,
+    ) -> Result<LogitDiffReport, LqlError> {
+        self.logit_diff_with_conditional_dla(prompt, target_a, target_b, None)
+    }
+
+    /// Fast forward-only `LOGIT DIFF` with an optional single-pass conditional DLA trigger
+    /// (`WITH DLA IF ...`). When triggered, reuses an ephemeral layer-input tap captured during
+    /// Stage 1 (or the active prefix-trie KV snapshot + frozen-prefix checkpoint) in the same
+    /// hot session with zero subprocess or remount overhead.
+    pub fn logit_diff_with_conditional_dla(
+        &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        conditional_dla: Option<&ConditionalDlaSpec>,
     ) -> Result<LogitDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
@@ -101,6 +125,10 @@ impl Session {
             ));
         }
         let plan = plan_contrastive_targets(tokenizer, &target_a, &target_b, vocab_size)?;
+        let ephemeral_tap = match conditional_dla {
+            Some(spec) => min_dla_tap_layer(runtime.plan(), spec)?,
+            None => None,
+        };
 
         let start = std::time::Instant::now();
         with_sim_bf16_residual(self.sim_bf16, || {
@@ -113,11 +141,11 @@ impl Session {
             let state_fp =
                 super::disk_cache::state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref());
             let mut resume_layer = None;
-            let final_hidden = if let Some(cached) = state_fp
+            let (final_hidden, cand_tap) = if let Some(cached) = state_fp
                 .as_deref()
                 .and_then(|fp| prepared_cache.get_state_hidden(fp, &prompt_ids))
             {
-                cached
+                (cached, None)
             } else {
                 let dirty_layer = (!has_soft_prompt && executes_patched)
                     .then(|| {
@@ -132,7 +160,7 @@ impl Session {
                         l,
                     )
                 });
-                let h = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
+                let (h, tap) = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
                     prepared_cache.get_prefix_layer_at_most(
                         runtime.plan(),
                         cache_key.as_ref(),
@@ -143,7 +171,7 @@ impl Session {
                 }) {
                     resume_layer = Some(rl);
                     let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
-                    forward_final_hidden_resumed_upgrading(
+                    forward_final_hidden_resumed_upgrading_with_tap(
                         runtime,
                         &ops,
                         prepared_cache,
@@ -152,9 +180,10 @@ impl Session {
                         rl,
                         &ckpt,
                         upgrade,
+                        ephemeral_tap,
                     )?
                 } else {
-                    forward_final_hidden_capturing(
+                    forward_final_hidden_capturing_with_tap(
                         runtime,
                         &ops,
                         prepared_cache,
@@ -162,12 +191,13 @@ impl Session {
                         soft_prompt.as_deref(),
                         &prompt_ids,
                         dirty_layer.zip(dirty_pfp.as_deref()),
+                        ephemeral_tap,
                     )?
                 };
                 if let Some(fp) = state_fp.as_deref() {
                     prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
                 }
-                h
+                (h, tap)
             };
             let source = match &overrides {
                 Some(ov) => OperandSource::overlaid(runtime.store(), ov),
@@ -175,6 +205,63 @@ impl Session {
             };
             let eval =
                 evaluate_contrastive_pair(runtime, tokenizer, &ops, &source, &final_hidden, &plan)?;
+            let diff = eval.logit_a - eval.logit_b;
+
+            let dla = match conditional_dla.filter(|spec| spec.matches(diff, None)) {
+                Some(spec) => {
+                    let dla_start = std::time::Instant::now();
+                    let req_layers =
+                        resolve_dla_layers(spec.layers.as_ref(), runtime.plan().layers.len())?;
+                    let valid_tap = cand_tap.filter(|(rl, ckpt)| {
+                        req_layers.iter().all(|&l| l >= *rl)
+                            || (ckpt.post_attn_last.len() == *rl
+                                && ckpt.post_layer_last.len() == *rl)
+                    });
+                    let ckpt_opts = if let Some(resume_from) = valid_tap {
+                        DlaCheckpointOpts {
+                            capture_layer: None,
+                            capture_state_fp: String::new(),
+                            resume_from: Some(resume_from),
+                        }
+                    } else if soft_prompt.is_none() && overrides.is_some() {
+                        plan_plain_dla_checkpoint_opts(
+                            runtime.plan(),
+                            tokenizer,
+                            bos_token,
+                            prepared_cache,
+                            cache_key.as_ref(),
+                            prompt,
+                            spec.layers.as_ref(),
+                            spec.top_columns,
+                            spec.top_heads,
+                            spec.top_channels,
+                        )?
+                    } else {
+                        DlaCheckpointOpts::default()
+                    };
+                    Some(compute_dla_on(
+                        runtime,
+                        tokenizer,
+                        bos_token,
+                        prepared_cache,
+                        &ops,
+                        overrides.as_ref(),
+                        cache_key,
+                        soft_prompt.as_deref(),
+                        prompt,
+                        &DlaTarget::Id(eval.id_a),
+                        &DlaTarget::Id(eval.id_b),
+                        spec.layers.as_ref(),
+                        spec.top_columns,
+                        spec.top_heads,
+                        spec.top_channels,
+                        true,
+                        &ckpt_opts,
+                        dla_start,
+                    )?)
+                }
+                None => None,
+            };
 
             Ok(LogitDiffReport {
                 prompt_ids,
@@ -184,10 +271,11 @@ impl Session {
                 target_b: eval.label_b,
                 token_id_b: eval.id_b,
                 logit_b: eval.logit_b,
-                logit_diff: eval.logit_a - eval.logit_b,
+                logit_diff: diff,
                 executes_patched,
                 has_soft_prompt,
                 resume_layer,
+                dla,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             })
         })
@@ -201,6 +289,18 @@ impl Session {
         prompt: &str,
         target_a: impl Into<DlaTarget>,
         target_b: impl Into<DlaTarget>,
+    ) -> Result<DiffLogitDiffReport, LqlError> {
+        self.diff_logit_diff_with_conditional_dla(prompt, target_a, target_b, None)
+    }
+
+    /// Fast forward-only `DIFF LOGIT DIFF` with an optional single-pass conditional `DIFF DLA`
+    /// trigger (`WITH DLA IF ...`) reusing Stage-1 layer residuals in the same hot session.
+    pub fn diff_logit_diff_with_conditional_dla(
+        &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        conditional_dla: Option<&ConditionalDlaSpec>,
     ) -> Result<DiffLogitDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
@@ -218,9 +318,14 @@ impl Session {
             ));
         }
         let plan = plan_contrastive_targets(tokenizer, &target_a, &target_b, vocab_size)?;
+        let ephemeral_tap = match conditional_dla {
+            Some(spec) => min_dla_tap_layer(runtime.plan(), spec)?,
+            None => None,
+        };
 
         let start = std::time::Instant::now();
-        with_sim_bf16_residual(self.sim_bf16, || {
+        let mut cand_tap = None;
+        let report_core = with_sim_bf16_residual(self.sim_bf16, || {
             let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
             let (cand_ops, cand_overrides, cand_key) =
                 prepared_operands_for_session(runtime, overlay, prepared_cache)?;
@@ -302,7 +407,7 @@ impl Session {
                     candidate_cached = true;
                     cached
                 } else {
-                    let h = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
+                    let (h, tap) = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
                         prepared_cache.get_prefix_layer_at_most(
                             runtime.plan(),
                             Some(&ref_state.key),
@@ -313,7 +418,7 @@ impl Session {
                     }) {
                         resume_layer = Some(rl);
                         let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
-                        forward_final_hidden_resumed_upgrading(
+                        forward_final_hidden_resumed_upgrading_with_tap(
                             runtime,
                             &cand_ops,
                             prepared_cache,
@@ -322,9 +427,10 @@ impl Session {
                             rl,
                             &ckpt,
                             upgrade,
+                            ephemeral_tap,
                         )?
                     } else {
-                        forward_final_hidden_capturing(
+                        forward_final_hidden_capturing_with_tap(
                             runtime,
                             &cand_ops,
                             prepared_cache,
@@ -332,8 +438,10 @@ impl Session {
                             soft_prompt.as_deref(),
                             &prompt_ids,
                             dirty_layer.zip(dirty_pfp.as_deref()),
+                            ephemeral_tap,
                         )?
                     };
+                    cand_tap = tap;
                     if let Some(fp) = cand_fp.as_deref() {
                         prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
                     }
@@ -355,7 +463,7 @@ impl Session {
             let candidate_logit_diff = cand_eval.logit_a - cand_eval.logit_b;
             let show_base_targets = plan.uses_max_other();
 
-            Ok(DiffLogitDiffReport {
+            Ok::<DiffLogitDiffReport, LqlError>(DiffLogitDiffReport {
                 prompt_ids,
                 target_a: cand_eval.label_a,
                 token_id_a: cand_eval.id_a,
@@ -378,9 +486,28 @@ impl Session {
                 candidate_cached,
                 ref_source: ref_state.ref_source,
                 resume_layer,
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                dla: None,
+                elapsed_ms: 0.0,
             })
-        })
+        })?;
+
+        let mut report = report_core;
+        if let Some(spec) = conditional_dla
+            .filter(|spec| spec.matches(report.candidate_logit_diff, Some(report.base_logit_diff)))
+        {
+            report.dla = Some(self.diff_dla_with_cand_resume(
+                prompt,
+                DlaTarget::Id(report.token_id_a),
+                DlaTarget::Id(report.token_id_b),
+                spec.layers.as_ref(),
+                spec.top_columns,
+                spec.top_heads,
+                spec.top_channels,
+                cand_tap,
+            )?);
+        }
+        report.elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(report)
     }
 
     pub(crate) fn exec_logit_diff(
@@ -388,14 +515,20 @@ impl Session {
         prompt: &str,
         target_a: &DlaTarget,
         target_b: &DlaTarget,
+        conditional_dla: Option<&ConditionalDlaSpec>,
     ) -> Result<Vec<String>, LqlError> {
-        let r = self.logit_diff(prompt, target_a.clone(), target_b.clone())?;
+        let r = self.logit_diff_with_conditional_dla(
+            prompt,
+            target_a.clone(),
+            target_b.clone(),
+            conditional_dla,
+        )?;
         let mode = if r.executes_patched {
             "patched"
         } else {
             "stored"
         };
-        Ok(vec![
+        let mut out = vec![
             format!(
                 "Logit Diff ({} prompt tokens, executes: {mode}, soft_prompt: {}):",
                 r.prompt_ids.len(),
@@ -410,8 +543,19 @@ impl Session {
                 r.target_b, r.token_id_b, r.logit_b
             ),
             format!("  Logit diff (A - B): {:+.4}", r.logit_diff),
-            format!("  {:.0}ms", r.elapsed_ms),
-        ])
+        ];
+        if let Some(ref dla) = r.dla {
+            out.push(format!(
+                "  Conditional DLA triggered: {} layers, {} top_columns, {} top_heads, {} top_channels ({:.0}ms)",
+                dla.layers.len(),
+                dla.top_columns.len(),
+                dla.top_heads.len(),
+                dla.top_channels.len(),
+                dla.elapsed_ms
+            ));
+        }
+        out.push(format!("  {:.0}ms", r.elapsed_ms));
+        Ok(out)
     }
 
     pub(crate) fn exec_diff_logit_diff(
@@ -419,9 +563,15 @@ impl Session {
         prompt: &str,
         target_a: &DlaTarget,
         target_b: &DlaTarget,
+        conditional_dla: Option<&ConditionalDlaSpec>,
     ) -> Result<Vec<String>, LqlError> {
-        let r = self.diff_logit_diff(prompt, target_a.clone(), target_b.clone())?;
-        Ok(vec![
+        let r = self.diff_logit_diff_with_conditional_dla(
+            prompt,
+            target_a.clone(),
+            target_b.clone(),
+            conditional_dla,
+        )?;
+        let mut out = vec![
             format!(
                 "DIFF LOGIT DIFF ({} prompt tokens; weights_edited={} soft_prompt={} base_cached={}):",
                 r.prompt_ids.len(),
@@ -437,7 +587,17 @@ impl Session {
                 "  Logit diff: base {:+.4} -> cand {:+.4}  (delta {:+.4})",
                 r.base_logit_diff, r.candidate_logit_diff, r.delta_logit_diff
             ),
-            format!("  {:.0}ms", r.elapsed_ms),
-        ])
+        ];
+        if let Some(ref dla) = r.dla {
+            out.push(format!(
+                "  Conditional DIFF DLA triggered: {} layer_deltas, {} head_deltas, {} column_deltas ({:.0}ms)",
+                dla.layer_deltas.len(),
+                dla.head_deltas.len(),
+                dla.column_deltas.len(),
+                dla.elapsed_ms
+            ));
+        }
+        out.push(format!("  {:.0}ms", r.elapsed_ms));
+        Ok(out)
     }
 }

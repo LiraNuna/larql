@@ -22,7 +22,7 @@ use super::lql_batch_parse::{
     parse_token_weight_rules,
 };
 use super::lql_batch_plan::{execute_planned_items, parse_jsonl_items};
-use super::lql_batch_record::{parse_greedy_prompts_and_stops, ProbeRecord};
+use super::lql_batch_record::{parse_conditional_dla, parse_greedy_prompts_and_stops, ProbeRecord};
 
 pub fn run_prompts_jsonl(
     session: &mut Session,
@@ -271,6 +271,11 @@ pub(super) fn exec_probe(
                 .as_deref()
                 .ok_or_else(|| format!("`{op}` requires `prompt`"))?;
             if rec.pairs.is_some() || rec.positions.is_some() {
+                if rec.dla_if.is_some() {
+                    return Err(format!(
+                        "`{op}` does not support `dla_if` together with multi-pair `pairs`/`positions`"
+                    ));
+                }
                 let pairs = parse_pairs(rec)?;
                 if op == "diff_logit_diff" {
                     let report = session
@@ -286,14 +291,15 @@ pub(super) fn exec_probe(
             } else {
                 let ta = parse_target(rec.for_target.as_ref(), "for")?;
                 let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+                let cond = parse_conditional_dla(rec)?;
                 if op == "diff_logit_diff" {
                     let report = session
-                        .diff_logit_diff(prompt, ta, tb)
+                        .diff_logit_diff_with_conditional_dla(prompt, ta, tb, cond.as_ref())
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(&report).map_err(|e| e.to_string())
                 } else {
                     let report = session
-                        .logit_diff(prompt, ta, tb)
+                        .logit_diff_with_conditional_dla(prompt, ta, tb, cond.as_ref())
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(&report).map_err(|e| e.to_string())
                 }

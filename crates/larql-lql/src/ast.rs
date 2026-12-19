@@ -3,7 +3,11 @@
 /// Every LQL statement parses into one `Statement` variant.
 /// The executor dispatches each variant to the appropriate backend.
 mod capture;
+mod clauses;
 pub use capture::{CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite};
+pub use clauses::{
+    ConditionalDlaSpec, DlaTarget, OverlayKind, PatchUnitTarget, ProjectOutTarget, ThresholdOp,
+};
 
 #[derive(Debug, Clone)]
 pub enum Statement {
@@ -375,19 +379,21 @@ pub enum Statement {
         top_channels: Option<u32>,
     },
 
-    /// Fast forward-only `LOGIT DIFF "<prompt>" FOR {"<tokA>" | ID <idA>} VS {"<tokB>" | ID <idB>};`.
+    /// Fast forward-only `LOGIT DIFF "<prompt>" FOR {"<tokA>" | ID <idA>} VS {"<tokB>" | ID <idB>} [WITH DLA IF ...];`.
     /// Skips all per-layer taps and full-vocabulary GEMV — evaluates only the 2 target rows.
     LogitDiff {
         prompt: String,
         target_a: DlaTarget,
         target_b: DlaTarget,
+        conditional_dla: Option<ConditionalDlaSpec>,
     },
 
-    /// Fast forward-only `DIFF LOGIT DIFF "<prompt>" FOR ... VS ...;` comparing active state vs Base.
+    /// Fast forward-only `DIFF LOGIT DIFF "<prompt>" FOR ... VS ... [WITH DLA IF ...];` comparing active state vs Base.
     DiffLogitDiff {
         prompt: String,
         target_a: DlaTarget,
         target_b: DlaTarget,
+        conditional_dla: Option<ConditionalDlaSpec>,
     },
 
     /// `OVERLAY SAFETENSORS "<path>" | OVERLAY LORA "<adapter_dir>" [SCALE <f>] | OVERLAY CLEAR`
@@ -568,75 +574,6 @@ pub enum LayerBand {
     Output,
     /// All layers: syntax + knowledge + output
     All,
-}
-
-/// Target projection matrices for `PROJECT OUT`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjectOutTarget {
-    W2,
-    OProj,
-    ConvOut,
-    All,
-}
-
-impl ProjectOutTarget {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::W2 => "w2",
-            Self::OProj => "o_proj",
-            Self::ConvOut => "conv_out",
-            Self::All => "all",
-        }
-    }
-}
-
-/// Target unit specification for counterfactual `PATCH ... AT LAYER <l> SCALE <s>;`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PatchUnitTarget {
-    Heads(Vec<usize>),
-    Columns(Vec<usize>),
-    Channels(Vec<usize>),
-}
-
-/// Target specification for `OVERLAY`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum OverlayKind {
-    Safetensors { path: String },
-    Lora { path: String, scale: Option<f64> },
-    Clear,
-}
-
-/// Target token specification for `DLA` and `LOGIT DIFF`: a single-token text literal, an explicit
-/// vocabulary ID, or (`LOGIT DIFF` / `DIFF LOGIT DIFF` only) `MAX_OTHER [EXCEPT (...)]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DlaTarget {
-    Text(String),
-    Id(u32),
-    MaxOther { except: Vec<DlaTarget> },
-}
-
-impl From<&str> for DlaTarget {
-    fn from(s: &str) -> Self {
-        Self::Text(s.to_string())
-    }
-}
-
-impl From<String> for DlaTarget {
-    fn from(s: String) -> Self {
-        Self::Text(s)
-    }
-}
-
-impl From<u32> for DlaTarget {
-    fn from(id: u32) -> Self {
-        Self::Id(id)
-    }
-}
-
-impl From<&DlaTarget> for DlaTarget {
-    fn from(target: &DlaTarget) -> Self {
-        target.clone()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

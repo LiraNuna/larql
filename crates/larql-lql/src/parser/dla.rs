@@ -5,7 +5,7 @@
 //! attributes each dense FFN's contribution down to individual `W_down` columns.
 
 use super::{ParseError, Parser};
-use crate::ast::{CaptureLayers, DlaTarget, Statement};
+use crate::ast::{CaptureLayers, ConditionalDlaSpec, DlaTarget, Statement, ThresholdOp};
 use crate::lexer::{Keyword, Token};
 
 const TOPIC: &str = "DLA";
@@ -22,6 +22,13 @@ pub(crate) struct ParsedDlaBody {
     pub top_columns: Option<u32>,
     pub top_heads: Option<u32>,
     pub top_channels: Option<u32>,
+}
+
+struct ParsedDlaOptions {
+    layers: Option<CaptureLayers>,
+    top_columns: Option<u32>,
+    top_heads: Option<u32>,
+    top_channels: Option<u32>,
 }
 
 impl Parser {
@@ -52,6 +59,21 @@ impl Parser {
         self.advance();
         let target_b = self.parse_dla_target("VS")?;
 
+        let opts = self.parse_dla_options()?;
+
+        self.eat_semicolon();
+        Ok(ParsedDlaBody {
+            prompt,
+            target_a,
+            target_b,
+            layers: opts.layers,
+            top_columns: opts.top_columns,
+            top_heads: opts.top_heads,
+            top_channels: opts.top_channels,
+        })
+    }
+
+    fn parse_dla_options(&mut self) -> Result<ParsedDlaOptions, ParseError> {
         let mut layers: Option<CaptureLayers> = None;
         let mut top_columns: Option<u32> = None;
         let mut top_heads: Option<u32> = None;
@@ -109,12 +131,7 @@ impl Parser {
                 break;
             }
         }
-
-        self.eat_semicolon();
-        Ok(ParsedDlaBody {
-            prompt,
-            target_a,
-            target_b,
+        Ok(ParsedDlaOptions {
             layers,
             top_columns,
             top_heads,
@@ -128,18 +145,20 @@ impl Parser {
             return Err(self.expected_after("LOGIT"));
         }
         self.advance(); // consume DIFF
-        let (prompt, target_a, target_b) = self.parse_logit_diff_body("LOGIT DIFF")?;
+        let (prompt, target_a, target_b, conditional_dla) =
+            self.parse_logit_diff_body("LOGIT DIFF")?;
         Ok(Statement::LogitDiff {
             prompt,
             target_a,
             target_b,
+            conditional_dla,
         })
     }
 
     pub(crate) fn parse_logit_diff_body(
         &mut self,
         topic: &str,
-    ) -> Result<(String, DlaTarget, DlaTarget), ParseError> {
+    ) -> Result<(String, DlaTarget, DlaTarget, Option<ConditionalDlaSpec>), ParseError> {
         let prompt = self.expect_string()?;
         if !self.check_keyword(Keyword::For) {
             return Err(self.expected_one_of(&format!("{topic} \"<prompt>\""), &["FOR"], topic));
@@ -151,8 +170,134 @@ impl Parser {
         }
         self.advance();
         let target_b = self.parse_logit_diff_target("VS", topic)?;
+        let conditional_dla = self.parse_conditional_dla(topic)?;
         self.eat_semicolon();
-        Ok((prompt, target_a, target_b))
+        Ok((prompt, target_a, target_b, conditional_dla))
+    }
+
+    fn parse_signed_f32(&mut self, context: &str) -> Result<f32, ParseError> {
+        let negative = matches!(self.peek(), Token::Dash);
+        if negative {
+            self.advance();
+        }
+        let mag = match self.peek() {
+            Token::NumberLit(v) => {
+                self.advance();
+                v
+            }
+            Token::IntegerLit(v) => {
+                self.advance();
+                v as f64
+            }
+            other => {
+                return Err(ParseError(format!(
+                    "expected a number for {context}, got {other:?}"
+                )));
+            }
+        };
+        let signed = if negative { -mag } else { mag } as f32;
+        if !signed.is_finite() {
+            return Err(ParseError(format!("{context} must be a finite number")));
+        }
+        Ok(signed)
+    }
+
+    fn parse_conditional_dla(
+        &mut self,
+        topic: &str,
+    ) -> Result<Option<ConditionalDlaSpec>, ParseError> {
+        if !self.check_keyword(Keyword::With) {
+            return Ok(None);
+        }
+        self.advance(); // consume WITH
+        if !is_word(&self.peek(), "DLA") {
+            return Err(self.expected_one_of(&format!("{topic} ... WITH"), &["DLA"], topic));
+        }
+        self.advance(); // consume DLA
+        if !is_word(&self.peek(), "IF") {
+            return Err(self.expected_one_of(&format!("{topic} ... WITH DLA"), &["IF"], topic));
+        }
+        self.advance(); // consume IF
+
+        let (op, threshold, band_tol) = match self.peek() {
+            Token::Lt => {
+                self.advance();
+                (
+                    ThresholdOp::Lt,
+                    self.parse_signed_f32("WITH DLA IF < threshold")?,
+                    None,
+                )
+            }
+            Token::Lte => {
+                self.advance();
+                (
+                    ThresholdOp::Le,
+                    self.parse_signed_f32("WITH DLA IF <= threshold")?,
+                    None,
+                )
+            }
+            Token::Gt => {
+                self.advance();
+                (
+                    ThresholdOp::Gt,
+                    self.parse_signed_f32("WITH DLA IF > threshold")?,
+                    None,
+                )
+            }
+            Token::Gte => {
+                self.advance();
+                (
+                    ThresholdOp::Ge,
+                    self.parse_signed_f32("WITH DLA IF >= threshold")?,
+                    None,
+                )
+            }
+            ref tok if is_word(tok, "OUTSIDE") => {
+                self.advance();
+                let (op, ref_v) = if is_word(&self.peek(), "BASE") {
+                    self.advance();
+                    (ThresholdOp::OutsideBaseBand, 0.0f32)
+                } else {
+                    (
+                        ThresholdOp::OutsideBand,
+                        self.parse_signed_f32("WITH DLA IF OUTSIDE reference")?,
+                    )
+                };
+                if !is_word(&self.peek(), "TOL") {
+                    return Err(self.expected_one_of(
+                        &format!("{topic} ... WITH DLA IF OUTSIDE ..."),
+                        &["TOL <f>"],
+                        topic,
+                    ));
+                }
+                self.advance();
+                let tol = self.parse_signed_f32("WITH DLA IF OUTSIDE TOL")?;
+                if tol < 0.0 {
+                    return Err(ParseError(
+                        "WITH DLA IF OUTSIDE TOL must be non-negative".into(),
+                    ));
+                }
+                (op, ref_v, Some(tol))
+            }
+            _ => {
+                return Err(self.expected_one_of(
+                    &format!("{topic} ... WITH DLA IF"),
+                    &["<", "<=", ">", ">=", "OUTSIDE"],
+                    topic,
+                ));
+            }
+        };
+
+        let opts = self.parse_dla_options()?;
+        Ok(Some(ConditionalDlaSpec {
+            op,
+            threshold,
+            band_tol,
+            layers: opts.layers,
+            top_columns: opts.top_columns,
+            top_heads: opts.top_heads,
+            top_channels: opts.top_channels,
+        }))
     }
 
     pub(crate) fn parse_project(&mut self) -> Result<Statement, ParseError> {

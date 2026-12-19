@@ -19,7 +19,7 @@ use super::{
     prefix_cache, v3_continuation, BaseLayerCheckpoint, PrefixCacheKey, PreparedCache,
     PreparedCacheKey, SoftPromptState, V3Runtime,
 };
-use crate::ast::{CaptureLayers, DlaTarget};
+use crate::ast::{CaptureLayers, ConditionalDlaSpec, DlaTarget};
 use crate::error::LqlError;
 
 /// Optional frozen-prefix residual checkpointing instructions for [`super::dla::compute_dla_on`].
@@ -89,6 +89,50 @@ pub(super) fn run_dla_traversal(
             }
             Ok(())
         };
+        if let Some(ref wkey) = cache_key.filter(|_| {
+            soft_prompt.is_none()
+                && prefix_cache::plan_supports_prefix_cache(runtime)
+                && ckpt.rows.len() == prompt_ids.len()
+        }) {
+            let pkey = PrefixCacheKey {
+                weights: wkey.clone(),
+                soft_prompt_sha256: None,
+            };
+            let (mut kv, prefix_len) = prefix_cache::acquire_resumed_prefix_state(
+                runtime,
+                ops,
+                prepared_cache.prefix(),
+                &pkey,
+                rl,
+                prompt_ids,
+                &ckpt.rows,
+                last,
+            )?;
+            let local_last = last - prefix_len;
+            let resume = ResumePoint {
+                next_layer: rl,
+                hidden: Plane::Rows(ckpt.rows[prefix_len..].to_vec()),
+            };
+            let (observed, tap_out) = execute_prepared_prefill_position_exits_resumed(
+                plan,
+                ops,
+                &prompt_ids[prefix_len..],
+                runtime.backend(),
+                &mut kv,
+                Some(resume),
+                &[local_last],
+                taps,
+                &mut sink,
+            )
+            .map_err(|e| LqlError::exec("DLA resumed forward pass failed", e))?;
+            return Ok(DlaTraversalResult {
+                observed,
+                tap_out,
+                h_emb,
+                post_attn,
+                post_layer,
+            });
+        }
         let mut kv = v3_continuation(runtime)?.build();
         let resume = ResumePoint {
             next_layer: rl,
@@ -688,4 +732,53 @@ pub(super) fn plan_plain_dla_checkpoint_opts(
         ckpt_opts.capture_state_fp = pfp;
     }
     Ok(ckpt_opts)
+}
+
+/// Validate a [`ConditionalDlaSpec`] upfront and compute the deepest layer `0 < l < num_layers`
+/// whose input residual can be tapped during Stage-1 `LOGIT DIFF` so a triggered DLA pass runs
+/// only layers `l..num_layers` (bit-exact with full DLA).
+pub(super) fn min_dla_tap_layer(
+    plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
+    spec: &ConditionalDlaSpec,
+) -> Result<Option<usize>, LqlError> {
+    if spec.top_columns == Some(0) {
+        return Err(LqlError::Execution(
+            "WITH DLA IF: TOP column/neuron count must be at least 1".into(),
+        ));
+    }
+    if spec.top_heads == Some(0) {
+        return Err(LqlError::Execution(
+            "WITH DLA IF: TOP head count must be at least 1".into(),
+        ));
+    }
+    if spec.top_channels == Some(0) {
+        return Err(LqlError::Execution(
+            "WITH DLA IF: TOP channel count must be at least 1".into(),
+        ));
+    }
+    let req_layers = resolve_dla_layers(spec.layers.as_ref(), plan.layers.len())?;
+    let want_cols = spec.top_columns.unwrap_or(0) > 0;
+    let want_heads = spec.top_heads.unwrap_or(0) > 0;
+    let want_chans = spec.top_channels.unwrap_or(0) > 0;
+    let tap = if want_cols || want_heads || want_chans {
+        req_layers
+            .iter()
+            .copied()
+            .filter(|&l| {
+                (want_cols
+                    && plan.layers[l]
+                        .ffn
+                        .as_ref()
+                        .and_then(LayerFfn::dense)
+                        .is_some())
+                    || (want_heads && plan.layers[l].attention.softmax().is_some())
+                    || (want_chans
+                        && matches!(plan.layers[l].attention, LayerAttention::ShortConv(_)))
+            })
+            .min()
+            .unwrap_or_else(|| plan.layers.len().saturating_sub(1))
+    } else {
+        plan.layers.len().saturating_sub(1)
+    };
+    Ok((tap > 0 && tap < plan.layers.len()).then_some(tap))
 }

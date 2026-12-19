@@ -81,7 +81,11 @@ pub(super) fn format_progress_meta(data: &Value) -> String {
     {
         tags.push("cand_cached=true".to_string());
     }
-    if data.get("ref_cached").and_then(Value::as_bool).unwrap_or(false) {
+    if data
+        .get("ref_cached")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         tags.push("ref_cached=true".to_string());
     }
     if let Some(rl) = data.get("resume_layer").and_then(Value::as_u64) {
@@ -160,6 +164,9 @@ pub(super) fn format_progress_meta(data: &Value) -> String {
         tags.push(format!("Δ={d:+.3}"));
     } else if let Some(d) = data.get("logit_diff").and_then(Value::as_f64) {
         tags.push(format!("diff={d:+.3}"));
+    }
+    if data.get("dla").is_some() {
+        tags.push("dla=triggered".to_string());
     }
     if tags.is_empty() {
         String::new()
@@ -751,14 +758,17 @@ pub(super) fn parse_profile_snr_options(
         .unwrap_or_default();
     let mut target_groups = std::collections::BTreeMap::new();
     if let Some(tg) = rec.target_groups.as_ref().filter(|v| !v.is_null()) {
-        let obj = tg
-            .as_object()
-            .ok_or_else(|| "`target_groups` must be an object {\"group\": [prompts...]}".to_string())?;
+        let obj = tg.as_object().ok_or_else(|| {
+            "`target_groups` must be an object {\"group\": [prompts...]}".to_string()
+        })?;
         for (name, val) in obj {
             let arr = val
                 .as_array()
                 .ok_or_else(|| format!("`target_groups.{name}` must be an array of prompts"))?;
-            target_groups.insert(name.clone(), parse_prompt_list(arr, &format!("target_groups.{name}"))?);
+            target_groups.insert(
+                name.clone(),
+                parse_prompt_list(arr, &format!("target_groups.{name}"))?,
+            );
         }
     }
     let contrast_prompts = rec
@@ -779,7 +789,10 @@ pub(super) fn parse_profile_snr_options(
         token_weights: parse_token_weight_rules(rec.nullspace_token_weights.as_ref())?,
         layers: parse_optional_layer_vec(rec.layers.as_ref())?,
         ffn_columns: parse_solve_ffn_columns(rec.ffn_columns.as_ref())?,
-        top_k: rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(32),
+        top_k: rec
+            .top_k
+            .or_else(|| rec.top.map(|t| t as usize))
+            .unwrap_or(32),
         rel_lam: rec.nullspace_rel_lam.or(rec.rel_lam).unwrap_or(0.02),
         save_protected_stats: rec.save_protected_stats.clone(),
         protected_stats_path: rec.protected_stats_path.clone(),

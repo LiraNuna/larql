@@ -540,3 +540,73 @@ fn prompts_jsonl_plans_prefix_trie_within_segments_and_preserves_output_order() 
         probes[4]["data"]["logit_diff"]
     );
 }
+
+#[test]
+fn prompts_jsonl_conditional_dla_triggers_only_on_breach() {
+    let (dir, vindex) = build_fixture();
+    let jsonl = dir.path().join("cond_dla.jsonl");
+    let lines = [
+        serde_json::json!({
+            "id": "skip_probe",
+            "op": "logit_diff",
+            "prompt": "alpha beta",
+            "for": "gamma",
+            "vs": "alpha",
+            "dla_if": {
+                "op": "lt",
+                "threshold": -1000.0,
+                "layers": [1],
+                "top_heads": 2,
+                "top_neurons": 4
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "hit_probe",
+            "op": "logit_diff",
+            "prompt": "alpha beta",
+            "for": "gamma",
+            "vs": "alpha",
+            "dla_if": {
+                "op": "gt",
+                "threshold": -1000.0,
+                "layers": [1],
+                "top_heads": 2,
+                "top_neurons": 4
+            }
+        })
+        .to_string(),
+    ];
+    std::fs::write(&jsonl, lines.join("\n")).unwrap();
+    let setup = format!(
+        r#"USE "{}";"#,
+        vindex.display().to_string().replace('\\', "\\\\")
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args(["lql", "--prompts-jsonl", jsonl.to_str().unwrap(), &setup])
+        .output()
+        .expect("runs larql --prompts-jsonl with dla_if");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], serde_json::json!(true));
+    let probes = doc["probes"].as_array().unwrap();
+    assert_eq!(probes.len(), 2);
+    assert!(probes[0]["data"].get("dla").is_none());
+    let dla = probes[1]["data"]["dla"]
+        .as_object()
+        .expect("hit_probe should include inline dla payload");
+    assert_eq!(dla["top_heads"].as_array().unwrap().len(), 2);
+    assert_eq!(dla["top_columns"].as_array().unwrap().len(), 4);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_str.contains("dla=triggered"),
+        "expected dla=triggered in stderr progress, got: {stderr_str}"
+    );
+}

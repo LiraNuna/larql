@@ -165,8 +165,14 @@ fn execute_json_statement(
                 prompt,
                 target_a,
                 target_b,
+                conditional_dla,
             } => {
-                let report = session.logit_diff(prompt, target_a.clone(), target_b.clone())?;
+                let report = session.logit_diff_with_conditional_dla(
+                    prompt,
+                    target_a.clone(),
+                    target_b.clone(),
+                    conditional_dla.as_ref(),
+                )?;
                 return Ok(json!({
                     "ok": true,
                     "statement": "LOGIT DIFF",
@@ -177,8 +183,14 @@ fn execute_json_statement(
                 prompt,
                 target_a,
                 target_b,
+                conditional_dla,
             } => {
-                let report = session.diff_logit_diff(prompt, target_a.clone(), target_b.clone())?;
+                let report = session.diff_logit_diff_with_conditional_dla(
+                    prompt,
+                    target_a.clone(),
+                    target_b.clone(),
+                    conditional_dla.as_ref(),
+                )?;
                 return Ok(json!({
                     "ok": true,
                     "statement": "DIFF LOGIT DIFF",

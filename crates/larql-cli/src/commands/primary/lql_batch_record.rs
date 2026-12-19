@@ -1,10 +1,13 @@
 //! JSONL probe record schema for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    BlendComponent, GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, SeqKlTeacher,
+    BlendComponent, ConditionalDlaSpec, GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec,
+    SeqKlTeacher, ThresholdOp,
 };
 use serde::Deserialize;
 use serde_json::Value;
+
+use super::lql_batch_parse::parse_layers;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ProbeRecord {
@@ -306,6 +309,99 @@ pub(super) struct ProbeRecord {
     pub(super) flag_delta: Option<f32>,
     #[serde(default)]
     pub(super) bad_patterns: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) dla_if: Option<Value>,
+}
+
+pub(super) fn parse_conditional_dla(
+    rec: &ProbeRecord,
+) -> Result<Option<ConditionalDlaSpec>, String> {
+    let Some(ref raw) = rec.dla_if else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "`dla_if` must be a JSON object".to_string())?;
+    let op_str = obj
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "`dla_if` requires string `op` (<, <=, >, >=, lt, le, gt, ge, outside_band, outside_base_band)".to_string())?;
+    let op = match op_str.to_ascii_lowercase().as_str() {
+        "<" | "lt" => ThresholdOp::Lt,
+        "<=" | "le" | "lte" => ThresholdOp::Le,
+        ">" | "gt" => ThresholdOp::Gt,
+        ">=" | "ge" | "gte" => ThresholdOp::Ge,
+        "outside_band" | "outside" => ThresholdOp::OutsideBand,
+        "outside_base_band" | "outside_base" => ThresholdOp::OutsideBaseBand,
+        other => {
+            return Err(format!(
+                "invalid `dla_if.op` `{other}` (expected <, <=, >, >=, lt, le, gt, ge, outside_band, or outside_base_band)"
+            ));
+        }
+    };
+    let threshold = match obj.get("threshold").or_else(|| obj.get("ref")) {
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| "`dla_if.threshold` must be a finite number".to_string())?
+                as f32;
+            if !f.is_finite() {
+                return Err("`dla_if.threshold` must be finite".to_string());
+            }
+            f
+        }
+        None if op == ThresholdOp::OutsideBaseBand => 0.0,
+        None => return Err("`dla_if` requires numeric `threshold`".to_string()),
+    };
+    let band_tol = match obj.get("band_tol").or_else(|| obj.get("tol")) {
+        Some(v) if !v.is_null() => {
+            let t = v.as_f64().ok_or_else(|| {
+                "`dla_if.band_tol` must be a non-negative finite number".to_string()
+            })? as f32;
+            if !t.is_finite() || t < 0.0 {
+                return Err("`dla_if.band_tol` must be a non-negative finite number".to_string());
+            }
+            Some(t)
+        }
+        _ if matches!(op, ThresholdOp::OutsideBand | ThresholdOp::OutsideBaseBand) => {
+            return Err(
+                "`dla_if` with `outside_band`/`outside_base_band` requires non-negative `band_tol`"
+                    .to_string(),
+            );
+        }
+        _ => None,
+    };
+    let layers = parse_layers(obj.get("layers").or(rec.layers.as_ref()))?;
+    let parse_opt_u32 =
+        |key: &str, alias: Option<&str>, fallback: Option<u32>| -> Result<Option<u32>, String> {
+            let v = obj.get(key).or_else(|| alias.and_then(|a| obj.get(a)));
+            match v {
+                None | Some(Value::Null) => Ok(fallback),
+                Some(val) => {
+                    let n = val
+                        .as_u64()
+                        .ok_or_else(|| format!("`dla_if.{key}` must be a positive integer"))?;
+                    let n =
+                        u32::try_from(n).map_err(|_| format!("`dla_if.{key}` overflows u32"))?;
+                    Ok(Some(n))
+                }
+            }
+        };
+    let top_columns = parse_opt_u32("top_columns", Some("top_neurons"), rec.top_columns)?;
+    let top_heads = parse_opt_u32("top_heads", None, rec.top_heads)?;
+    let top_channels = parse_opt_u32("top_channels", None, rec.top_channels)?;
+    Ok(Some(ConditionalDlaSpec {
+        op,
+        threshold,
+        band_tol,
+        layers,
+        top_columns,
+        top_heads,
+        top_channels,
+    }))
 }
 
 pub(super) fn parse_greedy_prompts_and_stops(

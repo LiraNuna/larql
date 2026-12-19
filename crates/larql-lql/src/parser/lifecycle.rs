@@ -194,11 +194,13 @@ impl Parser {
         {
             self.advance();
             self.expect_keyword(Keyword::Diff)?;
-            let (prompt, target_a, target_b) = self.parse_logit_diff_body("DIFF")?;
+            let (prompt, target_a, target_b, conditional_dla) =
+                self.parse_logit_diff_body("DIFF")?;
             return Ok(Statement::DiffLogitDiff {
                 prompt,
                 target_a,
                 target_b,
+                conditional_dla,
             });
         }
         let a = self.parse_vindex_ref()?;

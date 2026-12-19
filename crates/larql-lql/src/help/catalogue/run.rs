@@ -255,8 +255,8 @@ pub(super) static LOGIT_DIFF: StatementHelp = StatementHelp {
     aliases: &["DIFF LOGIT DIFF"],
     group: HelpGroup::Run,
     syntax: &[
-        "LOGIT DIFF \"<prompt>\" FOR {\"<token_a>\" | ID <id_a> | MAX_OTHER [EXCEPT (...)]} VS {\"<token_b>\" | ID <id_b> | MAX_OTHER [EXCEPT (...)]};",
-        "DIFF LOGIT DIFF \"<prompt>\" FOR {\"<token_a>\" | ID <id_a> | MAX_OTHER [EXCEPT (...)]} VS {\"<token_b>\" | ID <id_b> | MAX_OTHER [EXCEPT (...)]};",
+        "LOGIT DIFF \"<prompt>\" FOR {\"<token_a>\" | ID <id_a> | MAX_OTHER [EXCEPT (...)]} VS {\"<token_b>\" | ID <id_b> | MAX_OTHER [EXCEPT (...)]} [WITH DLA IF {< | <= | > | >=} <thresh> [AT LAYERS (...)] [TOP <k> NEURONS] [TOP <m> HEADS]];",
+        "DIFF LOGIT DIFF \"<prompt>\" FOR {\"<token_a>\" | ID <id_a> | MAX_OTHER [EXCEPT (...)]} VS {\"<token_b>\" | ID <id_b> | MAX_OTHER [EXCEPT (...)]} [WITH DLA IF {< | <= | > | >=} <thresh> [AT LAYERS (...)] [TOP <k> NEURONS] [TOP <m> HEADS]];",
     ],
     does: &[
         "Fast forward-only computation of logit(token_a) - logit(token_b) at the prompt's final",
@@ -264,6 +264,8 @@ pub(super) static LOGIT_DIFF: StatementHelp = StatementHelp {
         "the full vocabulary projection — evaluating ONLY the 2 target vocabulary rows with",
         "bit-exact parity to DLA. Passing MAX_OTHER [EXCEPT (\"<t1>\", ID <n>, ...)] on either FOR",
         "or VS contrasts against the highest-logit non-excluded vocabulary token.",
+        "Appending WITH DLA IF <op> <thresh> triggers targeted DLA / DIFF DLA in the same hot",
+        "session only when the condition holds, reusing Stage-1 layer residuals or prefix-trie KV.",
         "DIFF LOGIT DIFF compares the active session state (OVERLAY / SOFT_PROMPT / live edits)",
         "against the untouched bound Base container, caching Base final hidden states across",
         "subsequent overlays for rapid multi-checkpoint screening.",

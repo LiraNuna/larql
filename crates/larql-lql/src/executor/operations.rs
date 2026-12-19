@@ -36,7 +36,8 @@ pub use super::vindex3::{
     SwigluTokenDeltaOutcome, TopTokenDiff, WeightRead,
 };
 pub use crate::ast::{
-    CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, DlaTarget,
+    CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite, ConditionalDlaSpec,
+    DlaTarget, ThresholdOp,
 };
 pub use larql_vindex::format::vindex3::export_delta::{ApplyDeltaReport, SparseDeltaExportReport};
 pub use larql_vindex::format::vindex3::knowledge::{
