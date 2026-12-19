@@ -189,6 +189,7 @@ impl Session {
     fn sync_disk_cache(&self) {
         if let Backend::Vindex3 {
             path,
+            bound_representation_source,
             prepared_cache,
             ..
         } = &self.backend
@@ -197,7 +198,7 @@ impl Session {
                 self.base_cache_dir.clone(),
                 self.ref_cache_dir.clone(),
                 path,
-                self.representation_source,
+                *bound_representation_source,
                 self.sim_bf16,
             );
         }

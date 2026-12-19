@@ -128,6 +128,7 @@ impl Session {
                     opts.top_tokens,
                     opts.buckets,
                     opts.include_per_token,
+                    workers == 1,
                 )
             })
         };

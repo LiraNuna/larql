@@ -91,6 +91,7 @@ impl Session {
             ));
         }
         let Backend::Vindex3 {
+            path,
             runtime,
             overlay,
             prepared_cache,
@@ -116,6 +117,8 @@ impl Session {
         let result = ext
             .apply_delta_scale(store, &edits, scale)
             .map_err(|e| LqlError::exec("in-memory overlay mutation failed", e))?;
+        ext.recompute_integrity(path, plan)
+            .map_err(|e| LqlError::exec("overlay integrity refresh failed", e))?;
         prepared_cache.clear_patched();
         Ok(result)
     }
@@ -125,6 +128,8 @@ impl Session {
     /// keeping `cache.base` and all Base hidden/DLA/layer caches hot.
     pub fn reset_patches(&mut self) -> Result<bool, LqlError> {
         let Backend::Vindex3 {
+            path,
+            runtime,
             overlay,
             prepared_cache,
             ..
@@ -136,9 +141,14 @@ impl Session {
         };
         let mut changed = false;
         if let Some(ext) = overlay.external_overlay_mut() {
-            changed |= ext
+            let ext_changed = ext
                 .reset_to_original()
                 .map_err(|e| LqlError::exec("reset_patches failed", e))?;
+            if ext_changed {
+                ext.recompute_integrity(path, runtime.plan())
+                    .map_err(|e| LqlError::exec("overlay integrity refresh failed", e))?;
+                changed = true;
+            }
         }
         if overlay.discard_session_weight_ops() > 0 {
             changed = true;

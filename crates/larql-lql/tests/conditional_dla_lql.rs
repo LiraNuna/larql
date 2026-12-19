@@ -360,7 +360,7 @@ fn conditional_dla_reuses_stage1_residuals_and_matches_standalone_dla_bit_for_bi
 
     let trigger = ConditionalDlaSpec {
         op: ThresholdOp::Gt,
-        threshold: expected_ld.logit_diff - 1.0,
+        threshold: f64::from(expected_ld.logit_diff) - 1.0,
         band_tol: None,
         layers: Some(CaptureLayers::Many(vec![3])),
         top_columns: Some(8),

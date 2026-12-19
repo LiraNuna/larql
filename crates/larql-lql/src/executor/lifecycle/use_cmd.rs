@@ -230,6 +230,7 @@ impl Session {
         }
         self.backend = Backend::Vindex3 {
             path,
+            bound_representation_source: source,
             runtime,
             tokenizer,
             knowledge: std::cell::OnceCell::new(),

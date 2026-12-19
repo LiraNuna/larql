@@ -80,7 +80,12 @@ pub fn run_batch_json_in(session: &mut Session, input: &str) -> BatchJsonOutcome
                 outcome.errors += 1;
             }
             Ok(stmt) => match execute_json_statement(session, &stmt) {
-                Ok(entry) => outcome.results.push(entry),
+                Ok(entry) => {
+                    if entry.get("ok").and_then(Value::as_bool) == Some(false) {
+                        outcome.errors += 1;
+                    }
+                    outcome.results.push(entry);
+                }
                 Err(e) => {
                     outcome.results.push(json!({
                         "ok": false,

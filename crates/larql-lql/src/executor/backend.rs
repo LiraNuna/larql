@@ -54,6 +54,8 @@ pub(crate) enum Backend {
     Vindex3 {
         #[allow(dead_code)]
         path: PathBuf,
+        bound_representation_source:
+            larql_vindex::format::vindex3::opplan::exec::operands::RepresentationSource,
         runtime: larql_inference::Vindex3Runtime<
             larql_vindex::format::vindex3::opplan::exec::lowering::SharedProvider,
         >,
@@ -63,7 +65,8 @@ pub(crate) enum Backend {
         /// The browse view (V3-LQL-3A): semantic roles bound to the
         /// plan's operands. Built lazily on first browse/merge/compose access
         /// so `USE` does not eagerly decode gigabytes of unused `f32` weights.
-        knowledge: std::cell::OnceCell<Option<larql_vindex::format::vindex3::knowledge::KnowledgeView>>,
+        knowledge:
+            std::cell::OnceCell<Option<larql_vindex::format::vindex3::knowledge::KnowledgeView>>,
         /// The logical mutation overlay (V3-LQL-3B): entity-keyed KNN
         /// entries and applied patches over the read-only container.
         /// Always present — mutation capability is not gated on the

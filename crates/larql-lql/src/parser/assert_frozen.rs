@@ -137,6 +137,16 @@ impl Parser {
                     let exp = self.expect_u32()? as i32;
                     let signed_exp = if neg { -exp } else { exp };
                     tol *= 10f64.powi(signed_exp);
+                } else if let Token::Ident(s) = self.peek() {
+                    if let Some(rest) = s.strip_prefix('e').or_else(|| s.strip_prefix('E')) {
+                        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                            let exp: i32 = rest.parse().map_err(|_| {
+                                ParseError(format!("ASSERT FROZEN TOL invalid exponent `{s}`"))
+                            })?;
+                            self.advance();
+                            tol *= 10f64.powi(exp);
+                        }
+                    }
                 }
                 if !tol.is_finite() || tol < 0.0 {
                     return Err(ParseError(

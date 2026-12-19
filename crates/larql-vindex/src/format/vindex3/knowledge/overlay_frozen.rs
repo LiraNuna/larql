@@ -191,14 +191,19 @@ pub fn check_frozen_invariants(
         match &lp.attention {
             LayerAttention::Softmax(a) => {
                 for op in [&a.q, &a.k, &a.v, &a.o] {
-                    aset.insert((op.object.clone(), op.tensor.clone()));
+                    let k = (op.object.clone(), op.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
+                    aset.insert(k);
                 }
                 if let Some(g) = &a.output_gate {
-                    aset.insert((g.projection.object.clone(), g.projection.tensor.clone()));
+                    let k = (g.projection.object.clone(), g.projection.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
+                    aset.insert(k);
                 }
                 if let Some(qk) = &a.qk_norm {
                     for op in [&qk.q, &qk.k] {
                         let k = (op.object.clone(), op.tensor.clone());
+                        tensor_layer.insert(k.clone(), l);
                         norm_keys.insert(k.clone());
                         aset.insert(k);
                     }
@@ -207,15 +212,20 @@ pub fn check_frozen_invariants(
                     .into_iter()
                     .flatten()
                 {
-                    aset.insert((op.object.clone(), op.tensor.clone()));
+                    let k = (op.object.clone(), op.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
+                    aset.insert(k);
                 }
                 if let Some(s) = &a.sinks {
-                    aset.insert((s.logits.object.clone(), s.logits.tensor.clone()));
+                    let k = (s.logits.object.clone(), s.logits.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
+                    aset.insert(k);
                 }
             }
             LayerAttention::ShortConv(sc) => {
                 for op in [&sc.in_proj, &sc.conv_weight, &sc.out_proj] {
                     let k = (op.object.clone(), op.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
                     short_conv_keys.insert(k.clone());
                     aset.insert(k);
                 }
@@ -224,6 +234,7 @@ pub fn check_frozen_invariants(
                     .flatten()
                 {
                     let k = (op.object.clone(), op.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
                     short_conv_keys.insert(k.clone());
                     aset.insert(k);
                 }
@@ -235,23 +246,31 @@ pub fn check_frozen_invariants(
         if let Some(ffn) = &lp.ffn {
             let mut add_dense = |dense: &crate::format::vindex3::opplan::FfnOp| {
                 for op in [&dense.up, &dense.down] {
-                    fset.insert((op.object.clone(), op.tensor.clone()));
+                    let k = (op.object.clone(), op.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
+                    fset.insert(k);
                 }
                 if let Some(g) = &dense.gate {
-                    fset.insert((g.object.clone(), g.tensor.clone()));
+                    let k = (g.object.clone(), g.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
+                    fset.insert(k);
                 }
             };
             match ffn {
                 LayerFfn::Dense(dense) => add_dense(dense),
                 LayerFfn::Hybrid(h) => {
                     add_dense(&h.dense);
-                    fset.insert((
+                    let k = (
                         h.routed.router.object.clone(),
                         h.routed.router.tensor.clone(),
-                    ));
+                    );
+                    tensor_layer.insert(k.clone(), l);
+                    fset.insert(k);
                 }
                 LayerFfn::Routed(r) => {
-                    fset.insert((r.router.object.clone(), r.router.tensor.clone()));
+                    let k = (r.router.object.clone(), r.router.tensor.clone());
+                    tensor_layer.insert(k.clone(), l);
+                    fset.insert(k);
                 }
             }
         }
@@ -282,8 +301,8 @@ pub fn check_frozen_invariants(
             .per_tensor_norms
             .get(&t.tensor)
             .copied()
-            .unwrap_or(0.0);
-        if norm <= tol {
+            .unwrap_or(f64::INFINITY);
+        if norm.is_finite() && norm <= tol {
             continue;
         }
         if let Some(&l) = tensor_layer.get(&key) {
@@ -315,25 +334,26 @@ pub fn check_frozen_invariants(
 
     for &(l, h) in &spec.heads {
         if let Some(an) = ov.integrity.per_layer_attn_norms.get(&l) {
-            let d = an.head_total.get(h).copied().unwrap_or(0.0);
-            if d > tol {
+            let d = an.head_total.get(h).copied().unwrap_or(f64::INFINITY);
+            if !(d.is_finite() && d <= tol) {
                 push_violation("head", format!("L{l:02}.H{h:02}"), d);
             }
         }
     }
     for &(l, kv) in &spec.kv_groups {
         if let Some(an) = ov.integrity.per_layer_attn_norms.get(&l) {
-            let d = an.kv_total.get(kv).copied().unwrap_or(0.0);
-            if d > tol {
+            let d = an.kv_total.get(kv).copied().unwrap_or(f64::INFINITY);
+            if !(d.is_finite() && d <= tol) {
                 push_violation("kv_group", format!("L{l:02}.KV{kv}"), d);
             }
         }
     }
-    if spec.ballast && ov.integrity.max_rel_ballast_drift > tol {
+    let ballast_drift = ov.integrity.max_rel_ballast_drift;
+    if spec.ballast && !(ballast_drift.is_finite() && ballast_drift <= tol) {
         push_violation(
             "ballast",
             format!("rel_ballast({}r)", ov.integrity.rel_ballast_rows_checked),
-            ov.integrity.max_rel_ballast_drift,
+            ballast_drift,
         );
     }
 

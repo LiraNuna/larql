@@ -230,7 +230,8 @@ impl DiskBaseCache {
     ) -> Option<BaseLayerCheckpoint> {
         let path = self.layer_path(state_fp, prompt_ids, layer)?;
         let bytes = fs::read(&path).ok()?;
-        decode_layer_checkpoint(&bytes)
+        let ckpt = decode_layer_checkpoint(&bytes)?;
+        (ckpt.rows.len() == prompt_ids.len()).then_some(ckpt)
     }
 
     pub(crate) fn get_layer_at_most(
@@ -249,7 +250,7 @@ impl DiskBaseCache {
             state_suffix(state_fp),
             prompt_hash(prompt_ids)
         );
-        let mut best: Option<(usize, PathBuf)> = None;
+        let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
         let entries = fs::read_dir(dir).ok()?;
         for entry in entries.flatten() {
             let fname = entry.file_name();
@@ -263,14 +264,21 @@ impl DiskBaseCache {
             let Ok(layer) = num_str.parse::<usize>() else {
                 continue;
             };
-            if layer > 0 && layer <= max_layer && best.as_ref().is_none_or(|(b, _)| layer > *b) {
-                best = Some((layer, entry.path()));
+            if layer > 0 && layer <= max_layer {
+                candidates.push((layer, entry.path()));
             }
         }
-        let (layer, path) = best?;
-        let bytes = fs::read(&path).ok()?;
-        let ckpt = decode_layer_checkpoint(&bytes)?;
-        Some((layer, ckpt))
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (layer, path) in candidates {
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Some(ckpt) = decode_layer_checkpoint(&bytes) else {
+                continue;
+            };
+            if ckpt.rows.len() == prompt_ids.len() {
+                return Some((layer, ckpt));
+            }
+        }
+        None
     }
 
     pub(crate) fn put_layer(
@@ -336,7 +344,7 @@ impl DiskBaseCache {
         }
         let path = self.dirty_kv_path(prefix_fp, prompt_ids, layer, sim_bf16)?;
         let bytes = fs::read(&path).ok()?;
-        decode_dirty_prefix_kv(&bytes, expected_geometry)
+        decode_dirty_prefix_kv(&bytes, expected_geometry, layer, prompt_ids.len())
     }
 
     pub(crate) fn put_dirty_prefix_kv(
@@ -369,21 +377,18 @@ impl DiskBaseCache {
         file_name: &str,
     ) -> Option<T> {
         let dir = self.dir_for_state(state_fp)?;
-        let raw = fs::read_to_string(dir.join(file_name)).ok()?;
+        let path = dir.join(format!("{}_{file_name}", self.fingerprint));
+        let raw = fs::read_to_string(path).ok()?;
         serde_json::from_str(&raw).ok()
     }
 
-    pub(crate) fn put_json<T: serde::Serialize>(
-        &self,
-        state_fp: &str,
-        file_name: &str,
-        val: &T,
-    ) {
+    pub(crate) fn put_json<T: serde::Serialize>(&self, state_fp: &str, file_name: &str, val: &T) {
         let Some(dir) = self.dir_for_state(state_fp) else {
             return;
         };
+        let path = dir.join(format!("{}_{file_name}", self.fingerprint));
         if let Ok(bytes) = serde_json::to_vec(val) {
-            let _ = write_atomic(dir, &dir.join(file_name), &bytes);
+            let _ = write_atomic(dir, &path, &bytes);
         }
     }
 
@@ -664,6 +669,8 @@ fn encode_dirty_prefix_kv(
 fn decode_dirty_prefix_kv(
     bytes: &[u8],
     expected_geometry: &[LayerContinuationGeometry],
+    expected_saved_layers: usize,
+    expected_position: usize,
 ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
     if bytes.len() < 12 || &bytes[..8] != DIRTY_KV_MAGIC {
         return None;
@@ -672,7 +679,15 @@ fn decode_dirty_prefix_kv(
     let kv_end = 12usize.checked_add(kv_len)?;
     let kv_slice = bytes.get(12..kv_end)?;
     let rows_slice = bytes.get(kv_end..)?;
-    let kv = CanonicalKvState::decode_prefix_layers(kv_slice, expected_geometry)?;
+    let kv = CanonicalKvState::decode_prefix_layers(
+        kv_slice,
+        expected_geometry,
+        expected_saved_layers,
+        expected_position,
+    )?;
     let rows = decode_rows_matrix(rows_slice, DIRTY_ROWS_MAGIC)?;
+    if rows.len() != expected_position {
+        return None;
+    }
     Some((kv, rows))
 }

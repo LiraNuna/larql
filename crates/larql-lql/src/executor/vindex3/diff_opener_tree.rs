@@ -163,7 +163,13 @@ impl Session {
         let start = std::time::Instant::now();
         let depth = opts.depth.clamp(1, 3);
         let branch = opts.branch.clamp(1, 6);
-        let sim_bf16 = opts.sim_bf16.unwrap_or(self.sim_bf16);
+        let session_sim_bf16 = self.sim_bf16;
+        let sim_bf16 = opts.sim_bf16.unwrap_or(session_sim_bf16);
+        let ref_sim_bf16 = if opts.sim_bf16.is_none() {
+            session_sim_bf16
+        } else {
+            false
+        };
 
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
             self.v3_text_program("DIFF OPENER TREE")?;
@@ -213,7 +219,9 @@ impl Session {
                 opts.flag_prob,
                 opts.flag_delta,
                 &opts.bad_patterns,
+                ref_sim_bf16,
                 sim_bf16,
+                session_sim_bf16,
             )
         };
 
@@ -334,7 +342,9 @@ fn eval_prompt_tree(
     flag_prob: f32,
     flag_delta: f32,
     bad_patterns: &[String],
+    ref_sim_bf16: bool,
     sim_bf16: bool,
+    session_sim_bf16: bool,
 ) -> Result<OpenerTreePromptReport, LqlError> {
     let t0 = std::time::Instant::now();
     let prompt_ids = encode_raw_prompt(tokenizer, &spec.prompt, bos_token)?;
@@ -345,28 +355,35 @@ fn eval_prompt_tree(
         )));
     }
 
-    let ckey = tree_cache_key(&ref_state.state_fp, &prompt_ids, depth, branch);
+    let ckey = tree_cache_key(
+        &ref_state.state_fp,
+        &prompt_ids,
+        depth,
+        branch,
+        ref_sim_bf16,
+    );
     let fname = format!("opener_tree_{ckey}.json");
-    let (ref_tree, ref_cached) =
-        if let Some(hit) = prepared_cache.get_disk_json::<CachedOpenerTree>(&ref_state.state_fp, &fname)
-        {
-            (hit, true)
-        } else {
-            let (built, _) = build_opener_tree(
-                runtime,
-                &ref_state.ops,
-                prepared_cache,
-                Some(&ref_state.key),
-                None,
-                dirty_ctx,
-                &prompt_ids,
-                depth,
-                branch,
-                false,
-            )?;
-            prepared_cache.put_disk_json(&ref_state.state_fp, &fname, &built);
-            (built, false)
-        };
+    let (ref_tree, ref_cached) = if let Some(hit) =
+        prepared_cache.get_disk_json::<CachedOpenerTree>(&ref_state.state_fp, &fname)
+    {
+        (hit, true)
+    } else {
+        let (built, _) = build_opener_tree(
+            runtime,
+            &ref_state.ops,
+            prepared_cache,
+            Some(&ref_state.key),
+            None,
+            dirty_ctx,
+            &prompt_ids,
+            depth,
+            branch,
+            ref_sim_bf16,
+            session_sim_bf16,
+        )?;
+        prepared_cache.put_disk_json(&ref_state.state_fp, &fname, &built);
+        (built, false)
+    };
 
     let (cand_tree, prefill_resumed) = build_opener_tree(
         runtime,
@@ -379,6 +396,7 @@ fn eval_prompt_tree(
         depth,
         branch,
         sim_bf16,
+        session_sim_bf16,
     )?;
 
     let mut ref_map: BTreeMap<Vec<u32>, f32> = BTreeMap::new();
@@ -484,39 +502,52 @@ fn build_opener_tree(
     depth: usize,
     branch: usize,
     sim_bf16: bool,
+    session_sim_bf16: bool,
 ) -> Result<(CachedOpenerTree, bool), LqlError> {
+    let matches_session_bf16 = sim_bf16 == session_sim_bf16;
     with_sim_bf16_residual(sim_bf16, || {
-        let (root_kv, root_logits, resumed) = if let Some((pfp, dl)) =
-            dirty_ctx.filter(|_| soft_prompt.is_none())
-        {
-            // For depth == 1 (no KV needed after root), also try disk/RAM prefix layer_L cache!
-            if depth == 1 && !sim_bf16 {
-                if let Some((rl, ckpt)) = prepared_cache.get_prefix_layer_at_most(
-                    runtime.plan(),
-                    cache_key,
-                    soft_prompt,
-                    prompt_ids,
-                    dl,
-                ) {
-                    let mut dummy_kv = CanonicalKvState::new();
-                    let out = prefill_prepared_observed_resumed(
+        let (root_kv, root_logits, resumed) =
+            if let Some((pfp, dl)) = dirty_ctx.filter(|_| soft_prompt.is_none()) {
+                // For depth == 1 (no KV needed after root), also try disk/RAM prefix layer_L cache
+                // strictly when `sim_bf16` matches the session's cache namespace.
+                if depth == 1 && matches_session_bf16 {
+                    if let Some((rl, ckpt)) = prepared_cache.get_prefix_layer_at_most(
                         runtime.plan(),
-                        ops,
+                        cache_key,
+                        soft_prompt,
                         prompt_ids,
-                        runtime.backend(),
-                        &mut dummy_kv,
-                        Some(ResumePoint {
-                            next_layer: rl,
-                            hidden: Plane::Rows(ckpt.rows.clone()),
-                        }),
-                        &mut |_| Ok(()),
-                        None,
-                    )
-                    .map_err(|e| LqlError::exec("diff_opener_tree depth-1 resume failed", e))?;
-                    let logits = out
-                        .logits
-                        .ok_or_else(|| LqlError::Execution("component carries no output head".into()))?;
-                    (dummy_kv, logits, true)
+                        dl,
+                    ) {
+                        let mut dummy_kv = CanonicalKvState::new();
+                        let out = prefill_prepared_observed_resumed(
+                            runtime.plan(),
+                            ops,
+                            prompt_ids,
+                            runtime.backend(),
+                            &mut dummy_kv,
+                            Some(ResumePoint {
+                                next_layer: rl,
+                                hidden: Plane::Rows(ckpt.rows.clone()),
+                            }),
+                            &mut |_| Ok(()),
+                            None,
+                        )
+                        .map_err(|e| LqlError::exec("diff_opener_tree depth-1 resume failed", e))?;
+                        let logits = out.logits.ok_or_else(|| {
+                            LqlError::Execution("component carries no output head".into())
+                        })?;
+                        (dummy_kv, logits, true)
+                    } else {
+                        prefix_cache::prefill_with_dirty_layer_cache(
+                            runtime,
+                            ops,
+                            prepared_cache,
+                            pfp,
+                            dl,
+                            sim_bf16,
+                            prompt_ids,
+                        )?
+                    }
                 } else {
                     prefix_cache::prefill_with_dirty_layer_cache(
                         runtime,
@@ -528,37 +559,26 @@ fn build_opener_tree(
                         prompt_ids,
                     )?
                 }
-            } else {
-                prefix_cache::prefill_with_dirty_layer_cache(
-                    runtime,
-                    ops,
-                    prepared_cache,
-                    pfp,
-                    dl,
-                    sim_bf16,
-                    prompt_ids,
-                )?
-            }
-        } else if !sim_bf16 {
-            if let Some(wkey) = cache_key {
-                let pkey = prepared_cache.prefix_key(wkey.clone());
-                let (kv, l) = prefix_cache::prefill_for_generate_cached(
-                    runtime,
-                    ops,
-                    prepared_cache.prefix(),
-                    &pkey,
-                    soft_prompt,
-                    prompt_ids,
-                )?;
-                (kv, l, false)
+            } else if matches_session_bf16 {
+                if let Some(wkey) = cache_key {
+                    let pkey = prepared_cache.prefix_key(wkey.clone());
+                    let (kv, l) = prefix_cache::prefill_for_generate_cached(
+                        runtime,
+                        ops,
+                        prepared_cache.prefix(),
+                        &pkey,
+                        soft_prompt,
+                        prompt_ids,
+                    )?;
+                    (kv, l, false)
+                } else {
+                    let (kv, l) = prefill_canonical(runtime, ops, soft_prompt, prompt_ids)?;
+                    (kv, l, false)
+                }
             } else {
                 let (kv, l) = prefill_canonical(runtime, ops, soft_prompt, prompt_ids)?;
                 (kv, l, false)
-            }
-        } else {
-            let (kv, l) = prefill_canonical(runtime, ops, soft_prompt, prompt_ids)?;
-            (kv, l, false)
-        };
+            };
 
         let mut paths = Vec::new();
         expand_tree_node(
@@ -684,10 +704,17 @@ fn top_k_probs(logits: &[f32], k: usize) -> Vec<(u32, f64)> {
         .collect()
 }
 
-fn tree_cache_key(state_fp: &str, prompt_ids: &[u32], depth: usize, branch: usize) -> String {
+fn tree_cache_key(
+    state_fp: &str,
+    prompt_ids: &[u32],
+    depth: usize,
+    branch: usize,
+    sim_bf16: bool,
+) -> String {
     let mut h = Sha256::new();
     h.update(state_fp.as_bytes());
     h.update(b"\0");
+    h.update([u8::from(sim_bf16)]);
     h.update((depth as u64).to_le_bytes());
     h.update((branch as u64).to_le_bytes());
     h.update((prompt_ids.len() as u64).to_le_bytes());

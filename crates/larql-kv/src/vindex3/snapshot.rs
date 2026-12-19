@@ -90,11 +90,14 @@ impl CanonicalKvState {
     }
 
     /// Decode a binary prefix-layer snapshot produced by [`Self::encode_prefix_layers`] and
-    /// validate every layer's shape against `expected_geometry`. Layers `saved_layers..total`
-    /// are initialized cleanly via [`KvState::prepare_continuation`].
+    /// validate layer count, continuation position, and every layer's shape against
+    /// `expected_geometry`. Layers `saved_layers..total` are initialized cleanly via
+    /// [`KvState::prepare_continuation`].
     pub fn decode_prefix_layers(
         bytes: &[u8],
         expected_geometry: &[LayerContinuationGeometry],
+        expected_saved_layers: usize,
+        expected_position: usize,
     ) -> Option<Self> {
         let mut cur = Reader::new(bytes);
         if cur.take(8)? != SNAPSHOT_MAGIC {
@@ -103,7 +106,10 @@ impl CanonicalKvState {
         let total_layers = cur.read_u32()? as usize;
         let saved_layers = cur.read_u32()? as usize;
         let next_position = cur.read_u32()? as usize;
-        if total_layers != expected_geometry.len() || saved_layers > total_layers {
+        if total_layers != expected_geometry.len()
+            || saved_layers != expected_saved_layers.min(total_layers)
+            || next_position != expected_position
+        {
             return None;
         }
 
@@ -113,12 +119,16 @@ impl CanonicalKvState {
         for (l, geom) in expected_geometry.iter().enumerate().take(saved_layers) {
             // 1. Softmax K/V matrices
             match cur.read_u8()? {
-                0 => {}
+                0 => {
+                    if geom.kv_side().is_some() && expected_position > 0 {
+                        return None;
+                    }
+                }
                 1 => {
                     let kv_geom = geom.kv_side()?;
                     let nrows = cur.read_u32()? as usize;
                     let kv_dim = cur.read_u32()? as usize;
-                    if kv_dim != kv_geom.kv_dim {
+                    if kv_dim != kv_geom.kv_dim || nrows != expected_position {
                         return None;
                     }
                     let elems = nrows.checked_mul(kv_dim)?;
@@ -171,7 +181,7 @@ impl CanonicalKvState {
                     let lat = state.latent.get_mut(l)?.as_mut()?;
                     let nrows = cur.read_u32()? as usize;
                     let width = cur.read_u32()? as usize;
-                    if nrows > 0 && width != expected_w {
+                    if nrows > expected_position || (nrows > 0 && width != expected_w) {
                         return None;
                     }
                     for _ in 0..nrows {
@@ -310,7 +320,7 @@ mod tests {
         // Persist only prefix layers 0..3 (dropping layer 3).
         let encoded = st.encode_prefix_layers(3).expect("encodes prefix");
         let mut decoded =
-            CanonicalKvState::decode_prefix_layers(&encoded, &geom).expect("decodes prefix");
+            CanonicalKvState::decode_prefix_layers(&encoded, &geom, 3, 2).expect("decodes prefix");
 
         assert_eq!(decoded.position(), 2);
         assert_eq!(
@@ -335,22 +345,29 @@ mod tests {
         let mut st = CanonicalKvState::new();
         st.prepare_continuation(&geom).unwrap();
         st.append(1, vec![1.0; 8], vec![2.0; 8]);
+        st.set_position(1);
         let encoded = st.encode_prefix_layers(2).unwrap();
 
+        // Sanity: exact expectations succeed
+        assert!(CanonicalKvState::decode_prefix_layers(&encoded, &geom, 2, 1).is_some());
+        // Mismatched saved_layers or next_position fails closed
+        assert!(CanonicalKvState::decode_prefix_layers(&encoded, &geom, 3, 1).is_none());
+        assert!(CanonicalKvState::decode_prefix_layers(&encoded, &geom, 2, 2).is_none());
         // Truncated bytes
         assert!(
-            CanonicalKvState::decode_prefix_layers(&encoded[..encoded.len() - 1], &geom).is_none()
+            CanonicalKvState::decode_prefix_layers(&encoded[..encoded.len() - 1], &geom, 2, 1)
+                .is_none()
         );
         // Trailing garbage
         let mut trailing = encoded.clone();
         trailing.push(0);
-        assert!(CanonicalKvState::decode_prefix_layers(&trailing, &geom).is_none());
+        assert!(CanonicalKvState::decode_prefix_layers(&trailing, &geom, 2, 1).is_none());
         // Bad magic
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
-        assert!(CanonicalKvState::decode_prefix_layers(&bad_magic, &geom).is_none());
+        assert!(CanonicalKvState::decode_prefix_layers(&bad_magic, &geom, 2, 1).is_none());
         // Wrong layer count
-        assert!(CanonicalKvState::decode_prefix_layers(&encoded, &geom[..3]).is_none());
+        assert!(CanonicalKvState::decode_prefix_layers(&encoded, &geom[..3], 2, 1).is_none());
         // Wrong kv_dim
         let mut bad_geom = geom.clone();
         bad_geom[1] = LayerContinuationGeometry::Kv(LayerKvGeometry {
@@ -359,6 +376,6 @@ mod tests {
             window: Some(16),
             history: HistoryRange::Full,
         });
-        assert!(CanonicalKvState::decode_prefix_layers(&encoded, &bad_geom).is_none());
+        assert!(CanonicalKvState::decode_prefix_layers(&encoded, &bad_geom, 2, 1).is_none());
     }
 }

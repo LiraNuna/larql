@@ -443,3 +443,74 @@ fn sim_bf16_isolates_disk_and_ram_caches_on_plain_logit_diff() {
     // Ensure f32 and bf16 actually ran distinct paths (different rounding on non-trivial weights).
     assert_ne!(r_f32.logit_diff.to_bits(), r_bf16.logit_diff.to_bits());
 }
+
+#[test]
+fn changing_rep_source_after_use_does_not_poison_disk_cache_fingerprint() {
+    use larql_lql::RepresentationSource;
+
+    let (dir, container) = build_4layer_hybrid_fixture();
+    let cache_dir = dir.path().join("base_cache");
+    let prompt = "[1] [2] [3] [4] [5]";
+
+    let mut s = open_session(&container, Some(&cache_dir), None);
+    let _ = s.logit_diff(prompt, 5u32, 12u32).unwrap();
+    let files_before: Vec<String> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+        .collect();
+
+    // Changing pending representation_source after USE without re-binding must NOT re-key
+    // disk_cache under the unbound representation source.
+    s.set_representation_source(RepresentationSource::Auto);
+    s.set_base_cache_dir(Some(cache_dir.clone()));
+    let _ = s.logit_diff(prompt, 5u32, 12u32).unwrap();
+    let files_after: Vec<String> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+        .collect();
+    assert_eq!(
+        files_before, files_after,
+        "unbound rep_source change must not write under a new fingerprint"
+    );
+}
+
+#[test]
+fn corrupt_mismatched_seq_len_layer_cache_degrades_to_miss_without_panicking() {
+    let (dir, container) = build_4layer_hybrid_fixture();
+    let cache_dir = dir.path().join("base_cache");
+    let ov_l2_a = write_w2_overlay(dir.path(), "ov_corrupt_a", 2, 9101);
+    let ov_l2_b = write_w2_overlay(dir.path(), "ov_corrupt_b", 2, 9102);
+    let prompt = "[1] [2] [3] [4] [5] [6]";
+
+    // Prime L2 checkpoint on disk.
+    let s1 = open_session(&container, Some(&cache_dir), Some(&ov_l2_a));
+    let _ = s1.logit_diff(prompt, 5u32, 12u32).unwrap();
+
+    // Overwrite the cached layer_L2 file with a syntactically valid header claiming seq_len=1.
+    let layer_path = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("layer_") && n.ends_with("_L2.bin"))
+        })
+        .expect("layer_L2 file must exist");
+    let mut bad = Vec::new();
+    bad.extend_from_slice(b"LQLC0001");
+    bad.extend_from_slice(&1u32.to_le_bytes()); // seq_len = 1 (prompt has 6 tokens!)
+    bad.extend_from_slice(&16u32.to_le_bytes()); // hidden = 16
+    bad.push(0); // has_emb = false
+    bad.extend_from_slice(&0u32.to_le_bytes()); // n_prefix = 0
+    bad.extend_from_slice(&[0u8; 16 * 4]);
+    std::fs::write(&layer_path, bad).unwrap();
+
+    // Fresh session must reject the mismatched seq_len without panicking and match cold bit-for-bit.
+    let s2 = open_session(&container, Some(&cache_dir), Some(&ov_l2_b));
+    let r2 = s2.logit_diff(prompt, 5u32, 12u32).unwrap();
+    let cold = open_session(&container, None, Some(&ov_l2_b))
+        .logit_diff(prompt, 5u32, 12u32)
+        .unwrap();
+    assert_eq!(r2.logit_diff.to_bits(), cold.logit_diff.to_bits());
+}

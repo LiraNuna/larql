@@ -112,6 +112,11 @@ impl Session {
                 ));
             }
         };
+        if overlay.has_weight_ops() {
+            return Err(LqlError::Execution(
+                "ASSERT FROZEN refused: staged session weight ops (PATCH / PROJECT OUT / UPDATE WEIGHTS) are active; discard weight edits before asserting overlay freeze invariants".into(),
+            ));
+        }
         check_frozen_invariants(runtime.plan(), overlay.external_overlay(), spec)
             .map_err(|e| LqlError::exec("ASSERT FROZEN failed", e))
     }

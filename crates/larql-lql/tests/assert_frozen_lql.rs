@@ -425,6 +425,10 @@ fn overlay_emits_exact_per_head_kv_and_relative_ballast_and_assert_frozen_enforc
     assert!(sum_dirty.max_rel_ballast_drift > 0.1);
 
     let out = run_batch_json_in(&mut sess, "ASSERT FROZEN LAYERS 0-1 SHORT_CONV BALLAST;");
+    assert_eq!(
+        out.errors, 1,
+        "ASSERT FROZEN violation must increment BatchOutcome.errors"
+    );
     let data = &out.results[0]["data"];
     assert_eq!(data["ok"], serde_json::json!(false));
     let cats: Vec<&str> = data["violations"]
@@ -436,4 +440,97 @@ fn overlay_emits_exact_per_head_kv_and_relative_ballast_and_assert_frozen_enforc
     assert!(cats.contains(&"layer"), "cats: {cats:?}");
     assert!(cats.contains(&"short_conv"), "cats: {cats:?}");
     assert!(cats.contains(&"ballast"), "cats: {cats:?}");
+
+    // H1: restore_from_base refreshes overlay.integrity so ASSERT FROZEN reflects restored L0,
+    // and reset_patches restores the original violation!
+    sess.restore_from_base(&[larql_lql::operations::OverlayTargetSpec {
+        layer: Some(0),
+        ..Default::default()
+    }])
+    .unwrap();
+    let rep_restored = sess
+        .assert_frozen(&FrozenSpec {
+            layers: vec![0],
+            short_conv: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        rep_restored.ok,
+        "after restoring L0 to Base, ASSERT FROZEN LAYER 0 SHORT_CONV must pass: {:?}",
+        rep_restored.violations
+    );
+    assert!(sess.reset_patches().unwrap());
+    let rep_reset = sess
+        .assert_frozen(&FrozenSpec {
+            layers: vec![0],
+            short_conv: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !rep_reset.ok,
+        "after reset_patches, L0 ShortConv violation must reappear"
+    );
+
+    // L1: Positive scientific notation TOL (e.g. `1e5`) parses cleanly.
+    let parsed_pos_sci = parse("ASSERT FROZEN LAYERS 0-1 TOL 1e5;").unwrap();
+    assert!(
+        sess.execute(&parsed_pos_sci).is_ok(),
+        "TOL 1e5 must parse as 100000.0 and pass"
+    );
+
+    // C3: Direct conv.conv.weight edit is caught by LAYER 0 + SHORT_CONV, and NaN fails closed
+    // even under a huge TOL 1e5!
+    let c3_dir = dir.path().join("ov_c3_conv_nan");
+    std::fs::create_dir_all(&c3_dir).unwrap();
+    let mut c3_shard = ShardBuilder::new();
+    push_bf16(
+        &mut c3_shard,
+        "model.layers.0.conv.conv.weight",
+        &[HIDDEN, 1, CONV_L_CACHE],
+        &lcg_values(HIDDEN * CONV_L_CACHE, 424242),
+    );
+    let mut w2_nan = base.l3_w2.clone();
+    w2_nan[0] = f32::NAN;
+    push_bf16(
+        &mut c3_shard,
+        "model.layers.3.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &w2_nan,
+    );
+    c3_shard.write(&c3_dir);
+
+    sess.apply_external_overlay(&OverlayKind::Safetensors {
+        path: c3_dir.display().to_string(),
+    })
+    .unwrap();
+    let rep_conv = sess
+        .assert_frozen(&FrozenSpec {
+            layers: vec![0],
+            short_conv: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!rep_conv.ok, "conv.conv.weight edit must trigger violation");
+    assert!(
+        rep_conv
+            .violations
+            .iter()
+            .any(|v| v.category == "short_conv" && v.target.contains("conv.conv.weight")),
+        "expected short_conv violation on conv.conv.weight, got: {:?}",
+        rep_conv.violations
+    );
+    let rep_nan = sess
+        .assert_frozen(&FrozenSpec {
+            layers: vec![3],
+            ballast: true,
+            tol: 1e5,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        !rep_nan.ok,
+        "NaN in w2 / relative ballast must fail closed even when tol=1e5"
+    );
 }

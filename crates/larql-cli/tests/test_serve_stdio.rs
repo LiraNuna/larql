@@ -265,6 +265,30 @@ fn serve_stdio_handles_rpc_batch_shorthand_config_errors_and_shutdown() {
     );
     assert_eq!(r_cfg["result"]["sim_bf16"], json!(true));
 
+    // 6b. Invalid config RPC must fail atomically without applying partial mutations!
+    let r_bad_cfg = send_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "config",
+            "params": {"sim_bf16": false, "representation_source": "bogus_mode"}
+        })
+        .to_string(),
+    );
+    assert_eq!(r_bad_cfg["error"]["code"], json!(-32602));
+    let r_ping_after = send_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({"jsonrpc": "2.0", "id": 32, "method": "ping"}).to_string(),
+    );
+    assert_eq!(
+        r_ping_after["result"]["sim_bf16"],
+        json!(true),
+        "failed config RPC must not partially mutate sim_bf16"
+    );
+
     let r_lql = send_recv(
         &mut stdin,
         &mut stdout,

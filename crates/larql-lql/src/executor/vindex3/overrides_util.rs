@@ -188,4 +188,45 @@ impl super::PreparedCache {
             }
         }
     }
+
+    pub(crate) fn get_banked_overlay(
+        &self,
+        key: &str,
+    ) -> Option<std::sync::Arc<larql_vindex::format::vindex3::knowledge::ExternalWeightOverlay>>
+    {
+        self.overlay_bank
+            .lock()
+            .ok()
+            .and_then(|g| g.get(key).cloned())
+    }
+
+    pub(crate) fn put_banked_overlay(
+        &self,
+        key: String,
+        overlay: std::sync::Arc<larql_vindex::format::vindex3::knowledge::ExternalWeightOverlay>,
+    ) {
+        if let Ok(mut g) = self.overlay_bank.lock() {
+            if g.len() >= 16 && !g.contains_key(&key) {
+                g.clear();
+            }
+            g.insert(key, overlay);
+        }
+    }
+
+    pub(crate) fn set_ref_overlay(&self, slot: super::ref_overlay::RefOverlaySlot) {
+        if let Ok(mut g) = self.ref_overlay.lock() {
+            *g = Some(std::sync::Arc::new(slot));
+        }
+    }
+
+    pub(crate) fn clear_ref_overlay(&self) -> bool {
+        self.ref_overlay
+            .lock()
+            .map(|mut g| g.take().is_some())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn ref_overlay(&self) -> Option<std::sync::Arc<super::ref_overlay::RefOverlaySlot>> {
+        self.ref_overlay.lock().ok().and_then(|g| g.clone())
+    }
 }

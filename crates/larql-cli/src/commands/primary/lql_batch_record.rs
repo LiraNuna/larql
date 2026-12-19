@@ -499,8 +499,7 @@ pub(super) fn parse_conditional_dla(
         Some(v) => {
             let f = v
                 .as_f64()
-                .ok_or_else(|| "`dla_if.threshold` must be a finite number".to_string())?
-                as f32;
+                .ok_or_else(|| "`dla_if.threshold` must be a finite number".to_string())?;
             if !f.is_finite() {
                 return Err("`dla_if.threshold` must be finite".to_string());
             }
@@ -513,7 +512,7 @@ pub(super) fn parse_conditional_dla(
         Some(v) if !v.is_null() => {
             let t = v.as_f64().ok_or_else(|| {
                 "`dla_if.band_tol` must be a non-negative finite number".to_string()
-            })? as f32;
+            })?;
             if !t.is_finite() || t < 0.0 {
                 return Err("`dla_if.band_tol` must be a non-negative finite number".to_string());
             }

@@ -101,8 +101,8 @@ pub enum ThresholdOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConditionalDlaSpec {
     pub op: ThresholdOp,
-    pub threshold: f32,
-    pub band_tol: Option<f32>,
+    pub threshold: f64,
+    pub band_tol: Option<f64>,
     pub layers: Option<CaptureLayers>,
     pub top_columns: Option<u32>,
     pub top_heads: Option<u32>,
@@ -113,7 +113,7 @@ impl ConditionalDlaSpec {
     /// Evaluate whether the conditional DLA pass should trigger.
     ///
     /// Fails closed (returns `true`) on non-finite values so NaN/Inf always surface diagnostics.
-    pub fn matches(&self, candidate_val: f32, base_val: Option<f32>) -> bool {
+    pub fn matches(&self, candidate_val: f64, base_val: Option<f64>) -> bool {
         if !candidate_val.is_finite() {
             return true;
         }

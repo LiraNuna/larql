@@ -175,7 +175,7 @@ impl Parser {
         Ok((prompt, target_a, target_b, conditional_dla))
     }
 
-    fn parse_signed_f32(&mut self, context: &str) -> Result<f32, ParseError> {
+    fn parse_dla_threshold_f64(&mut self, context: &str) -> Result<f64, ParseError> {
         let negative = matches!(self.peek(), Token::Dash);
         if negative {
             self.advance();
@@ -195,7 +195,7 @@ impl Parser {
                 )));
             }
         };
-        let signed = if negative { -mag } else { mag } as f32;
+        let signed = if negative { -mag } else { mag };
         if !signed.is_finite() {
             return Err(ParseError(format!("{context} must be a finite number")));
         }
@@ -224,7 +224,7 @@ impl Parser {
                 self.advance();
                 (
                     ThresholdOp::Lt,
-                    self.parse_signed_f32("WITH DLA IF < threshold")?,
+                    self.parse_dla_threshold_f64("WITH DLA IF < threshold")?,
                     None,
                 )
             }
@@ -232,7 +232,7 @@ impl Parser {
                 self.advance();
                 (
                     ThresholdOp::Le,
-                    self.parse_signed_f32("WITH DLA IF <= threshold")?,
+                    self.parse_dla_threshold_f64("WITH DLA IF <= threshold")?,
                     None,
                 )
             }
@@ -240,7 +240,7 @@ impl Parser {
                 self.advance();
                 (
                     ThresholdOp::Gt,
-                    self.parse_signed_f32("WITH DLA IF > threshold")?,
+                    self.parse_dla_threshold_f64("WITH DLA IF > threshold")?,
                     None,
                 )
             }
@@ -248,7 +248,7 @@ impl Parser {
                 self.advance();
                 (
                     ThresholdOp::Ge,
-                    self.parse_signed_f32("WITH DLA IF >= threshold")?,
+                    self.parse_dla_threshold_f64("WITH DLA IF >= threshold")?,
                     None,
                 )
             }
@@ -256,11 +256,11 @@ impl Parser {
                 self.advance();
                 let (op, ref_v) = if is_word(&self.peek(), "BASE") {
                     self.advance();
-                    (ThresholdOp::OutsideBaseBand, 0.0f32)
+                    (ThresholdOp::OutsideBaseBand, 0.0f64)
                 } else {
                     (
                         ThresholdOp::OutsideBand,
-                        self.parse_signed_f32("WITH DLA IF OUTSIDE reference")?,
+                        self.parse_dla_threshold_f64("WITH DLA IF OUTSIDE reference")?,
                     )
                 };
                 if !is_word(&self.peek(), "TOL") {
@@ -271,7 +271,7 @@ impl Parser {
                     ));
                 }
                 self.advance();
-                let tol = self.parse_signed_f32("WITH DLA IF OUTSIDE TOL")?;
+                let tol = self.parse_dla_threshold_f64("WITH DLA IF OUTSIDE TOL")?;
                 if tol < 0.0 {
                     return Err(ParseError(
                         "WITH DLA IF OUTSIDE TOL must be non-negative".into(),

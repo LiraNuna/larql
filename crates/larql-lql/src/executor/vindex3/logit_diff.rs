@@ -207,7 +207,7 @@ impl Session {
                 evaluate_contrastive_pair(runtime, tokenizer, &ops, &source, &final_hidden, &plan)?;
             let diff = eval.logit_a - eval.logit_b;
 
-            let dla = match conditional_dla.filter(|spec| spec.matches(diff, None)) {
+            let dla = match conditional_dla.filter(|spec| spec.matches(f64::from(diff), None)) {
                 Some(spec) => {
                     let dla_start = std::time::Instant::now();
                     let req_layers =
@@ -492,9 +492,12 @@ impl Session {
         })?;
 
         let mut report = report_core;
-        if let Some(spec) = conditional_dla
-            .filter(|spec| spec.matches(report.candidate_logit_diff, Some(report.base_logit_diff)))
-        {
+        if let Some(spec) = conditional_dla.filter(|spec| {
+            spec.matches(
+                f64::from(report.candidate_logit_diff),
+                Some(f64::from(report.base_logit_diff)),
+            )
+        }) {
             report.dla = Some(self.diff_dla_with_cand_resume(
                 prompt,
                 DlaTarget::Id(report.token_id_a),

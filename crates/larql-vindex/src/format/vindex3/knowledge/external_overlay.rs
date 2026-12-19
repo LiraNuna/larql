@@ -103,6 +103,27 @@ impl ExternalWeightOverlay {
     pub fn tensors(&self) -> &[LiveTensor] {
         self.view.tensors()
     }
+
+    /// Recompute [`OverlayIntegrityStats`] against canonical Base segment bytes (required after
+    /// in-memory `apply_delta_scale` or `reset_to_original` mutations).
+    pub fn recompute_integrity(
+        &mut self,
+        container: &Path,
+        plan: &ComponentOpPlan,
+    ) -> Result<(), VindexError> {
+        let catalog = build_catalog(container, plan)?;
+        let mut seg_mmaps: BTreeMap<PathBuf, memmap2::Mmap> = BTreeMap::new();
+        for loc in catalog.locations.values() {
+            if !seg_mmaps.contains_key(&loc.segment_path) {
+                let f = File::open(&loc.segment_path)?;
+                let mm = unsafe { memmap2::Mmap::map(&f)? };
+                seg_mmaps.insert(loc.segment_path.clone(), mm);
+            }
+        }
+        self.integrity =
+            compute_overlay_integrity_stats(plan, &catalog, &seg_mmaps, self.view.tensors());
+        Ok(())
+    }
 }
 
 impl KnowledgeOverlay {

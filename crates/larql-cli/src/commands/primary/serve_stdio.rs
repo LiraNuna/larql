@@ -247,62 +247,76 @@ fn dispatch_rpc(
                     false,
                 );
             };
-            if let Some(v) = obj.get("sim_bf16") {
-                match v.as_bool() {
-                    Some(b) => {
-                        session.set_sim_bf16(b);
-                        *current_sim_bf16 = b;
-                    }
+            let next_sim_bf16 = match obj.get("sim_bf16") {
+                None => None,
+                Some(v) => match v.as_bool() {
+                    Some(b) => Some(b),
                     None => {
                         return (
                             rpc_err(id, -32602, "`config.sim_bf16` must be a boolean"),
                             false,
                         );
                     }
-                }
-            }
-            if let Some(v) = obj.get("base_cache") {
-                if v.is_null() {
-                    session.set_base_cache_dir(None);
-                } else if let Some(s) = v.as_str() {
-                    session.set_base_cache_dir(Some(PathBuf::from(s)));
-                } else {
-                    return (
-                        rpc_err(id, -32602, "`config.base_cache` must be a string or null"),
-                        false,
-                    );
-                }
-            }
-            if let Some(v) = obj.get("ref_cache") {
-                if v.is_null() {
-                    session.set_ref_cache_dir(None);
-                } else if let Some(s) = v.as_str() {
-                    session.set_ref_cache_dir(Some(PathBuf::from(s)));
-                } else {
-                    return (
-                        rpc_err(id, -32602, "`config.ref_cache` must be a string or null"),
-                        false,
-                    );
-                }
-            }
-            if let Some(v) = obj.get("representation_source") {
-                let Some(s) = v.as_str() else {
-                    return (
-                        rpc_err(
-                            id,
-                            -32602,
-                            "`config.representation_source` must be a string",
-                        ),
-                        false,
-                    );
-                };
-                match lql_session::parse_representation_source(s) {
-                    Ok(src) => {
-                        session.set_representation_source(src);
-                        *current_rep = s.trim().to_string();
+                },
+            };
+            let next_base_cache = match obj.get("base_cache") {
+                None => None,
+                Some(v) if v.is_null() => Some(None),
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(Some(PathBuf::from(s))),
+                    None => {
+                        return (
+                            rpc_err(id, -32602, "`config.base_cache` must be a string or null"),
+                            false,
+                        );
                     }
-                    Err(e) => return (rpc_err(id, -32602, e), false),
+                },
+            };
+            let next_ref_cache = match obj.get("ref_cache") {
+                None => None,
+                Some(v) if v.is_null() => Some(None),
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(Some(PathBuf::from(s))),
+                    None => {
+                        return (
+                            rpc_err(id, -32602, "`config.ref_cache` must be a string or null"),
+                            false,
+                        );
+                    }
+                },
+            };
+            let next_rep = match obj.get("representation_source") {
+                None => None,
+                Some(v) => {
+                    let Some(s) = v.as_str() else {
+                        return (
+                            rpc_err(
+                                id,
+                                -32602,
+                                "`config.representation_source` must be a string",
+                            ),
+                            false,
+                        );
+                    };
+                    match lql_session::parse_representation_source(s) {
+                        Ok(src) => Some((src, s.trim().to_string())),
+                        Err(e) => return (rpc_err(id, -32602, e), false),
+                    }
                 }
+            };
+            if let Some(b) = next_sim_bf16 {
+                session.set_sim_bf16(b);
+                *current_sim_bf16 = b;
+            }
+            if let Some(dir_opt) = next_base_cache {
+                session.set_base_cache_dir(dir_opt);
+            }
+            if let Some(dir_opt) = next_ref_cache {
+                session.set_ref_cache_dir(dir_opt);
+            }
+            if let Some((src, label)) = next_rep {
+                session.set_representation_source(src);
+                *current_rep = label;
             }
             (
                 rpc_ok(

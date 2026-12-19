@@ -370,9 +370,17 @@ pub(super) fn compute_dla_on(
         None => u_diff,
     };
 
+    let h_emb_fallback = if trav.h_emb.is_none() {
+        prompt_ids
+            .last()
+            .and_then(|&tid| ops.embed_token(plan, runtime.backend(), tid).ok())
+    } else {
+        None
+    };
     let embedding_dla = trav
         .h_emb
         .as_deref()
+        .or(h_emb_fallback.as_deref())
         .map(|h| dot_f64(&u_eff, h) as f32)
         .unwrap_or(0.0);
     let requested_set: BTreeSet<usize> = requested_layers.iter().copied().collect();

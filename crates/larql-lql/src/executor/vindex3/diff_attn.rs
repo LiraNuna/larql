@@ -175,9 +175,13 @@ impl Session {
             };
 
             let plan = runtime.plan();
+            let cand_fp =
+                super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
+            let same_as_ref =
+                soft_prompt.is_none() && cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
             // Determine whether Reference and Candidate share a provably identical prefix up to `rl <= layer`.
-            let (ref_row, cand_row, resume_layer) = if soft_prompt.is_none()
-                && dirty_layer.is_some_and(|l| l > layer)
+            let (ref_row, cand_row, resume_layer) = if same_as_ref
+                || (soft_prompt.is_none() && dirty_layer.is_some_and(|l| l > layer))
             {
                 // Layers `0..=layer` are provably bit-identical between Ref and Cand; one Ref pass suffices.
                 let cached = prepared_cache.get_prefix_layer_at_most(

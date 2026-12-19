@@ -125,6 +125,56 @@ pub(super) fn compute_overlay_integrity_stats(
         {
             tensor_layer.insert((norm.weight.object.clone(), norm.weight.tensor.clone()), l);
         }
+        if let Some(s) = &lp.layer_scale {
+            tensor_layer.insert((s.object.clone(), s.tensor.clone()), l);
+        }
+        match &lp.attention {
+            LayerAttention::Softmax(attn) => {
+                if let Some(qk) = &attn.qk_norm {
+                    tensor_layer.insert((qk.q.object.clone(), qk.q.tensor.clone()), l);
+                    tensor_layer.insert((qk.k.object.clone(), qk.k.tensor.clone()), l);
+                }
+                for op in [&attn.q_bias, &attn.k_bias, &attn.v_bias, &attn.o_bias]
+                    .into_iter()
+                    .flatten()
+                {
+                    tensor_layer.insert((op.object.clone(), op.tensor.clone()), l);
+                }
+                if let Some(s) = &attn.sinks {
+                    tensor_layer.insert((s.logits.object.clone(), s.logits.tensor.clone()), l);
+                }
+            }
+            LayerAttention::ShortConv(sc) => {
+                tensor_layer.insert(
+                    (sc.conv_weight.object.clone(), sc.conv_weight.tensor.clone()),
+                    l,
+                );
+                for op in [&sc.in_proj_bias, &sc.conv_bias, &sc.out_proj_bias]
+                    .into_iter()
+                    .flatten()
+                {
+                    tensor_layer.insert((op.object.clone(), op.tensor.clone()), l);
+                }
+            }
+            _ => {}
+        }
+        if let Some(ffn) = &lp.ffn {
+            match ffn {
+                LayerFfn::Hybrid(h) => {
+                    tensor_layer.insert(
+                        (
+                            h.routed.router.object.clone(),
+                            h.routed.router.tensor.clone(),
+                        ),
+                        l,
+                    );
+                }
+                LayerFfn::Routed(r) => {
+                    tensor_layer.insert((r.router.object.clone(), r.router.tensor.clone()), l);
+                }
+                LayerFfn::Dense(_) => {}
+            }
+        }
         if let Some(attn) = lp.attention.softmax() {
             attn_geom.insert(
                 l,
@@ -183,10 +233,15 @@ pub(super) fn compute_overlay_integrity_stats(
             }
         }
         if let Some(post_ffn) = &lp.post_ffn_norm {
-            if let Some(LayerFfn::Dense(ffn)) = &lp.ffn {
+            let dense_down = match &lp.ffn {
+                Some(LayerFfn::Dense(ffn)) => Some(&ffn.down),
+                Some(LayerFfn::Hybrid(h)) => Some(&h.dense.down),
+                _ => None,
+            };
+            if let Some(down) = dense_down {
                 let (abs_rows, rel_rows) = find_ballast_rows(post_ffn, catalog, seg_mmaps);
                 total_rel_ballast_rows += rel_rows.len();
-                let tk = (ffn.down.object.clone(), ffn.down.tensor.clone());
+                let tk = (down.object.clone(), down.tensor.clone());
                 if !abs_rows.is_empty() {
                     abs_ballast_by_tensor.insert(tk.clone(), abs_rows);
                 }
@@ -267,7 +322,10 @@ pub(super) fn compute_overlay_integrity_stats(
             }
 
             let Ok(base_f32) = raw_to_f32_vec(&loc.dtype, base_raw, &t.tensor) else {
-                return empty();
+                return TensorAuditOutcome {
+                    sum_sq: f64::INFINITY,
+                    ..empty()
+                };
             };
             let cand_f32: Vec<f32> = t
                 .bytes
@@ -328,12 +386,20 @@ pub(super) fn compute_overlay_integrity_stats(
         if let Some(l) = out.layer {
             *layer_sq.entry(l).or_insert(0.0) += out.sum_sq;
         }
-        if out.max_abs_drift > max_ballast_drift {
-            max_ballast_drift = out.max_abs_drift;
+        if !out.max_abs_drift.is_finite() || out.max_abs_drift > max_ballast_drift {
+            max_ballast_drift = if out.max_abs_drift.is_finite() {
+                out.max_abs_drift
+            } else {
+                f64::INFINITY
+            };
         }
         ballast_rows_checked += out.abs_checked;
-        if out.max_rel_drift > max_rel_ballast_drift {
-            max_rel_ballast_drift = out.max_rel_drift;
+        if !out.max_rel_drift.is_finite() || out.max_rel_drift > max_rel_ballast_drift {
+            max_rel_ballast_drift = if out.max_rel_drift.is_finite() {
+                out.max_rel_drift
+            } else {
+                f64::INFINITY
+            };
         }
         rel_ballast_rows_checked += out.rel_checked;
         if let Some(slice) = out.attn_slice {
@@ -451,7 +517,9 @@ fn check_bf16_ballast_rows(
                 continue;
             }
             let diff = (bf16_to_f64(cc[0], cc[1]) - bf16_to_f64(bc[0], bc[1])).abs();
-            if diff > max_drift {
+            if !diff.is_finite() {
+                max_drift = f64::INFINITY;
+            } else if diff > max_drift {
                 max_drift = diff;
             }
         }
@@ -486,7 +554,9 @@ fn check_f32_ballast_rows(
         checked += 1;
         for (&b, &c) in bs.iter().zip(cs.iter()) {
             let diff = ((c as f64) - (b as f64)).abs();
-            if diff > max_drift {
+            if !diff.is_finite() {
+                max_drift = f64::INFINITY;
+            } else if diff > max_drift {
                 max_drift = diff;
             }
         }

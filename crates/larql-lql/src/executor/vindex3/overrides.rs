@@ -98,9 +98,9 @@ pub(crate) struct PreparedCache {
     state_layer_cache: Mutex<StateLayerMap>,
     seq_kl_ref_logits: Mutex<SeqKlRefLogitsMap>,
     pub(super) rollout_ref_cache: Mutex<RolloutRefMap>,
-    overlay_bank: Mutex<OverlayBankMap>,
+    pub(super) overlay_bank: Mutex<OverlayBankMap>,
     overlay_snapshots: Mutex<OverlaySnapshotMap>,
-    ref_overlay: Mutex<Option<Arc<super::ref_overlay::RefOverlaySlot>>>,
+    pub(super) ref_overlay: Mutex<Option<Arc<super::ref_overlay::RefOverlaySlot>>>,
     disk_cache: Mutex<Option<super::disk_cache::DiskBaseCache>>,
     prefix: super::prefix_cache::PrefixStateCache,
 }
@@ -351,13 +351,19 @@ impl PreparedCache {
             .lock()
             .ok()
             .and_then(|g| g.get(&full_key).cloned())
+            .filter(|ckpt| ckpt.rows.len() == prompt_ids.len())
         {
             return Some(hit);
         }
-        let disk_hit = self.disk_cache.lock().ok().and_then(|g| {
-            g.as_ref()
-                .and_then(|dc| dc.get_layer_exact(state_fp, prompt_ids, layer))
-        })?;
+        let disk_hit = self
+            .disk_cache
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|dc| dc.get_layer_exact(state_fp, prompt_ids, layer))
+            })
+            .filter(|ckpt| ckpt.rows.len() == prompt_ids.len())?;
         let arc = Arc::new(disk_hit);
         if let Ok(mut guard) = self.state_layer_cache.lock() {
             if guard.len() >= MAX_BASE_LAYER_ENTRIES {
@@ -409,8 +415,12 @@ impl PreparedCache {
         let ram_best = self.state_layer_cache.lock().ok().and_then(|guard| {
             guard
                 .iter()
-                .filter(|((fp, ids, l), _)| {
-                    fp == state_fp && *l > 0 && *l <= max_layer && ids.as_slice() == prompt_ids
+                .filter(|((fp, ids, l), ckpt)| {
+                    fp == state_fp
+                        && *l > 0
+                        && *l <= max_layer
+                        && ids.as_slice() == prompt_ids
+                        && ckpt.rows.len() == prompt_ids.len()
                 })
                 .max_by_key(|((_, _, l), _)| *l)
                 .map(|((_, _, l), ckpt)| (*l, Arc::clone(ckpt)))
@@ -418,10 +428,15 @@ impl PreparedCache {
         if ram_best.as_ref().is_some_and(|(l, _)| *l == max_layer) {
             return ram_best;
         }
-        let disk_best = self.disk_cache.lock().ok().and_then(|g| {
-            g.as_ref()
-                .and_then(|dc| dc.get_layer_at_most(state_fp, prompt_ids, max_layer))
-        });
+        let disk_best = self
+            .disk_cache
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|dc| dc.get_layer_at_most(state_fp, prompt_ids, max_layer))
+            })
+            .filter(|(_, ckpt)| ckpt.rows.len() == prompt_ids.len());
         match (ram_best, disk_best) {
             (Some((rl, rckpt)), Some((dl, _))) if rl >= dl => Some((rl, rckpt)),
             (_, Some((dl, dckpt))) => {
@@ -616,39 +631,6 @@ impl PreparedCache {
 
     pub(crate) fn prefix(&self) -> &super::prefix_cache::PrefixStateCache {
         &self.prefix
-    }
-
-    pub(crate) fn get_banked_overlay(&self, key: &str) -> Option<Arc<ExternalWeightOverlay>> {
-        self.overlay_bank
-            .lock()
-            .ok()
-            .and_then(|g| g.get(key).cloned())
-    }
-
-    pub(crate) fn put_banked_overlay(&self, key: String, overlay: Arc<ExternalWeightOverlay>) {
-        if let Ok(mut g) = self.overlay_bank.lock() {
-            if g.len() >= 16 && !g.contains_key(&key) {
-                g.clear();
-            }
-            g.insert(key, overlay);
-        }
-    }
-
-    pub(crate) fn set_ref_overlay(&self, slot: super::ref_overlay::RefOverlaySlot) {
-        if let Ok(mut g) = self.ref_overlay.lock() {
-            *g = Some(Arc::new(slot));
-        }
-    }
-
-    pub(crate) fn clear_ref_overlay(&self) -> bool {
-        self.ref_overlay
-            .lock()
-            .map(|mut g| g.take().is_some())
-            .unwrap_or(false)
-    }
-
-    pub(crate) fn ref_overlay(&self) -> Option<Arc<super::ref_overlay::RefOverlaySlot>> {
-        self.ref_overlay.lock().ok().and_then(|g| g.clone())
     }
 }
 

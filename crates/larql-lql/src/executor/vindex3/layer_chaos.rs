@@ -194,7 +194,13 @@ impl Session {
 
         let start_l = opts
             .start_layer
-            .unwrap_or_else(|| if bf16_asymmetric { 0 } else { dirty_layer.unwrap_or(0) })
+            .unwrap_or_else(|| {
+                if bf16_asymmetric {
+                    0
+                } else {
+                    dirty_layer.unwrap_or(0)
+                }
+            })
             .min(num_layers - 1);
         let end_l = opts.end_layer.unwrap_or(num_layers - 1).min(num_layers - 1);
         if end_l < start_l {
@@ -204,8 +210,9 @@ impl Session {
         }
 
         // Reuse highest cached Ref checkpoint `<= min(start_l, dirty_layer)` when valid (skip when
-        // `sim_bf16` differs between Ref and Cand so layers `0..end_l` accumulate real 1-ULP drift).
-        let max_res = if sim_bf16 || sim_bf16_ref {
+        // session or per-call `sim_bf16` is active so layers `0..end_l` accumulate exact drift and
+        // never mix f32 tensors into a `sim_bf16` session's `state_layer_cache`).
+        let max_res = if self.sim_bf16 || sim_bf16 || sim_bf16_ref {
             0
         } else {
             match dirty_layer {
@@ -214,14 +221,22 @@ impl Session {
             }
         };
         let cached_ckpt = if max_res > 0 {
-            prepared_cache.get_prefix_layer_at_most(plan, Some(&ref_state.key), None, &prompt_ids, max_res)
+            prepared_cache.get_prefix_layer_at_most(
+                plan,
+                Some(&ref_state.key),
+                None,
+                &prompt_ids,
+                max_res,
+            )
         } else {
             None
         };
         let want_cap = (max_res > 0 && cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < max_res))
             .then_some(max_res);
         let cap_pfp = want_cap
-            .and_then(|l| super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, l))
+            .and_then(|l| {
+                super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, l)
+            })
             .unwrap_or_else(|| ref_state.state_fp.clone());
 
         let (ref_layers, cap_rows) = with_sim_bf16_residual(sim_bf16_ref, || {
@@ -230,7 +245,9 @@ impl Session {
                 &ref_state.ops,
                 &prompt_ids,
                 None,
-                cached_ckpt.as_ref().map(|(cl, ck)| (*cl, ck.rows.as_slice())),
+                cached_ckpt
+                    .as_ref()
+                    .map(|(cl, ck)| (*cl, ck.rows.as_slice())),
                 want_cap,
                 want_cap.map(|_| (prepared_cache, cap_pfp.as_str())),
                 start_l,
@@ -265,8 +282,7 @@ impl Session {
         let can_logit_kl = opts.include_logit_kl && plan.output.is_some();
 
         // Compute per-layer logit-lens KL in one batched `lm_head` sweep if requested.
-        let mut logit_stats: Vec<Option<LayerLogitSummary>> =
-            vec![None; end_l - start_l + 1];
+        let mut logit_stats: Vec<Option<LayerLogitSummary>> = vec![None; end_l - start_l + 1];
         if can_logit_kl {
             let n_layers_p = end_l - start_l + 1;
             let total_vecs = n_layers_p * logit_cap;
@@ -277,7 +293,11 @@ impl Session {
                 let c_rows = &cand_layers[offset];
                 let r_part: Vec<Vec<f32>> = (logit_start..e_pos)
                     .into_par_iter()
-                    .map(|p| ref_state.ops.apply_final_norm(runtime.backend(), &r_rows[p]))
+                    .map(|p| {
+                        ref_state
+                            .ops
+                            .apply_final_norm(runtime.backend(), &r_rows[p])
+                    })
                     .collect();
                 let c_part: Vec<Vec<f32>> = (logit_start..e_pos)
                     .into_par_iter()
@@ -308,8 +328,10 @@ impl Session {
                     let c_part = all.split_off(clen);
                     (all, c_part)
                 } else {
-                    let r_refs: Vec<&[f32]> = ref_normed[cs..ce].iter().map(Vec::as_slice).collect();
-                    let c_refs: Vec<&[f32]> = cand_normed[cs..ce].iter().map(Vec::as_slice).collect();
+                    let r_refs: Vec<&[f32]> =
+                        ref_normed[cs..ce].iter().map(Vec::as_slice).collect();
+                    let c_refs: Vec<&[f32]> =
+                        cand_normed[cs..ce].iter().map(Vec::as_slice).collect();
                     let rl = ref_state
                         .ops
                         .head_over_normed_many(runtime.backend(), &r_refs)
