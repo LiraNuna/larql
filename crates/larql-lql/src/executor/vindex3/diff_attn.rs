@@ -7,12 +7,13 @@
 //! identical between Reference and Candidate.
 
 use larql_inference::vindex3::PlaneEvent;
+use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
     prefill_prepared_embeds, prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest,
     Plane, ResumePoint,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
 use super::{encode_raw_prompt, prepared_operands_for_session, v3_continuation, V3Runtime};
@@ -30,6 +31,26 @@ pub struct AttnPositionDiff {
     pub delta: f32,
 }
 
+/// Named half-open key-position span `[start, end)` whose summed attention mass is reported
+/// in [`DiffAttnHeadReport::span_masses`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttnKeySpan {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Summed Reference vs Candidate attention mass over one [`AttnKeySpan`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttnSpanMass {
+    pub name: String,
+    pub start: usize,
+    pub end: usize,
+    pub ref_mass: f32,
+    pub candidate_mass: f32,
+    pub delta_mass: f32,
+}
+
 /// Per-head attention-weight comparison at a single `(layer, query_pos)`.
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffAttnHeadReport {
@@ -42,6 +63,9 @@ pub struct DiffAttnHeadReport {
     pub tv_distance: f32,
     /// Total attention mass allocated to virtual soft-prompt prefix tokens (`0.0` without soft prompt).
     pub soft_prompt_mass: f32,
+    /// Summed Ref vs Candidate attention mass over each requested [`AttnKeySpan`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub span_masses: Vec<AttnSpanMass>,
     /// Top `top_k` prompt positions ranked by `|candidate_weight - ref_weight|` descending.
     pub top_shifts: Vec<AttnPositionDiff>,
     /// Top `top_k` prompt positions ranked by `ref_weight` descending.
@@ -75,6 +99,20 @@ impl Session {
         query_pos: Option<isize>,
         top_k: usize,
     ) -> Result<DiffAttnReport, LqlError> {
+        self.diff_attn_with_spans(prompt, layer, heads, query_pos, top_k, &[])
+    }
+
+    /// Diff per-head softmax attention weights at `(layer, query_pos)`, additionally summing
+    /// exact Reference vs Candidate attention mass across each named key-position [`AttnKeySpan`].
+    pub fn diff_attn_with_spans(
+        &self,
+        prompt: &str,
+        layer: usize,
+        heads: Option<&[usize]>,
+        query_pos: Option<isize>,
+        top_k: usize,
+        spans: &[AttnKeySpan],
+    ) -> Result<DiffAttnReport, LqlError> {
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
             self.v3_text_program("DIFF ATTN")?;
         let plan = runtime.plan();
@@ -103,33 +141,44 @@ impl Session {
             ));
         }
         let resolved_qpos = resolve_query_pos(query_pos.unwrap_or(-1), seq_len)?;
+        let active_keys = resolved_qpos + 1;
+        for sp in spans {
+            if sp.start > sp.end || sp.end > active_keys {
+                return Err(LqlError::Execution(format!(
+                    "diff_attn: span `{}` [{}..{}] out of active key bounds 0..={active_keys}",
+                    sp.name, sp.start, sp.end
+                )));
+            }
+        }
         let num_q_heads = attn_op.num_q_heads;
         let selected_heads = resolve_heads(heads, num_q_heads)?;
         let top_k = top_k.max(1);
 
         let start = std::time::Instant::now();
-        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
-        let (cand_ops, cand_overrides, cand_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
-        let sp_len = soft_prompt.as_ref().map_or(0, |sp| sp.embeds.len());
+        with_sim_bf16_residual(self.sim_bf16, || {
+            let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+            let (cand_ops, cand_overrides, cand_key) =
+                prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+            let soft_prompt = prepared_cache.soft_prompt();
+            let sp_len = soft_prompt.as_ref().map_or(0, |sp| sp.embeds.len());
 
-        let dirty_layer = if soft_prompt.is_some() {
-            None
-        } else {
-            first_dirty_layer_between(
-                runtime,
-                &cand_ops,
-                cand_overrides.as_ref(),
-                cand_key.as_ref(),
-                &ref_state,
-            )
-        };
+            let dirty_layer = if soft_prompt.is_some() {
+                None
+            } else {
+                first_dirty_layer_between(
+                    runtime,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    &ref_state,
+                )
+            };
 
-        let plan = runtime.plan();
-        // Determine whether Reference and Candidate share a provably identical prefix up to `rl <= layer`.
-        let (ref_row, cand_row, resume_layer) =
-            if soft_prompt.is_none() && dirty_layer.is_some_and(|l| l > layer) {
+            let plan = runtime.plan();
+            // Determine whether Reference and Candidate share a provably identical prefix up to `rl <= layer`.
+            let (ref_row, cand_row, resume_layer) = if soft_prompt.is_none()
+                && dirty_layer.is_some_and(|l| l > layer)
+            {
                 // Layers `0..=layer` are provably bit-identical between Ref and Cand; one Ref pass suffices.
                 let cached = prepared_cache.get_prefix_layer_at_most(
                     plan,
@@ -253,108 +302,125 @@ impl Session {
                 (ref_w, cand_w, None)
             };
 
-        let ref_stride = seq_len;
-        let cand_stride = sp_len + seq_len;
-        if ref_row.len() < num_q_heads * ref_stride {
-            return Err(LqlError::Execution(format!(
-                "diff_attn: unexpected Ref attention weight length {} (expected >= {})",
-                ref_row.len(),
-                num_q_heads * ref_stride
-            )));
-        }
-        if cand_row.len() < num_q_heads * cand_stride {
-            return Err(LqlError::Execution(format!(
-                "diff_attn: unexpected Candidate attention weight length {} (expected >= {})",
-                cand_row.len(),
-                num_q_heads * cand_stride
-            )));
-        }
+            let ref_stride = seq_len;
+            let cand_stride = sp_len + seq_len;
+            if ref_row.len() < num_q_heads * ref_stride {
+                return Err(LqlError::Execution(format!(
+                    "diff_attn: unexpected Ref attention weight length {} (expected >= {})",
+                    ref_row.len(),
+                    num_q_heads * ref_stride
+                )));
+            }
+            if cand_row.len() < num_q_heads * cand_stride {
+                return Err(LqlError::Execution(format!(
+                    "diff_attn: unexpected Candidate attention weight length {} (expected >= {})",
+                    cand_row.len(),
+                    num_q_heads * cand_stride
+                )));
+            }
 
-        // Decode each active key token (`0..=resolved_qpos`) once across all requested heads.
-        let active_keys = resolved_qpos + 1;
-        let decoded_tokens: Vec<String> = (0..active_keys)
-            .map(|k| {
-                tokenizer
-                    .decode(&[prompt_ids[k]], false)
-                    .unwrap_or_default()
-            })
-            .collect();
+            // Decode each active key token (`0..=resolved_qpos`) once across all requested heads.
+            let decoded_tokens: Vec<String> = (0..active_keys)
+                .map(|k| {
+                    tokenizer
+                        .decode(&[prompt_ids[k]], false)
+                        .unwrap_or_default()
+                })
+                .collect();
 
-        let mut head_reports = Vec::with_capacity(selected_heads.len());
-        for &h in &selected_heads {
-            let r_slice = &ref_row[h * ref_stride..(h + 1) * ref_stride];
-            let c_full = &cand_row[h * cand_stride..(h + 1) * cand_stride];
-            let soft_prompt_mass: f32 = c_full[..sp_len].iter().sum();
-            let c_prompt = &c_full[sp_len..];
+            let mut head_reports = Vec::with_capacity(selected_heads.len());
+            for &h in &selected_heads {
+                let r_slice = &ref_row[h * ref_stride..(h + 1) * ref_stride];
+                let c_full = &cand_row[h * cand_stride..(h + 1) * cand_stride];
+                let soft_prompt_mass: f32 = c_full[..sp_len].iter().sum();
+                let c_prompt = &c_full[sp_len..];
 
-            let mut l1_shift = soft_prompt_mass.abs();
-            let mut entries: Vec<AttnPositionDiff> = Vec::with_capacity(active_keys);
-            for k in 0..active_keys {
-                let rw = r_slice[k];
-                let cw = c_prompt[k];
-                let delta = cw - rw;
-                l1_shift += delta.abs();
-                entries.push(AttnPositionDiff {
-                    key_pos: k,
-                    token_id: prompt_ids[k],
-                    token: decoded_tokens[k].clone(),
-                    ref_weight: rw,
-                    candidate_weight: cw,
-                    delta,
+                let mut l1_shift = soft_prompt_mass.abs();
+                let mut entries: Vec<AttnPositionDiff> = Vec::with_capacity(active_keys);
+                for k in 0..active_keys {
+                    let rw = r_slice[k];
+                    let cw = c_prompt[k];
+                    let delta = cw - rw;
+                    l1_shift += delta.abs();
+                    entries.push(AttnPositionDiff {
+                        key_pos: k,
+                        token_id: prompt_ids[k],
+                        token: decoded_tokens[k].clone(),
+                        ref_weight: rw,
+                        candidate_weight: cw,
+                        delta,
+                    });
+                }
+
+                let mut top_shifts = entries.clone();
+                top_shifts.sort_by(|a, b| {
+                    b.delta
+                        .abs()
+                        .total_cmp(&a.delta.abs())
+                        .then_with(|| a.key_pos.cmp(&b.key_pos))
+                });
+                top_shifts.truncate(top_k);
+
+                let mut top_ref = entries.clone();
+                top_ref.sort_by(|a, b| {
+                    b.ref_weight
+                        .total_cmp(&a.ref_weight)
+                        .then_with(|| a.key_pos.cmp(&b.key_pos))
+                });
+                top_ref.truncate(top_k);
+
+                let mut top_candidate = entries;
+                top_candidate.sort_by(|a, b| {
+                    b.candidate_weight
+                        .total_cmp(&a.candidate_weight)
+                        .then_with(|| a.key_pos.cmp(&b.key_pos))
+                });
+                top_candidate.truncate(top_k);
+
+                let span_masses: Vec<AttnSpanMass> = spans
+                    .iter()
+                    .map(|sp| {
+                        let rm: f64 = r_slice[sp.start..sp.end].iter().map(|&w| w as f64).sum();
+                        let cm: f64 = c_prompt[sp.start..sp.end].iter().map(|&w| w as f64).sum();
+                        AttnSpanMass {
+                            name: sp.name.clone(),
+                            start: sp.start,
+                            end: sp.end,
+                            ref_mass: rm as f32,
+                            candidate_mass: cm as f32,
+                            delta_mass: (cm - rm) as f32,
+                        }
+                    })
+                    .collect();
+
+                head_reports.push(DiffAttnHeadReport {
+                    layer,
+                    head: h,
+                    query_pos: resolved_qpos,
+                    l1_shift,
+                    tv_distance: 0.5 * l1_shift,
+                    soft_prompt_mass,
+                    span_masses,
+                    top_shifts,
+                    top_ref,
+                    top_candidate,
                 });
             }
 
-            let mut top_shifts = entries.clone();
-            top_shifts.sort_by(|a, b| {
-                b.delta
-                    .abs()
-                    .total_cmp(&a.delta.abs())
-                    .then_with(|| a.key_pos.cmp(&b.key_pos))
-            });
-            top_shifts.truncate(top_k);
+            let query_token_id = prompt_ids[resolved_qpos];
+            let query_token = decoded_tokens[resolved_qpos].clone();
 
-            let mut top_ref = entries.clone();
-            top_ref.sort_by(|a, b| {
-                b.ref_weight
-                    .total_cmp(&a.ref_weight)
-                    .then_with(|| a.key_pos.cmp(&b.key_pos))
-            });
-            top_ref.truncate(top_k);
-
-            let mut top_candidate = entries;
-            top_candidate.sort_by(|a, b| {
-                b.candidate_weight
-                    .total_cmp(&a.candidate_weight)
-                    .then_with(|| a.key_pos.cmp(&b.key_pos))
-            });
-            top_candidate.truncate(top_k);
-
-            head_reports.push(DiffAttnHeadReport {
+            Ok(DiffAttnReport {
+                prompt_ids,
                 layer,
-                head: h,
                 query_pos: resolved_qpos,
-                l1_shift,
-                tv_distance: 0.5 * l1_shift,
-                soft_prompt_mass,
-                top_shifts,
-                top_ref,
-                top_candidate,
-            });
-        }
-
-        let query_token_id = prompt_ids[resolved_qpos];
-        let query_token = decoded_tokens[resolved_qpos].clone();
-
-        Ok(DiffAttnReport {
-            prompt_ids,
-            layer,
-            query_pos: resolved_qpos,
-            query_token_id,
-            query_token,
-            ref_source: ref_state.ref_source,
-            resume_layer,
-            heads: head_reports,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                query_token_id,
+                query_token,
+                ref_source: ref_state.ref_source,
+                resume_layer,
+                heads: head_reports,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            })
         })
     }
 }

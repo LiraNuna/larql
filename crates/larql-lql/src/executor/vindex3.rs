@@ -78,7 +78,9 @@ mod weights;
 pub(crate) use capture::{AppliedPatchFile, CaptureMultiRequest, CaptureRequest};
 pub use capture::{CaptureGeometry, CaptureSpec, Captured};
 pub use causal_sweep::{CausalGranularity, CausalSweepReport, CausalSweepUnit};
-pub use diff_attn::{AttnPositionDiff, DiffAttnHeadReport, DiffAttnReport};
+pub use diff_attn::{
+    AttnKeySpan, AttnPositionDiff, AttnSpanMass, DiffAttnHeadReport, DiffAttnReport,
+};
 pub use diff_opener_tree::{
     DiffOpenerTreeOptions, DiffOpenerTreeReport, OpenerFlagSummary, OpenerPathDelta,
     OpenerTreePromptReport,

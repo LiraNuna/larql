@@ -1,7 +1,7 @@
 //! JSONL probe record schema for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    BlendComponent, ConditionalDlaSpec, FrozenSpec, GreedyPromptSpec, GreedyStopToken,
+    AttnKeySpan, BlendComponent, ConditionalDlaSpec, FrozenSpec, GreedyPromptSpec, GreedyStopToken,
     OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
 };
 use serde::Deserialize;
@@ -313,6 +313,36 @@ pub(super) struct ProbeRecord {
     pub(super) dla_if: Option<Value>,
     #[serde(default)]
     pub(super) assert_frozen: Option<Value>,
+    #[serde(default)]
+    pub(super) spans: Option<Vec<Value>>,
+}
+
+pub(super) fn parse_attn_spans(val: Option<&[Value]>) -> Result<Vec<AttnKeySpan>, String> {
+    let Some(items) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("`spans[{i}]` must be an object with `name`, `start`, `end`"))?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("`spans[{i}]` missing string `name`"))?
+            .to_string();
+        let start = obj
+            .get("start")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("`spans[{i}]` missing integer `start`"))?
+            as usize;
+        let end =
+            obj.get("end")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("`spans[{i}]` missing integer `end`"))? as usize;
+        out.push(AttnKeySpan { name, start, end });
+    }
+    Ok(out)
 }
 
 pub(super) fn parse_frozen_spec(raw: &Value) -> Result<FrozenSpec, String> {

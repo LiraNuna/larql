@@ -690,3 +690,52 @@ fn prompts_jsonl_overlay_safetensors_attaches_inline_assert_frozen_telemetry() {
         serde_json::json!("ffn")
     );
 }
+
+#[test]
+fn prompts_jsonl_diff_attn_reports_named_span_masses() {
+    let (dir, vindex) = build_fixture();
+    let jsonl = dir.path().join("attn_spans.jsonl");
+    let lines = [serde_json::json!({
+        "id": "attn_cwd",
+        "op": "diff_attn",
+        "prompt": "alpha beta gamma alpha",
+        "layer": 1,
+        "heads": [0],
+        "position": -1,
+        "top_k": 3,
+        "spans": [
+            {"name": "cwd", "start": 0, "end": 2},
+            {"name": "tail", "start": 2, "end": 4}
+        ]
+    })
+    .to_string()];
+    std::fs::write(&jsonl, lines.join("\n")).unwrap();
+    let setup = format!(
+        r#"USE "{}";"#,
+        vindex.display().to_string().replace('\\', "\\\\")
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args(["lql", "--prompts-jsonl", jsonl.to_str().unwrap(), &setup])
+        .output()
+        .expect("runs larql --prompts-jsonl diff_attn with spans");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], serde_json::json!(true));
+    let spans = doc["probes"][0]["data"]["heads"][0]["span_masses"]
+        .as_array()
+        .expect("span_masses array");
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0]["name"], serde_json::json!("cwd"));
+    let sum = spans[0]["ref_mass"].as_f64().unwrap() + spans[1]["ref_mass"].as_f64().unwrap();
+    assert!(
+        (sum - 1.0).abs() < 1e-4,
+        "expected partition mass ~1.0, got {sum}"
+    );
+}

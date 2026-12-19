@@ -23,7 +23,8 @@ use super::lql_batch_parse::{
 };
 use super::lql_batch_plan::{execute_planned_items, parse_jsonl_items};
 use super::lql_batch_record::{
-    parse_conditional_dla, parse_frozen_spec, parse_greedy_prompts_and_stops, ProbeRecord,
+    parse_attn_spans, parse_conditional_dla, parse_frozen_spec, parse_greedy_prompts_and_stops,
+    ProbeRecord,
 };
 
 pub fn run_prompts_jsonl(
@@ -395,8 +396,16 @@ pub(super) fn exec_probe(
                 .top_k
                 .or_else(|| rec.top.map(|t| t as usize))
                 .unwrap_or(12);
+            let spans = parse_attn_spans(rec.spans.as_deref())?;
             let report = session
-                .diff_attn(prompt, layer, heads_vec.as_deref(), rec.position, top_k)
+                .diff_attn_with_spans(
+                    prompt,
+                    layer,
+                    heads_vec.as_deref(),
+                    rec.position,
+                    top_k,
+                    &spans,
+                )
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }
