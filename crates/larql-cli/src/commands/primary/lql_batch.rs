@@ -256,6 +256,20 @@ pub(super) fn exec_probe(
             let cleared = session.clear_ref_overlay().map_err(|e| e.to_string())?;
             Ok(json!({ "cleared": cleared }))
         }
+        "set_resume_overlay" => {
+            let path = rec
+                .path
+                .as_deref()
+                .ok_or_else(|| "`set_resume_overlay` requires `path`".to_string())?;
+            let summary = session
+                .set_resume_overlay(path)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&summary).map_err(|e| e.to_string())
+        }
+        "clear_resume_overlay" => {
+            let cleared = session.clear_resume_overlay().map_err(|e| e.to_string())?;
+            Ok(json!({ "cleared": cleared }))
+        }
         "causal_sweep" => {
             let prompt = rec
                 .prompt

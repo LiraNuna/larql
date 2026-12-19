@@ -143,6 +143,18 @@ impl Session {
                 &ref_state,
             )
         };
+        let cand_dirty_layer = if soft_prompt.is_some() {
+            None
+        } else {
+            super::ref_overlay::best_cand_resume_dirty_layer(
+                runtime,
+                prepared_cache,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            )
+        };
         with_sim_bf16_residual(self.sim_bf16, || {
             diff_seq_kl_with_resolved(
                 runtime,
@@ -154,6 +166,7 @@ impl Session {
                 cand_key.as_ref(),
                 soft_prompt.as_deref(),
                 dirty_layer,
+                cand_dirty_layer,
                 prompt,
                 start_pos,
                 end_pos,
@@ -181,6 +194,7 @@ pub(super) fn diff_seq_kl_with_resolved(
     cand_key: Option<&PreparedCacheKey>,
     soft_prompt: Option<&super::SoftPromptState>,
     dirty_layer: Option<usize>,
+    cand_dirty_layer: Option<usize>,
     prompt: &str,
     start_pos: Option<isize>,
     end_pos: Option<isize>,
@@ -247,7 +261,12 @@ pub(super) fn diff_seq_kl_with_resolved(
     let cached_ckpt = dirty_layer.and_then(|rl| {
         prepared_cache.get_prefix_layer_at_most(plan, Some(&ref_state.key), None, &prompt_ids, rl)
     });
-    let (ref_normed_opt, cand_resume_buf) =
+    let deeper_cand_ckpt = cand_dirty_layer
+        .filter(|&cd| dirty_layer.is_none_or(|rd| cd > rd))
+        .and_then(|cd| {
+            prepared_cache.get_prefix_layer_at_most(plan, cand_key, None, &prompt_ids, cd)
+        });
+    let (ref_normed_opt, ref_cand_resume_buf) =
         if ref_cached {
             (
                 disk_ref_normed,
@@ -299,17 +318,21 @@ pub(super) fn diff_seq_kl_with_resolved(
             (Some(normed), cand_res)
         };
 
-    let resume_layer = cand_resume_buf.as_ref().map(|(l, _)| *l);
-    // When `ref_cached` skipped Reference forward before a `dirty_layer` checkpoint existed,
-    // Candidate's `0..dirty_layer` prefix is bit-identical to Reference — persist it for free!
-    let cand_want_rl = if ref_cached {
-        dirty_layer.filter(|&rl| resume_layer.is_none_or(|cl| cl < rl))
-    } else {
-        None
+    let cand_resume_buf = match (deeper_cand_ckpt, ref_cand_resume_buf) {
+        (Some((dl, dckpt)), Some((rl, _))) if dl > rl => Some((dl, dckpt.rows.clone())),
+        (Some((dl, dckpt)), None) => Some((dl, dckpt.rows.clone())),
+        (_, r) => r,
     };
-    let cand_want_fp = cand_want_rl.and_then(|rl| {
-        super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, rl)
-    });
+    let resume_layer = cand_resume_buf.as_ref().map(|(l, _)| *l);
+    let cand_target_dirty = cand_dirty_layer.or(dirty_layer);
+    let cand_want_rl =
+        if ref_cached || cand_dirty_layer.is_some_and(|cd| dirty_layer.is_none_or(|rd| cd > rd)) {
+            cand_target_dirty.filter(|&rl| resume_layer.is_none_or(|cl| cl < rl))
+        } else {
+            None
+        };
+    let cand_want_fp = cand_want_rl
+        .and_then(|rl| super::disk_cache::prefix_state_fingerprint(plan, cand_key, None, rl));
     let cand_warm = cand_want_fp.as_deref().map(|fp| (prepared_cache, fp));
     let cand_prefix = if use_prefix_cache && cand_want_rl.is_none() && cand_resume_buf.is_none() {
         cand_key.map(|k| (prepared_cache, k, s_pos))

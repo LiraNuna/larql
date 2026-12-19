@@ -103,6 +103,7 @@ pub(crate) struct PreparedCache {
     pub(super) overlay_bank: Mutex<OverlayBankMap>,
     overlay_snapshots: Mutex<OverlaySnapshotMap>,
     pub(super) ref_overlay: Mutex<Option<Arc<super::ref_overlay::RefOverlaySlot>>>,
+    pub(super) resume_overlay: Mutex<Option<Arc<super::ref_overlay::ResumeParentSlot>>>,
     disk_cache: Mutex<Option<super::disk_cache::DiskBaseCache>>,
     prefix: super::prefix_cache::PrefixStateCache,
 }
@@ -401,6 +402,19 @@ impl PreparedCache {
             }
             if let Some(hit) = self.get_state_layer_at_most(&pfp, prompt_ids, max_layer) {
                 return Some(hit);
+            }
+        }
+        // Fallback: if `weight_key` shares an earlier untouched Base prefix `0..base_dirty`
+        // (`base_dirty < max_layer`, e.g. Stage-3 checkpoint sharing L0..L11 with Base and
+        // L12..L15 with a resume parent), resume from Base@L12 so the run can upgrade L12->L16.
+        if soft_prompt.is_none() {
+            if let Some(base_dirty) =
+                super::ref_overlay::first_dirty_layer_vs_base(plan, weight_key)
+                    .filter(|&bl| bl > 0 && bl < max_layer)
+            {
+                if let Some(hit) = self.get_state_layer_at_most("", prompt_ids, base_dirty) {
+                    return Some(hit);
+                }
             }
         }
         let full_fp = super::disk_cache::state_fingerprint(weight_key, soft_prompt)?;

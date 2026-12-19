@@ -514,3 +514,108 @@ fn corrupt_mismatched_seq_len_layer_cache_degrades_to_miss_without_panicking() {
         .unwrap();
     assert_eq!(r2.logit_diff.to_bits(), cold.logit_diff.to_bits());
 }
+
+#[test]
+fn resume_overlay_skips_parent_layers_while_comparing_against_raw_base_bit_for_bit() {
+    let (dir, container) = build_4layer_hybrid_fixture();
+    let base_cache = dir.path().join("base_cache");
+    let ref_cache = dir.path().join("ref_cache");
+    let prompt = "[1] [2] [3] [4] [5] [6]";
+
+    // Parent overlay modifies L2; child A and child B keep L2 IDENTICAL to parent and modify L3.
+    let ov_parent = write_w2_overlay(dir.path(), "ov_parent_l2", 2, 3001);
+    let write_l2_l3 = |name: &str, seed_l3: u64| -> std::path::PathBuf {
+        let out = dir.path().join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut shard = ShardBuilder::new();
+        push_bf16(
+            &mut shard,
+            "model.layers.2.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            &lcg_values(HIDDEN * INTERMEDIATE, 3001),
+        );
+        push_bf16(
+            &mut shard,
+            "model.layers.3.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            &lcg_values(HIDDEN * INTERMEDIATE, seed_l3),
+        );
+        shard.write(&out);
+        out
+    };
+    let ov_child_a = write_l2_l3("ov_child_a", 4001);
+    let ov_child_b = write_l2_l3("ov_child_b", 4002);
+
+    // Cold exact reference: child_b compared directly against RAW_BASE.
+    let cold_ld = open_session(&container, None, Some(&ov_child_b))
+        .diff_logit_diff(prompt, 5u32, 12u32)
+        .unwrap();
+    let cold_kl = open_session(&container, None, Some(&ov_child_b))
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            larql_lql::operations::SeqKlTeacher::Reference,
+            2,
+            2,
+            2,
+            false,
+        )
+        .unwrap();
+
+    // Session 1: mount ov_parent via lightweight set_resume_overlay (zero Q8 lowering) + child A.
+    // Compares against RAW_BASE (ref_source == None), warms Base@L2 + upgrades to Parent@L3!
+    let mut s1 = open_session(&container, Some(&base_cache), Some(&ov_child_a));
+    s1.set_ref_cache_dir(Some(ref_cache.clone()));
+    s1.set_resume_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let r_a = s1.diff_logit_diff(prompt, 5u32, 12u32).unwrap();
+    assert!(r_a.ref_source.is_none(), "must compare against RAW_BASE");
+    let _ = s1
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            larql_lql::operations::SeqKlTeacher::Reference,
+            2,
+            2,
+            2,
+            false,
+        )
+        .unwrap();
+
+    // Session 2 (fresh RAM, warm --base-cache + --ref-cache): child B immediately resumes at L3
+    // in BOTH diff_logit_diff and diff_seq_kl while comparing bit-for-bit against RAW_BASE!
+    let mut s2 = open_session(&container, Some(&base_cache), Some(&ov_child_b));
+    s2.set_ref_cache_dir(Some(ref_cache));
+    s2.set_resume_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let r_b = s2.diff_logit_diff(prompt, 5u32, 12u32).unwrap();
+    assert!(r_b.ref_source.is_none(), "must still compare vs RAW_BASE");
+    assert_eq!(r_b.resume_layer, Some(3), "must resume at parent L3!");
+    assert_eq!(
+        r_b.base_logit_diff.to_bits(),
+        cold_ld.base_logit_diff.to_bits()
+    );
+    assert_eq!(
+        r_b.candidate_logit_diff.to_bits(),
+        cold_ld.candidate_logit_diff.to_bits()
+    );
+
+    let kl_b = s2
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            larql_lql::operations::SeqKlTeacher::Reference,
+            2,
+            2,
+            2,
+            false,
+        )
+        .unwrap();
+    assert!(kl_b.ref_source.is_none());
+    assert_eq!(kl_b.resume_layer, Some(3), "diff_seq_kl must resume at L3!");
+    assert_eq!(kl_b.mean_kl.to_bits(), cold_kl.mean_kl.to_bits());
+    assert!(s2.clear_resume_overlay().unwrap());
+}

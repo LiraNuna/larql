@@ -25,7 +25,10 @@ pub(super) use super::logit_diff_eval::{
     forward_final_hidden_resumed_upgrading_with_tap, plan_contrastive_targets, ContrastivePlan,
     EvaluatedPair,
 };
-use super::ref_overlay::{best_plain_dirty_layer, first_dirty_layer_between, resolve_diff_ref};
+use super::ref_overlay::{
+    best_cand_resume_dirty_layer, best_plain_dirty_layer, first_dirty_layer_between,
+    resolve_diff_ref,
+};
 use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::ast::{ConditionalDlaSpec, DlaTarget};
 use crate::error::LqlError;
@@ -440,11 +443,31 @@ impl Session {
                     )
                 })
                 .flatten();
+            let cand_dirty_layer = (!candidate_has_soft_prompt)
+                .then(|| {
+                    best_cand_resume_dirty_layer(
+                        runtime,
+                        prepared_cache,
+                        &cand_ops,
+                        cand_overrides.as_ref(),
+                        cand_key.as_ref(),
+                        &ref_state,
+                    )
+                })
+                .flatten();
 
             let dirty_pfp = dirty_layer.and_then(|l| {
                 super::disk_cache::prefix_state_fingerprint(
                     runtime.plan(),
                     Some(&ref_state.key),
+                    None,
+                    l,
+                )
+            });
+            let cand_dirty_pfp = cand_dirty_layer.and_then(|l| {
+                super::disk_cache::prefix_state_fingerprint(
+                    runtime.plan(),
+                    cand_key.as_ref(),
                     None,
                     l,
                 )
@@ -530,17 +553,19 @@ impl Session {
                     cached
                 } else {
                     let (h, tap, attn_row) = if let Some((rl, ckpt)) =
-                        dirty_layer.and_then(|max_l| {
+                        cand_dirty_layer.and_then(|max_l| {
                             prepared_cache.get_prefix_layer_at_most(
                                 runtime.plan(),
-                                Some(&ref_state.key),
+                                cand_key.as_ref(),
                                 None,
                                 &prompt_ids,
                                 max_l,
                             )
                         }) {
                         resume_layer = Some(rl);
-                        let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
+                        let upgrade = cand_dirty_layer
+                            .filter(|&dl| dl > rl)
+                            .zip(cand_dirty_pfp.as_deref());
                         forward_final_hidden_resumed_upgrading_with_tap(
                             runtime,
                             &cand_ops,
@@ -561,7 +586,7 @@ impl Session {
                             cand_key.as_ref(),
                             soft_prompt.as_deref(),
                             &prompt_ids,
-                            dirty_layer.zip(dirty_pfp.as_deref()),
+                            cand_dirty_layer.zip(cand_dirty_pfp.as_deref()),
                             ephemeral_tap,
                             attn_tap_layer,
                         )?

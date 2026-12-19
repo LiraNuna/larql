@@ -230,6 +230,25 @@ impl super::PreparedCache {
         self.ref_overlay.lock().ok().and_then(|g| g.clone())
     }
 
+    pub(crate) fn set_resume_overlay(&self, slot: super::ref_overlay::ResumeParentSlot) {
+        if let Ok(mut g) = self.resume_overlay.lock() {
+            *g = Some(std::sync::Arc::new(slot));
+        }
+    }
+
+    pub(crate) fn clear_resume_overlay(&self) -> bool {
+        self.resume_overlay
+            .lock()
+            .map(|mut g| g.take().is_some())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn resume_overlay(
+        &self,
+    ) -> Option<std::sync::Arc<super::ref_overlay::ResumeParentSlot>> {
+        self.resume_overlay.lock().ok().and_then(|g| g.clone())
+    }
+
     pub(crate) fn get_state_attn_row(
         &self,
         state_fp: &str,

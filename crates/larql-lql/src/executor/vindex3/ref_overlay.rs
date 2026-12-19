@@ -29,6 +29,16 @@ pub(crate) struct RefOverlaySlot {
     pub overlay: Arc<ExternalWeightOverlay>,
 }
 
+/// Lightweight frozen-prefix resume ancestor (`set_resume_overlay`): stores ONLY the parent
+/// checkpoint's modified tensor SHA-256 digests (zero Q8 `PreparedOperands` lowering!), allowing
+/// child checkpoints (e.g. Stage-3 Late-27 or L23 surgery) to resume at `L16` / `L23` via
+/// `--ref-cache` while still comparing against untouched `RAW_BASE` (or any mounted `Ref`).
+pub(crate) struct ResumeParentSlot {
+    #[allow(dead_code)]
+    pub source: String,
+    pub key: PreparedCacheKey,
+}
+
 /// Resolved reference side for a `diff_*` call (either the mounted `Ref` overlay or untouched Base).
 pub(crate) struct DiffRefState {
     pub ops: Arc<PreparedOperands>,
@@ -111,6 +121,63 @@ impl Session {
         Ok(prepared_cache.clear_ref_overlay())
     }
 
+    /// Mount a lightweight frozen-prefix resume ancestor (`--resume-ref` parent checkpoint) without
+    /// altering `diff_*` comparison baselines or lowering parent `PreparedOperands`. Subsequent
+    /// checkpoints whose `0..L` weights match this parent automatically resume/upgrade at `L` via
+    /// `--ref-cache` while still reporting exact `Cand vs Base` (or `Cand vs Ref`) deltas.
+    pub fn set_resume_overlay(
+        &mut self,
+        parent_path: &str,
+    ) -> Result<ExternalOverlaySummary, LqlError> {
+        let Backend::Vindex3 {
+            path,
+            runtime,
+            prepared_cache,
+            ..
+        } = &self.backend
+        else {
+            return Err(LqlError::Execution(
+                "set_resume_overlay requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let src_path = Path::new(parent_path);
+        let canon_key = std::fs::canonicalize(src_path)
+            .unwrap_or_else(|_| src_path.to_path_buf())
+            .display()
+            .to_string();
+        let arc_ov = if let Some(hit) = prepared_cache.get_banked_overlay(&canon_key) {
+            hit
+        } else {
+            let ov = load_safetensors_overlay(path, runtime.plan(), src_path)
+                .map_err(|e| LqlError::exec("set_resume_overlay failed", e))?;
+            let arc = Arc::new(ov);
+            prepared_cache.put_banked_overlay(canon_key, Arc::clone(&arc));
+            arc
+        };
+        let summary = arc_ov.summary();
+        let patched_tensors: Vec<(String, String)> = arc_ov
+            .tensors()
+            .iter()
+            .map(|t| (t.tensor.clone(), t.sha256.clone()))
+            .collect();
+        let key = PreparedCacheKey::from_patched(patched_tensors);
+        prepared_cache.set_resume_overlay(ResumeParentSlot {
+            source: parent_path.to_string(),
+            key,
+        });
+        Ok(summary)
+    }
+
+    /// Clear any active lightweight frozen-prefix resume ancestor.
+    pub fn clear_resume_overlay(&mut self) -> Result<bool, LqlError> {
+        let Backend::Vindex3 { prepared_cache, .. } = &self.backend else {
+            return Err(LqlError::Execution(
+                "clear_resume_overlay requires a bound VINDEX3 container".into(),
+            ));
+        };
+        Ok(prepared_cache.clear_resume_overlay())
+    }
+
     /// Instantly restore the active candidate overlay back to the mounted `set_ref_overlay` in RAM
     /// (`< 1 ms`, zero disk I/O, reusing `Ref`'s already-lowered `PreparedOperands`!).
     pub fn restore_ref_overlay(&mut self) -> Result<ExternalOverlaySummary, LqlError> {
@@ -137,7 +204,10 @@ impl Session {
 
     /// Save the active candidate overlay (or untouched Base) under a named in-RAM snapshot for
     /// instant [`Session::restore_overlay`] resets during hyperparameter sweeps.
-    pub fn snapshot_overlay(&mut self, name: &str) -> Result<Option<ExternalOverlaySummary>, LqlError> {
+    pub fn snapshot_overlay(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<ExternalOverlaySummary>, LqlError> {
         let Backend::Vindex3 {
             overlay,
             prepared_cache,
@@ -242,48 +312,81 @@ pub(crate) fn first_dirty_layer_vs_base(
     lowest_layer_touching(plan, &diff_tensors).filter(|&l| l > 0)
 }
 
+/// Lowest layer where `cand_key` differs from `parent_key` (`0..L` provably SHA-256 identical).
+pub(crate) fn first_dirty_layer_vs_key(
+    plan: &ComponentOpPlan,
+    cand_key: Option<&PreparedCacheKey>,
+    parent_key: &PreparedCacheKey,
+) -> Option<usize> {
+    if !plan.residual_topology.is_single_stream() {
+        return None;
+    }
+    let ckey = cand_key?;
+    let ref_map: BTreeMap<&str, &str> = parent_key
+        .patched_tensors()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    let cand_map: BTreeMap<&str, &str> = ckey
+        .patched_tensors()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    let mut diff_tensors: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (&name, &sha) in &cand_map {
+        if ref_map.get(name).copied() != Some(sha) {
+            diff_tensors.insert(name);
+        }
+    }
+    for (&name, &sha) in &ref_map {
+        if cand_map.get(name).copied() != Some(sha) {
+            diff_tensors.insert(name);
+        }
+    }
+    if diff_tensors.is_empty() {
+        return Some(plan.layers.len()).filter(|&l| l > 0);
+    }
+    lowest_layer_touching(plan, &diff_tensors).filter(|&l| l > 0)
+}
+
 /// Best frozen-prefix dirty layer for plain (`LOGIT DIFF` / `DLA`) execution: compares `cand_key`
-/// against untouched Base AND (if mounted) the active `ref_overlay`, returning the deeper match so
-/// Stage-1/2/3/L23 checkpoints automatically resume from the highest bit-identical layer boundary.
+/// against untouched Base, active `ref_overlay`, AND active `resume_overlay`, returning the
+/// deepest bit-identical layer boundary.
 pub(crate) fn best_plain_dirty_layer(
     plan: &ComponentOpPlan,
     prepared_cache: &PreparedCache,
     cand_key: Option<&PreparedCacheKey>,
 ) -> Option<usize> {
     let base_dirty = first_dirty_layer_vs_base(plan, cand_key);
-    let ref_dirty = prepared_cache.ref_overlay().and_then(|slot| {
-        if !plan.residual_topology.is_single_stream() {
-            return None;
-        }
-        let ckey = cand_key?;
-        let ref_map: BTreeMap<&str, &str> = slot
-            .key
-            .patched_tensors()
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.as_str()))
-            .collect();
-        let cand_map: BTreeMap<&str, &str> = ckey
-            .patched_tensors()
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.as_str()))
-            .collect();
-        let mut diff_tensors: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-        for (&name, &sha) in &cand_map {
-            if ref_map.get(name).copied() != Some(sha) {
-                diff_tensors.insert(name);
-            }
-        }
-        for (&name, &sha) in &ref_map {
-            if cand_map.get(name).copied() != Some(sha) {
-                diff_tensors.insert(name);
-            }
-        }
-        if diff_tensors.is_empty() {
-            return Some(plan.layers.len()).filter(|&l| l > 0);
-        }
-        lowest_layer_touching(plan, &diff_tensors).filter(|&l| l > 0)
-    });
-    match (base_dirty, ref_dirty) {
+    let ref_dirty = prepared_cache
+        .ref_overlay()
+        .and_then(|slot| first_dirty_layer_vs_key(plan, cand_key, &slot.key));
+    let res_dirty = prepared_cache
+        .resume_overlay()
+        .and_then(|slot| first_dirty_layer_vs_key(plan, cand_key, &slot.key));
+    [base_dirty, ref_dirty, res_dirty]
+        .into_iter()
+        .flatten()
+        .max()
+}
+
+/// Best frozen-prefix resume layer for the Candidate side of `diff_*` ops: takes the maximum of
+/// `first_dirty_layer_between(cand, ref)` and (when mounted) `first_dirty_layer_vs_key(cand, resume_overlay)`
+/// so Stage-3 / L23 sweeps can resume at `L16` / `L23` while still comparing against `RAW_BASE`.
+pub(crate) fn best_cand_resume_dirty_layer(
+    runtime: &V3Runtime,
+    prepared_cache: &PreparedCache,
+    cand_ops: &PreparedOperands,
+    cand_overrides: Option<&OperandOverrides>,
+    cand_key: Option<&PreparedCacheKey>,
+    ref_state: &DiffRefState,
+) -> Option<usize> {
+    let ref_dirty =
+        first_dirty_layer_between(runtime, cand_ops, cand_overrides, cand_key, ref_state);
+    let res_dirty = prepared_cache
+        .resume_overlay()
+        .and_then(|slot| first_dirty_layer_vs_key(runtime.plan(), cand_key, &slot.key));
+    match (ref_dirty, res_dirty) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
     }
@@ -446,10 +549,14 @@ pub(crate) fn tensor_layer_map(plan: &ComponentOpPlan) -> BTreeMap<String, usize
     }
     let exit_l = plan.layers.len();
     if let Some(n) = &plan.final_norm {
-        tensor_layer.entry(n.weight.tensor.clone()).or_insert(exit_l);
+        tensor_layer
+            .entry(n.weight.tensor.clone())
+            .or_insert(exit_l);
     }
     if let Some(o) = &plan.output {
-        tensor_layer.entry(o.projection.tensor.clone()).or_insert(exit_l);
+        tensor_layer
+            .entry(o.projection.tensor.clone())
+            .or_insert(exit_l);
     }
     if let Some(emb) = &plan.embedding {
         tensor_layer.insert(emb.table.tensor.clone(), 0);

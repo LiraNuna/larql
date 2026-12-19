@@ -8,7 +8,9 @@ use serde::Serialize;
 
 use super::diff_seq_kl::{diff_seq_kl_with_resolved, DiffSeqKlReport, SeqKlTeacher};
 use super::prepared_operands_for_session;
-use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
+use super::ref_overlay::{
+    best_cand_resume_dirty_layer, first_dirty_layer_between, resolve_diff_ref,
+};
 use crate::error::LqlError;
 use crate::executor::Session;
 
@@ -106,6 +108,18 @@ impl Session {
                 &ref_state,
             )
         };
+        let cand_dirty_layer = if soft_prompt.is_some() {
+            None
+        } else {
+            best_cand_resume_dirty_layer(
+                runtime,
+                prepared_cache,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            )
+        };
 
         let sim_bf16 = self.sim_bf16;
         let run_one = |it: &SeqKlBatchItem| -> Result<DiffSeqKlReport, LqlError> {
@@ -120,6 +134,7 @@ impl Session {
                     cand_key.as_ref(),
                     soft_prompt.as_deref(),
                     dirty_layer,
+                    cand_dirty_layer,
                     &it.prompt,
                     it.start_pos,
                     it.end_pos,
