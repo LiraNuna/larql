@@ -3,7 +3,48 @@
 
 use serde::Serialize;
 
-use super::diff_seq_kl::{CompetingToken, SeqKlBucket, SeqKlPosition, SeqKlTeacher};
+use super::diff_seq_kl::{SeqKlPosition, SeqKlTeacher};
+use crate::error::LqlError;
+
+/// One competing vocabulary token at a high-divergence position.
+#[derive(Debug, Clone, Serialize)]
+pub struct CompetingToken {
+    pub token_id: u32,
+    pub token: String,
+    pub teacher_prob: f32,
+    pub student_prob: f32,
+    pub logit_diff: f32,
+}
+
+/// Segment-level divergence summary across a contiguous span of sequence positions.
+#[derive(Debug, Clone, Serialize)]
+pub struct SeqKlBucket {
+    pub bucket: usize,
+    pub start_pos: usize,
+    pub end_pos: usize,
+    pub count: usize,
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    pub mean_jsd: f64,
+}
+
+/// Compact, human-readable top-K token shift entry (`ref_top1_str -> cand_top1_str`).
+#[derive(Debug, Clone, Serialize)]
+pub struct TopTokenDiff {
+    pub pos: usize,
+    pub token_str: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_token_str: Option<String>,
+    pub kl: f64,
+    pub ref_top1_str: String,
+    pub ref_top1_prob: f32,
+    pub cand_top1_str: String,
+    pub cand_top1_prob: f32,
+    pub ref_margin: f32,
+    pub cand_margin: f32,
+    pub margin_erosion: f32,
+    pub transition: String,
+}
 
 /// Default logit margin below which a Reference top-1 prediction is considered borderline
 /// (butterfly-chaos sensitive to `bf16` ULP nudges).
@@ -242,4 +283,23 @@ pub(super) fn decode_competing(
             logit_diff: ld,
         })
         .collect()
+}
+
+pub(super) fn resolve_bound(
+    raw: isize,
+    seq_len: usize,
+    allow_end: bool,
+) -> Result<usize, LqlError> {
+    let resolved = if raw < 0 { seq_len as isize + raw } else { raw };
+    let max_val = if allow_end {
+        seq_len
+    } else {
+        seq_len.saturating_sub(1)
+    };
+    if resolved < 0 || (resolved as usize) > max_val {
+        return Err(LqlError::Execution(format!(
+            "diff_seq_kl: bound {raw} out of range for prompt length {seq_len}"
+        )));
+    }
+    Ok(resolved as usize)
 }

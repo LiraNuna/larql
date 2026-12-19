@@ -3,11 +3,12 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use serde::Serialize;
 
 use super::diff_seq_kl::{diff_seq_kl_with_resolved, DiffSeqKlReport, SeqKlTeacher};
-use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
 use super::prepared_operands_for_session;
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
 use crate::error::LqlError;
 use crate::executor::Session;
 
@@ -106,30 +107,36 @@ impl Session {
             )
         };
 
+        let sim_bf16 = self.sim_bf16;
         let run_one = |it: &SeqKlBatchItem| -> Result<DiffSeqKlReport, LqlError> {
-            diff_seq_kl_with_resolved(
-                runtime,
-                tokenizer,
-                bos_token,
-                prepared_cache,
-                &ref_state,
-                &cand_ops,
-                cand_key.as_ref(),
-                soft_prompt.as_deref(),
-                dirty_layer,
-                &it.prompt,
-                it.start_pos,
-                it.end_pos,
-                opts.teacher_side,
-                opts.top_k,
-                opts.top_tokens,
-                opts.buckets,
-                opts.include_per_token,
-            )
+            with_sim_bf16_residual(sim_bf16, || {
+                diff_seq_kl_with_resolved(
+                    runtime,
+                    tokenizer,
+                    bos_token,
+                    prepared_cache,
+                    &ref_state,
+                    &cand_ops,
+                    cand_key.as_ref(),
+                    soft_prompt.as_deref(),
+                    dirty_layer,
+                    &it.prompt,
+                    it.start_pos,
+                    it.end_pos,
+                    opts.teacher_side,
+                    opts.top_k,
+                    opts.top_tokens,
+                    opts.buckets,
+                    opts.include_per_token,
+                )
+            })
         };
 
         let reports: Vec<DiffSeqKlReport> = if workers == 1 {
-            opts.items.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
+            opts.items
+                .iter()
+                .map(run_one)
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let next_idx = AtomicUsize::new(0);
             let slots: Vec<std::sync::Mutex<Option<Result<DiffSeqKlReport, LqlError>>>> =
@@ -151,10 +158,9 @@ impl Session {
             });
             let mut out = Vec::with_capacity(n);
             for slot in slots {
-                let res = slot
-                    .into_inner()
-                    .unwrap()
-                    .ok_or_else(|| LqlError::Execution("diff_seq_kl_batch missing worker result".into()))?;
+                let res = slot.into_inner().unwrap().ok_or_else(|| {
+                    LqlError::Execution("diff_seq_kl_batch missing worker result".into())
+                })?;
                 out.push(res?);
             }
             out
