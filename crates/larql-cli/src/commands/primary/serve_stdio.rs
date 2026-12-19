@@ -68,6 +68,12 @@ pub struct ServeStdioArgs {
     /// Optional LQL setup statement(s) executed once at startup (after binding `vindex` if set).
     #[arg(long, value_name = "LQL")]
     pub setup: Option<String>,
+
+    /// Default number of parallel worker threads for independent top-level prefix-trie subtrees
+    /// during `batch` RPC calls (`1` = sequential, `2..=8` = concurrent subtrees; overridable
+    /// per-request via `params.workers` or live via `config.batch_workers`).
+    #[arg(long, default_value_t = 1)]
+    pub batch_workers: usize,
 }
 
 fn escape_lql_str(s: &str) -> String {
@@ -107,6 +113,7 @@ pub fn run(args: ServeStdioArgs) -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::env::var(lql_session::REPRESENTATION_SOURCE_ENV).ok())
         .unwrap_or_else(|| "stored".to_string());
     let mut current_sim_bf16 = args.sim_bf16;
+    let mut current_batch_workers = args.batch_workers.max(1);
 
     if let Some(ref cache_dir) = args.base_cache {
         session.set_base_cache_dir(Some(cache_dir.clone()));
@@ -188,6 +195,7 @@ pub fn run(args: ServeStdioArgs) -> Result<(), Box<dyn std::error::Error>> {
                 &mut session,
                 &mut current_rep,
                 &mut current_sim_bf16,
+                &mut current_batch_workers,
                 id,
                 method,
                 params,
@@ -219,6 +227,7 @@ fn dispatch_rpc(
     session: &mut Session,
     current_rep: &mut String,
     current_sim_bf16: &mut bool,
+    current_batch_workers: &mut usize,
     id: Value,
     method: &str,
     params: Option<&Value>,
@@ -235,6 +244,7 @@ fn dispatch_rpc(
                     "version": env!("CARGO_PKG_VERSION"),
                     "representation_source": current_rep.as_str(),
                     "sim_bf16": *current_sim_bf16,
+                    "batch_workers": *current_batch_workers,
                 }),
             ),
             false,
@@ -304,6 +314,18 @@ fn dispatch_rpc(
                     }
                 }
             };
+            let next_batch_workers = match obj.get("batch_workers") {
+                None => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n as usize),
+                    _ => {
+                        return (
+                            rpc_err(id, -32602, "`config.batch_workers` must be an integer >= 1"),
+                            false,
+                        );
+                    }
+                },
+            };
             if let Some(b) = next_sim_bf16 {
                 session.set_sim_bf16(b);
                 *current_sim_bf16 = b;
@@ -318,6 +340,9 @@ fn dispatch_rpc(
                 session.set_representation_source(src);
                 *current_rep = label;
             }
+            if let Some(w) = next_batch_workers {
+                *current_batch_workers = w;
+            }
             (
                 rpc_ok(
                     id,
@@ -325,6 +350,7 @@ fn dispatch_rpc(
                         "ok": true,
                         "representation_source": current_rep.as_str(),
                         "sim_bf16": *current_sim_bf16,
+                        "batch_workers": *current_batch_workers,
                     }),
                 ),
                 false,
@@ -390,6 +416,18 @@ fn dispatch_rpc(
             }
         }
         "batch" => {
+            let batch_workers = match params.and_then(|p| p.get("workers")) {
+                None => *current_batch_workers,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => n as usize,
+                    _ => {
+                        return (
+                            rpc_err(id, -32602, "`batch.workers` must be an integer >= 1"),
+                            false,
+                        );
+                    }
+                },
+            };
             let arr = params.and_then(|p| {
                 p.as_array()
                     .or_else(|| p.get("probes").and_then(Value::as_array))
@@ -427,8 +465,14 @@ fn dispatch_rpc(
                     }
                 }
             }
-            let (probes, errors) =
-                execute_planned_items(session, items, head_mask_out, projector_out, false, 1);
+            let (probes, errors) = execute_planned_items(
+                session,
+                items,
+                head_mask_out,
+                projector_out,
+                false,
+                batch_workers,
+            );
             (
                 rpc_ok(
                     id,

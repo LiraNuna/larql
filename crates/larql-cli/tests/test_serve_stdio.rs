@@ -167,6 +167,8 @@ fn serve_stdio_handles_rpc_batch_shorthand_config_errors_and_shutdown() {
             "stored",
             "--base-cache",
             base_cache.to_str().unwrap(),
+            "--batch-workers",
+            "2",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -198,6 +200,7 @@ fn serve_stdio_handles_rpc_batch_shorthand_config_errors_and_shutdown() {
     assert_eq!(r["id"], json!(1));
     assert_eq!(r["result"]["ok"], json!(true));
     assert_eq!(r["result"]["sim_bf16"], json!(false));
+    assert_eq!(r["result"]["batch_workers"], json!(2));
 
     // 2. Malformed JSON -> -32700 error, worker survives!
     let r = send_recv(&mut stdin, &mut stdout, "{not valid json");
@@ -256,14 +259,72 @@ fn serve_stdio_handles_rpc_batch_shorthand_config_errors_and_shutdown() {
     assert_eq!(probes[1]["data"]["executes_patched"], json!(true));
     assert_ne!(probes[1]["data"]["logit_diff"].as_f64().unwrap(), base_diff);
 
-    // 6. Toggle live config (`sim_bf16 = true`) and verify via `ping` + `lql`
+    // 5b. Parallel multi-subtree `batch` with explicit `workers: 2` matches `workers: 1` bit-for-bit!
+    let multi_probes = json!([
+        {"id": "ov2", "op": "overlay_safetensors", "path": ov_dir.to_str().unwrap()},
+        {"id": "a1", "op": "diff_logit_diff", "prompt": "w1 w2 w3 w4 w5 w6 w7", "for": "w8", "vs": "w9"},
+        {"id": "b1", "op": "diff_logit_diff", "prompt": "w12 w13 w14 w15 w16 w17", "for": "w8", "vs": "w9"},
+        {"id": "a2", "op": "diff_logit_diff", "prompt": "w1 w2 w3 w4 w5 w10 w11", "for": "w8", "vs": "w9"},
+        {"id": "clr2", "op": "overlay_clear"}
+    ]);
+    let r_ser = send_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "b_ser",
+            "method": "batch",
+            "params": {"workers": 1, "probes": multi_probes}
+        })
+        .to_string(),
+    );
+    let r_par = send_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "b_par",
+            "method": "batch",
+            "params": {"workers": 2, "probes": multi_probes}
+        })
+        .to_string(),
+    );
+    assert_eq!(r_ser["result"]["ok"], json!(true));
+    assert_eq!(r_par["result"]["ok"], json!(true));
+    for i in 1..=3 {
+        assert_eq!(
+            r_par["result"]["probes"][i]["id"],
+            r_ser["result"]["probes"][i]["id"]
+        );
+        assert_eq!(
+            r_par["result"]["probes"][i]["data"]["candidate_logit_diff"],
+            r_ser["result"]["probes"][i]["data"]["candidate_logit_diff"]
+        );
+    }
+
+    // 5c. Invalid `workers: 0` rejected with -32602 without crashing worker.
+    let r_bad_w = send_recv(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "b_badw",
+            "method": "batch",
+            "params": {"workers": 0, "probes": []}
+        })
+        .to_string(),
+    );
+    assert_eq!(r_bad_w["error"]["code"], json!(-32602));
+
+    // 6. Toggle live config (`sim_bf16 = true`, `batch_workers = 3`) and verify via `ping` + `lql`
     let r_cfg = send_recv(
         &mut stdin,
         &mut stdout,
-        &json!({"jsonrpc": "2.0", "id": 3, "method": "config", "params": {"sim_bf16": true}})
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "config", "params": {"sim_bf16": true, "batch_workers": 3}})
             .to_string(),
     );
     assert_eq!(r_cfg["result"]["sim_bf16"], json!(true));
+    assert_eq!(r_cfg["result"]["batch_workers"], json!(3));
 
     // 6b. Invalid config RPC must fail atomically without applying partial mutations!
     let r_bad_cfg = send_recv(
@@ -273,7 +334,7 @@ fn serve_stdio_handles_rpc_batch_shorthand_config_errors_and_shutdown() {
             "jsonrpc": "2.0",
             "id": 31,
             "method": "config",
-            "params": {"sim_bf16": false, "representation_source": "bogus_mode"}
+            "params": {"sim_bf16": false, "batch_workers": 0}
         })
         .to_string(),
     );
@@ -287,6 +348,11 @@ fn serve_stdio_handles_rpc_batch_shorthand_config_errors_and_shutdown() {
         r_ping_after["result"]["sim_bf16"],
         json!(true),
         "failed config RPC must not partially mutate sim_bf16"
+    );
+    assert_eq!(
+        r_ping_after["result"]["batch_workers"],
+        json!(3),
+        "failed config RPC must not partially mutate batch_workers"
     );
 
     let r_lql = send_recv(
@@ -322,5 +388,9 @@ fn serve_stdio_handles_rpc_batch_shorthand_config_errors_and_shutdown() {
     assert!(
         stderr_str.contains("[larql trie] planned 2 probes -> 1 shared LCP node(s)"),
         "expected prefix-trie log on stderr during batch RPC, got: {stderr_str}"
+    );
+    assert!(
+        stderr_str.contains("2 subtrees (workers=2)"),
+        "expected parallel 2-worker subtree log on stderr, got: {stderr_str}"
     );
 }
