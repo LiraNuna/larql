@@ -155,6 +155,7 @@ fn public_explorer_check(stmt: &Statement) -> Result<(), LqlError> {
         | LogitDiff { .. }
         | DiffLogitDiff { .. }
         | Overlay { .. }
+        | AssertFrozen { .. }
         | LoadSoftPrompt { .. }
         | ClearSoftPrompt
         | PatchUnit { .. }

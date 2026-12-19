@@ -20,7 +20,9 @@ use super::external_overlay_io::{
     read_safetensors_header, StTensorMeta,
 };
 use super::live_weights::{LiveTensor, LiveWeightView};
-use super::overlay_stats::{compute_overlay_integrity_stats, OverlayIntegrityStats};
+use super::overlay_stats::{
+    compute_overlay_integrity_stats, AttentionLayerDeltaNorms, OverlayIntegrityStats,
+};
 use super::KnowledgeOverlay;
 use crate::error::VindexError;
 use crate::format::vindex3::encode::segment::read_exact_at;
@@ -40,8 +42,18 @@ pub struct ExternalOverlaySummary {
     pub tensors: Vec<String>,
     pub delta_frobenius_norm: f64,
     pub per_layer_norms: BTreeMap<usize, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_tensor_norms: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub per_layer_attn_norms: BTreeMap<usize, AttentionLayerDeltaNorms>,
     pub max_ballast_drift: f64,
     pub ballast_rows_checked: usize,
+    #[serde(default)]
+    pub max_rel_ballast_drift: f64,
+    #[serde(default)]
+    pub rel_ballast_rows_checked: usize,
+    #[serde(default)]
+    pub total_rel_ballast_rows: usize,
     pub elapsed_ms: f64,
 }
 
@@ -77,8 +89,13 @@ impl ExternalWeightOverlay {
                 .collect(),
             delta_frobenius_norm: self.integrity.delta_frobenius_norm,
             per_layer_norms: self.integrity.per_layer_norms.clone(),
+            per_tensor_norms: self.integrity.per_tensor_norms.clone(),
+            per_layer_attn_norms: self.integrity.per_layer_attn_norms.clone(),
             max_ballast_drift: self.integrity.max_ballast_drift,
             ballast_rows_checked: self.integrity.ballast_rows_checked,
+            max_rel_ballast_drift: self.integrity.max_rel_ballast_drift,
+            rel_ballast_rows_checked: self.integrity.rel_ballast_rows_checked,
+            total_rel_ballast_rows: self.integrity.total_rel_ballast_rows,
             elapsed_ms: self.elapsed_ms,
         }
     }

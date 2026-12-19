@@ -62,6 +62,7 @@ pub fn statement(topic: StatementTopic) -> &'static StatementHelp {
         StatementTopic::VerifyLedger => &verify::VERIFY_LEDGER,
         StatementTopic::VerifyRepresentation => &verify::VERIFY_REPRESENTATION,
         StatementTopic::VerifyOperator => &verify::VERIFY_OPERATOR,
+        StatementTopic::AssertFrozen => &verify::ASSERT_FROZEN,
         StatementTopic::DiscardWeightEdits => &abandon::DISCARD_WEIGHT_EDITS,
         StatementTopic::RemovePatch => &abandon::REMOVE_PATCH,
         StatementTopic::Insert => &knowledge::INSERT,

@@ -50,6 +50,7 @@ mod journal;
 pub mod live_weights;
 pub mod overlay;
 pub mod overlay_blend;
+pub mod overlay_frozen;
 pub mod overlay_interference;
 pub mod overlay_merge;
 pub mod overlay_ops;
@@ -67,6 +68,9 @@ pub use external_overlay::{
 pub use live_weights::{ExecutionBinding, LiveTensor, LiveWeightRefusal, LiveWeightView};
 pub use overlay::KnowledgeOverlay;
 pub use overlay_blend::blend_external_overlays;
+pub use overlay_frozen::{
+    check_frozen_invariants, AssertFrozenReport, FrozenSpec, FrozenViolation,
+};
 pub use overlay_interference::{
     analyze_overlay_interference, compute_relative_weight_cosine, HeadInterference,
     LayerWeightCosine, OverlayInterferenceReport, RelativeWeightCosine, TensorInterference,
@@ -76,7 +80,7 @@ pub use overlay_merge::{
     OrthogonalGranularity,
 };
 pub use overlay_ops::{OverlayMutationResult, SliceAxis, TensorSliceEdit};
-pub use overlay_stats::OverlayIntegrityStats;
+pub use overlay_stats::{AttentionLayerDeltaNorms, OverlayIntegrityStats};
 pub use postings::{FeatureAddress, PostingIndex, PostingLookup};
 pub use reconcile::{
     DenseFfnAttribution, DenseFfnLayerView, FeatureContribution, ReconstructionProof,

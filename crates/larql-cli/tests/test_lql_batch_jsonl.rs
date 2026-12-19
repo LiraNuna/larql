@@ -610,3 +610,83 @@ fn prompts_jsonl_conditional_dla_triggers_only_on_breach() {
         "expected dla=triggered in stderr progress, got: {stderr_str}"
     );
 }
+
+#[test]
+fn prompts_jsonl_overlay_safetensors_attaches_inline_assert_frozen_telemetry() {
+    let (dir, vindex) = build_fixture();
+    let ov_dir = dir.path().join("ov_l1");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut shard = ShardBuilder::new();
+    let bytes = larql_models::quant::half::encode_bf16(&lcg_values(HIDDEN * INTERMEDIATE, 4444));
+    shard.push_bytes(
+        "model.layers.1.feed_forward.w2.weight",
+        "BF16",
+        &[HIDDEN, INTERMEDIATE],
+        &bytes,
+    );
+    shard.write(&ov_dir);
+
+    let jsonl = dir.path().join("frozen.jsonl");
+    let lines = [
+        serde_json::json!({
+            "id": "mount_pass",
+            "op": "overlay_safetensors",
+            "path": ov_dir.to_str().unwrap(),
+            "assert_frozen": {
+                "layers": [0],
+                "embeddings": true,
+                "norms": true,
+                "ballast": true
+            }
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "check_fail",
+            "op": "assert_frozen",
+            "assert_frozen": {
+                "ffn_layers": [1]
+            }
+        })
+        .to_string(),
+    ];
+    std::fs::write(&jsonl, lines.join("\n")).unwrap();
+    let setup = format!(
+        r#"USE "{}";"#,
+        vindex.display().to_string().replace('\\', "\\\\")
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args(["lql", "--prompts-jsonl", jsonl.to_str().unwrap(), &setup])
+        .output()
+        .expect("runs larql --prompts-jsonl with assert_frozen");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], serde_json::json!(true));
+    let probes = doc["probes"].as_array().unwrap();
+    assert_eq!(probes[0]["data"]["frozen_ok"], serde_json::json!(true));
+    assert_eq!(
+        probes[0]["data"]["frozen_violations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        probes[0]["data"]["per_tensor_norms"]
+            .as_object()
+            .unwrap()
+            .len()
+            == 1
+    );
+    assert_eq!(probes[1]["data"]["ok"], serde_json::json!(false));
+    assert_eq!(
+        probes[1]["data"]["violations"][0]["category"],
+        serde_json::json!("ffn")
+    );
+}

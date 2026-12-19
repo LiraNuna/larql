@@ -1,5 +1,6 @@
 //! LQL Parser — recursive descent from token stream to AST.
 
+mod assert_frozen;
 mod capture;
 mod dla;
 mod expected;
@@ -101,6 +102,7 @@ impl Parser {
             Token::Ident(ref s) if s.eq_ignore_ascii_case("DLA") => self.parse_dla(),
             Token::Ident(ref s) if s.eq_ignore_ascii_case("LOGIT") => self.parse_logit(),
             Token::Ident(ref s) if s.eq_ignore_ascii_case("PROJECT") => self.parse_project(),
+            Token::Ident(ref s) if s.eq_ignore_ascii_case("ASSERT") => self.parse_assert(),
             Token::Ident(ref s) if s.eq_ignore_ascii_case("OVERLAY") => self.parse_overlay(),
             Token::Ident(ref s) if s.eq_ignore_ascii_case("LOAD") => self.parse_load(),
             Token::Ident(ref s) if s.eq_ignore_ascii_case("CLEAR") => self.parse_clear(),

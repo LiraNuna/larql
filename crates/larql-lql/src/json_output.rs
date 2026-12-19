@@ -271,6 +271,14 @@ fn execute_json_statement(
                     "data": summary,
                 }));
             }
+            Statement::AssertFrozen { spec } => {
+                let report = session.assert_frozen(spec)?;
+                return Ok(json!({
+                    "ok": report.ok,
+                    "statement": "ASSERT FROZEN",
+                    "data": report,
+                }));
+            }
             Statement::LoadSoftPrompt { path } => {
                 let summary = session.load_soft_prompt(path)?;
                 return Ok(json!({

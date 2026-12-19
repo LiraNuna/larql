@@ -22,6 +22,7 @@ impl Statement {
             | Statement::DiffLogitDiff { .. } => StatementTopic::Diff,
             Statement::Use { .. } => StatementTopic::Use,
             Statement::Overlay { .. } => StatementTopic::Overlay,
+            Statement::AssertFrozen { .. } => StatementTopic::AssertFrozen,
             Statement::LoadSoftPrompt { .. } => StatementTopic::LoadSoftPrompt,
             Statement::ClearSoftPrompt => StatementTopic::ClearSoftPrompt,
             Statement::Walk { .. } => StatementTopic::Walk,

@@ -94,6 +94,7 @@ topic_enum! {
         VerifyLedger,
         VerifyRepresentation,
         VerifyOperator,
+        AssertFrozen,
         // Abandon
         DiscardWeightEdits,
         RemovePatch,

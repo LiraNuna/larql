@@ -155,3 +155,35 @@ pub(super) static VERIFY_OPERATOR: StatementHelp = StatementHelp {
     ],
     related: &["VERIFY REPRESENTATION", "VERIFIER", "EXIT CODES"],
 };
+
+pub(super) static ASSERT_FROZEN: StatementHelp = StatementHelp {
+    name: "ASSERT FROZEN",
+    aliases: &[],
+    group: HelpGroup::Verify,
+    syntax: &[
+        "ASSERT FROZEN [LAYERS <lo>-<hi> | LAYERS (<n>, ...)] [EMBEDDINGS] [NORMS] [SHORT_CONV] [BALLAST] [ATTN LAYERS <spec>] [FFN LAYERS <spec>] [HEADS (L<l>.H<h>, ...)] [KV (L<l>.KV<k>, ...)] [TENSORS (\"<name>\", ...)] [TOL <f>];",
+    ],
+    does: &[
+        "Verifies structural freeze and relative sandwich-norm ballast invariants directly against",
+        "the active external weight overlay using the bound container's ComponentOpPlan geometry.",
+        "Checks frozen layer ranges, embeddings, norms, ShortConv mixers, attention/FFN sublayers,",
+        "individual query heads (q_proj/o_proj/gate_proj), KV groups (k_proj/v_proj), named tensors,",
+        "and relative ballast rows (|gamma_post| < max(1e-3, 0.10 * median(|gamma_post|))).",
+    ],
+    examples: &[
+        "ASSERT FROZEN LAYERS 0-11 EMBEDDINGS NORMS SHORT_CONV BALLAST;",
+        "ASSERT FROZEN ATTN LAYER 18 HEADS (L22.H00, L22.H02, L22.H12) KV (L22.KV0, L22.KV3);",
+    ],
+    needs: &[Need::Vindex3],
+    effect: &[
+        "Read-only. Returns an execution error listing all violations if any frozen invariant is",
+        "breached above TOL (default 0.0).",
+    ],
+    operands: &[],
+    refusals: &[
+        "No VINDEX3 container is bound.",
+        "Any referenced layer, head, or KV group lies outside the bound container's geometry.",
+        "Any frozen tensor, head, KV group, or relative-ballast row exceeds TOL.",
+    ],
+    related: &["OVERLAY", "DIFF", "DLA"],
+};

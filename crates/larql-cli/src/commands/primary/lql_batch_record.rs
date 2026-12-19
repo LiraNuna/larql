@@ -1,13 +1,13 @@
 //! JSONL probe record schema for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    BlendComponent, ConditionalDlaSpec, GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec,
-    SeqKlTeacher, ThresholdOp,
+    BlendComponent, ConditionalDlaSpec, FrozenSpec, GreedyPromptSpec, GreedyStopToken,
+    OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
 };
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::lql_batch_parse::parse_layers;
+use super::lql_batch_parse::{parse_layers, parse_optional_layer_vec};
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ProbeRecord {
@@ -311,6 +311,129 @@ pub(super) struct ProbeRecord {
     pub(super) bad_patterns: Option<Vec<String>>,
     #[serde(default)]
     pub(super) dla_if: Option<Value>,
+    #[serde(default)]
+    pub(super) assert_frozen: Option<Value>,
+}
+
+pub(super) fn parse_frozen_spec(raw: &Value) -> Result<FrozenSpec, String> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "`assert_frozen` must be a JSON object".to_string())?;
+    let layers = parse_optional_layer_vec(obj.get("layers"))?.unwrap_or_default();
+    let attn_layers = parse_optional_layer_vec(obj.get("attn_layers"))?.unwrap_or_default();
+    let ffn_layers = parse_optional_layer_vec(obj.get("ffn_layers"))?.unwrap_or_default();
+    let embeddings = obj
+        .get("embeddings")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let norms = obj.get("norms").and_then(Value::as_bool).unwrap_or(false);
+    let short_conv = obj
+        .get("short_conv")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ballast = obj.get("ballast").and_then(Value::as_bool).unwrap_or(false);
+    let tol = match obj.get("tol") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => {
+            let t = v
+                .as_f64()
+                .ok_or_else(|| "`assert_frozen.tol` must be a non-negative number".to_string())?;
+            if !t.is_finite() || t < 0.0 {
+                return Err("`assert_frozen.tol` must be finite and non-negative".to_string());
+            }
+            t
+        }
+    };
+    let parse_unit_pairs = |key: &str, kind: char| -> Result<Vec<(usize, usize)>, String> {
+        let Some(val) = obj.get(key) else {
+            return Ok(Vec::new());
+        };
+        if val.is_null() {
+            return Ok(Vec::new());
+        }
+        let arr = val
+            .as_array()
+            .ok_or_else(|| format!("`assert_frozen.{key}` must be an array"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            if let Some(pair) = item.as_array() {
+                if pair.len() != 2 {
+                    return Err(format!(
+                        "`assert_frozen.{key}[{i}]` must be [layer, unit] or \"L<l>.{}<u>\"",
+                        if kind == 'H' { "H" } else { "KV" }
+                    ));
+                }
+                let l = pair[0]
+                    .as_u64()
+                    .ok_or_else(|| format!("`assert_frozen.{key}[{i}][0]` must be integer"))?
+                    as usize;
+                let u = pair[1]
+                    .as_u64()
+                    .ok_or_else(|| format!("`assert_frozen.{key}[{i}][1]` must be integer"))?
+                    as usize;
+                out.push((l, u));
+            } else if let Some(s) = item.as_str() {
+                let Some((lhs, rhs)) = s.trim().split_once('.') else {
+                    return Err(format!("invalid `assert_frozen.{key}[{i}]`: `{s}`"));
+                };
+                let l: usize = lhs
+                    .strip_prefix('L')
+                    .or_else(|| lhs.strip_prefix('l'))
+                    .unwrap_or(lhs)
+                    .parse()
+                    .map_err(|_| format!("invalid layer in `assert_frozen.{key}[{i}]`: `{s}`"))?;
+                let u_str = if kind == 'H' {
+                    rhs.strip_prefix('H')
+                        .or_else(|| rhs.strip_prefix('h'))
+                        .unwrap_or(rhs)
+                } else {
+                    rhs.strip_prefix("KV")
+                        .or_else(|| rhs.strip_prefix("kv"))
+                        .or_else(|| rhs.strip_prefix('K'))
+                        .or_else(|| rhs.strip_prefix('k'))
+                        .unwrap_or(rhs)
+                };
+                let u: usize = u_str
+                    .parse()
+                    .map_err(|_| format!("invalid unit in `assert_frozen.{key}[{i}]`: `{s}`"))?;
+                out.push((l, u));
+            } else {
+                return Err(format!(
+                    "`assert_frozen.{key}[{i}]` must be [layer, unit] or string"
+                ));
+            }
+        }
+        Ok(out)
+    };
+    let heads = parse_unit_pairs("heads", 'H')?;
+    let kv_groups = parse_unit_pairs("kv_groups", 'K')?;
+    let tensors: Vec<String> = match obj.get("tensors") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => v
+            .as_array()
+            .ok_or_else(|| "`assert_frozen.tensors` must be an array of strings".to_string())?
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                x.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("`assert_frozen.tensors[{i}]` must be a string"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(FrozenSpec {
+        layers,
+        embeddings,
+        norms,
+        short_conv,
+        attn_layers,
+        ffn_layers,
+        heads,
+        kv_groups,
+        tensors,
+        ballast,
+        tol,
+    })
 }
 
 pub(super) fn parse_conditional_dla(

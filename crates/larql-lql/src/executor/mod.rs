@@ -755,6 +755,7 @@ impl Session {
                 conditional_dla,
             } => self.exec_diff_logit_diff(prompt, target_a, target_b, conditional_dla.as_ref()),
             Statement::Overlay { kind } => self.exec_overlay(kind),
+            Statement::AssertFrozen { spec } => self.exec_assert_frozen(spec),
             Statement::LoadSoftPrompt { path } => self.exec_load_soft_prompt(path),
             Statement::ClearSoftPrompt => self.exec_clear_soft_prompt(),
             Statement::PatchUnit {

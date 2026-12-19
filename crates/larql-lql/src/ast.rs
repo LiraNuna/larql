@@ -403,6 +403,12 @@ pub enum Statement {
         kind: OverlayKind,
     },
 
+    /// `ASSERT FROZEN [LAYERS ...] [EMBEDDINGS] [NORMS] [SHORT_CONV] [BALLAST] [ATTN ...] [FFN ...] [HEADS (...)] [KV (...)] [TENSORS (...)] [TOL <f>];`
+    /// Verify structural freeze and relative-ballast invariants on the active overlay.
+    AssertFrozen {
+        spec: larql_vindex::format::vindex3::knowledge::FrozenSpec,
+    },
+
     /// `LOAD SOFT_PROMPT "<path>";` (VINDEX3): load a continuous `[n_soft, hidden]` soft-prompt
     /// prefix (`.pt`, `.npy`, or `.safetensors`) prepended before token 0 in `INFER`/`DLA`/`CAPTURE`.
     LoadSoftPrompt {
@@ -505,6 +511,7 @@ impl Statement {
             Statement::Dla { .. } => "DLA",
             Statement::LogitDiff { .. } => "LOGIT DIFF",
             Statement::Overlay { .. } => "OVERLAY",
+            Statement::AssertFrozen { .. } => "ASSERT FROZEN",
             Statement::LoadSoftPrompt { .. } => "LOAD SOFT_PROMPT",
             Statement::ClearSoftPrompt => "CLEAR SOFT_PROMPT",
             Statement::PatchUnit { .. } => "PATCH",

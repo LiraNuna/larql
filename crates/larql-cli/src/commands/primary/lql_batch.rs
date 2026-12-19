@@ -22,7 +22,9 @@ use super::lql_batch_parse::{
     parse_token_weight_rules,
 };
 use super::lql_batch_plan::{execute_planned_items, parse_jsonl_items};
-use super::lql_batch_record::{parse_conditional_dla, parse_greedy_prompts_and_stops, ProbeRecord};
+use super::lql_batch_record::{
+    parse_conditional_dla, parse_frozen_spec, parse_greedy_prompts_and_stops, ProbeRecord,
+};
 
 pub fn run_prompts_jsonl(
     session: &mut Session,
@@ -121,7 +123,19 @@ pub(super) fn exec_probe(
                     path: path.to_string(),
                 })
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(&summary).map_err(|e| e.to_string())
+            let mut val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+            if let Some(ref raw_af) = rec.assert_frozen {
+                let spec = parse_frozen_spec(raw_af)?;
+                let rep = session.assert_frozen(&spec).map_err(|e| e.to_string())?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("frozen_ok".to_string(), json!(rep.ok));
+                    obj.insert(
+                        "frozen_violations".to_string(),
+                        serde_json::to_value(&rep.violations).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            Ok(val)
         }
         "overlay_lora" => {
             let path = rec
@@ -134,7 +148,27 @@ pub(super) fn exec_probe(
                     scale: rec.scale,
                 })
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(&summary).map_err(|e| e.to_string())
+            let mut val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+            if let Some(ref raw_af) = rec.assert_frozen {
+                let spec = parse_frozen_spec(raw_af)?;
+                let rep = session.assert_frozen(&spec).map_err(|e| e.to_string())?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("frozen_ok".to_string(), json!(rep.ok));
+                    obj.insert(
+                        "frozen_violations".to_string(),
+                        serde_json::to_value(&rep.violations).map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+            Ok(val)
+        }
+        "assert_frozen" => {
+            let raw_af = rec.assert_frozen.as_ref().ok_or_else(|| {
+                "`assert_frozen` requires `assert_frozen` spec object".to_string()
+            })?;
+            let spec = parse_frozen_spec(raw_af)?;
+            let rep = session.assert_frozen(&spec).map_err(|e| e.to_string())?;
+            serde_json::to_value(&rep).map_err(|e| e.to_string())
         }
         "overlay_clear" => {
             session

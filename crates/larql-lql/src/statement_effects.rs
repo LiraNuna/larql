@@ -78,6 +78,7 @@ impl Statement {
             | Statement::LogitDiff { .. }
             | Statement::DiffLogitDiff { .. }
             | Statement::Overlay { .. }
+            | Statement::AssertFrozen { .. }
             | Statement::LoadSoftPrompt { .. }
             | Statement::ClearSoftPrompt
             | Statement::PatchUnit { .. }

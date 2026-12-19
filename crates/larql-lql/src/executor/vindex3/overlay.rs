@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use larql_vindex::format::vindex3::knowledge::{
-    load_lora_overlay, load_safetensors_overlay, ExternalOverlaySummary,
+    check_frozen_invariants, load_lora_overlay, load_safetensors_overlay, AssertFrozenReport,
+    ExternalOverlaySummary, FrozenSpec,
 };
 
 use crate::ast::OverlayKind;
@@ -95,5 +96,55 @@ impl Session {
                 Ok(lines)
             }
         }
+    }
+
+    /// Verify structural freeze and relative-ballast invariants on the currently mounted
+    /// external weight overlay against the bound VINDEX3 container's `ComponentOpPlan`.
+    pub fn assert_frozen(&self, spec: &FrozenSpec) -> Result<AssertFrozenReport, LqlError> {
+        let (runtime, overlay) = match &self.backend {
+            Backend::Vindex3 {
+                runtime, overlay, ..
+            } => (runtime, overlay),
+            Backend::None => return Err(LqlError::NoBackend),
+            _ => {
+                return Err(LqlError::Execution(
+                    "ASSERT FROZEN requires a bound canonical VINDEX3 container".into(),
+                ));
+            }
+        };
+        check_frozen_invariants(runtime.plan(), overlay.external_overlay(), spec)
+            .map_err(|e| LqlError::exec("ASSERT FROZEN failed", e))
+    }
+
+    pub(crate) fn exec_assert_frozen(&self, spec: &FrozenSpec) -> Result<Vec<String>, LqlError> {
+        let rep = self.assert_frozen(spec)?;
+        if rep.ok {
+            return Ok(vec![format!(
+                "ASSERT FROZEN PASSED (checked {} modified tensor(s), rel_ballast={:.6} across {}r, tol={:.2e}).",
+                rep.checked_tensors, rep.max_rel_ballast_drift, rep.rel_ballast_rows_checked, rep.tol
+            )]);
+        }
+        let details: Vec<String> = rep
+            .violations
+            .iter()
+            .take(16)
+            .map(|v| {
+                format!(
+                    "{} {} ||ΔW||={:.6} > {:.2e}",
+                    v.category, v.target, v.delta_norm, v.tol
+                )
+            })
+            .collect();
+        let extra = if rep.violations.len() > 16 {
+            format!(" (+{} more)", rep.violations.len() - 16)
+        } else {
+            String::new()
+        };
+        Err(LqlError::Execution(format!(
+            "ASSERT FROZEN FAILED ({} violation(s)): {}{}",
+            rep.violations.len(),
+            details.join("; "),
+            extra
+        )))
     }
 }
