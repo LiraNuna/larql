@@ -14,10 +14,10 @@ use larql_vindex::format::vindex3::opplan::exec::continuation::plan_continuation
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
     prefill_prepared, prefill_prepared_embeds, prefill_prepared_hidden,
-    prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest, Plane, ResumePoint,
+    prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest,
 };
 
-pub(crate) use super::prefix_plan::prefill_with_dirty_layer_cache;
+pub(crate) use super::prefix_plan::{acquire_resumed_prefix_state, prefill_with_dirty_layer_cache};
 use super::{PrefixCacheKey, PreparedCache, SoftPromptState, V3Runtime};
 use crate::error::LqlError;
 
@@ -142,7 +142,7 @@ impl PrefixStateCache {
         lens
     }
 
-    fn find_longest_resumed_prefix(
+    pub(super) fn find_longest_resumed_prefix(
         &self,
         key: &PrefixCacheKey,
         start_layer: usize,
@@ -171,7 +171,7 @@ impl PrefixStateCache {
         Some(res)
     }
 
-    fn record_resumed_prefix(
+    pub(super) fn record_resumed_prefix(
         &self,
         key: &PrefixCacheKey,
         start_layer: usize,
@@ -688,57 +688,6 @@ pub(crate) fn acquire_prefix_state(
         None,
     )?;
     Ok((kv, len))
-}
-
-/// Acquire a resumed-layer (`start_layer > 0`) `CanonicalKvState` at the deepest cached or
-/// planned LCP prefix along `prompt_ids`, so warm-disk `layer_L` resume stacks with batch
-/// prefix-trie sharing across `start_layer..num_layers`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn acquire_resumed_prefix_state(
-    runtime: &V3Runtime,
-    ops: &PreparedOperands,
-    cache: &PrefixStateCache,
-    key: &PrefixCacheKey,
-    start_layer: usize,
-    prompt_ids: &[u32],
-    layer_rows: &[Vec<f32>],
-    max_prefix_len: usize,
-) -> Result<(CanonicalKvState, usize), LqlError> {
-    let limit = max_prefix_len.min(prompt_ids.len().saturating_sub(1));
-    let (mut cur_len, mut kv) =
-        match cache.find_longest_resumed_prefix(key, start_layer, prompt_ids, limit) {
-            Some((p, st)) => (p, st),
-            None => (0, CanonicalKvState::new()),
-        };
-    let splits = cache.planned_split_lengths(prompt_ids, cur_len, limit);
-    for split_len in splits {
-        if split_len <= cur_len {
-            continue;
-        }
-        let resume = ResumePoint {
-            next_layer: start_layer,
-            hidden: Plane::Rows(layer_rows[cur_len..split_len].to_vec()),
-        };
-        let _ = prefill_prepared_hidden_resumed(
-            runtime.plan(),
-            ops,
-            &prompt_ids[cur_len..split_len],
-            runtime.backend(),
-            &mut kv,
-            Some(resume),
-            &mut |_| Ok(()),
-            None,
-        )
-        .map_err(|e| LqlError::exec("v3 resumed prefix prefill failed", e))?;
-        cache.record_resumed_prefix(
-            key,
-            start_layer,
-            prompt_ids[..split_len].to_vec(),
-            kv.clone(),
-        );
-        cur_len = split_len;
-    }
-    Ok((kv, cur_len))
 }
 
 /// Prefill `prompt_ids` into a `CanonicalKvState` (reusing an exact cached match or shared

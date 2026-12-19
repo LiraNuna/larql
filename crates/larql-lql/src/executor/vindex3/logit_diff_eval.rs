@@ -559,54 +559,73 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
             Ok((hidden, eph, attn_row))
         };
 
-    if want_upgrade.is_none() {
-        if let Some(wkey) = weight_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime))
-        {
-            let pkey = PrefixCacheKey {
-                weights: wkey.clone(),
-                soft_prompt_sha256: None,
-            };
-            let (mut kv, prefix_len) = prefix_cache::acquire_resumed_prefix_state(
-                runtime,
-                ops,
-                prepared_cache.prefix(),
-                &pkey,
-                resume_layer,
-                prompt_ids,
-                &ckpt.rows,
-                prompt_ids.len().saturating_sub(1),
-            )?;
-            if prefix_len == 0 && want_ephemeral.is_some() {
-                return run_resumed_with_taps(&mut kv, None, want_ephemeral);
-            }
-            let resume = ResumePoint {
-                next_layer: resume_layer,
-                hidden: Plane::Rows(ckpt.rows[prefix_len..].to_vec()),
-            };
-            let mut tap_req = BatchTapRequest::default();
-            if let Some(al) = want_attn {
-                tap_req.attn_weights.insert(al);
-            }
-            let mut tap_out = BatchTapOutput::default();
-            let out = prefill_prepared_hidden_resumed(
-                plan,
-                ops,
-                &prompt_ids[prefix_len..],
-                runtime.backend(),
-                &mut kv,
-                Some(resume),
-                &mut |_| Ok(()),
-                want_attn.is_some().then_some((&tap_req, &mut tap_out)),
-            )
-            .map_err(|e| LqlError::exec("LOGIT DIFF resumed forward pass failed", e))?;
-            let attn_row = want_attn.and_then(|al| {
-                tap_out
-                    .attn_weights
-                    .remove(&al)
-                    .and_then(|mut rows| rows.pop())
-            });
-            return Ok((extract_final_hidden(out.exit)?, None, attn_row));
+    if let Some(wkey) = weight_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime)) {
+        let pkey = PrefixCacheKey {
+            weights: wkey.clone(),
+            soft_prompt_sha256: None,
+        };
+        let (mut kv, prefix_len, prefix_rows) = prefix_cache::acquire_resumed_prefix_state(
+            runtime,
+            ops,
+            prepared_cache.prefix(),
+            &pkey,
+            resume_layer,
+            prompt_ids,
+            &ckpt.rows,
+            prompt_ids.len().saturating_sub(1),
+            want_upgrade.map(|(ul, fp)| (prepared_cache, ul, fp)),
+        )?;
+        if prefix_len == 0 && (want_ephemeral.is_some() || want_upgrade.is_some()) {
+            return run_resumed_with_taps(&mut kv, want_upgrade, want_ephemeral);
         }
+        let resume = ResumePoint {
+            next_layer: resume_layer,
+            hidden: Plane::Rows(ckpt.rows[prefix_len..].to_vec()),
+        };
+        let mut tap_req = BatchTapRequest::default();
+        if let Some(al) = want_attn {
+            tap_req.attn_weights.insert(al);
+        }
+        if let Some((ul, _)) = want_upgrade {
+            tap_req.layer_inputs.insert(ul);
+        }
+        let need_taps = want_attn.is_some() || want_upgrade.is_some();
+        let mut tap_out = BatchTapOutput::default();
+        let out = prefill_prepared_hidden_resumed(
+            plan,
+            ops,
+            &prompt_ids[prefix_len..],
+            runtime.backend(),
+            &mut kv,
+            Some(resume),
+            &mut |_| Ok(()),
+            need_taps.then_some((&tap_req, &mut tap_out)),
+        )
+        .map_err(|e| LqlError::exec("LOGIT DIFF resumed forward pass failed", e))?;
+        let attn_row = want_attn.and_then(|al| {
+            tap_out
+                .attn_weights
+                .remove(&al)
+                .and_then(|mut rows| rows.pop())
+        });
+        if let Some((ul, fp)) = want_upgrade {
+            if let Some(new_rows) = tap_out.layer_inputs.remove(&ul) {
+                prepared_cache.record_state_layer_tap_with_prefix(
+                    fp,
+                    prompt_ids,
+                    ul,
+                    prefix_len,
+                    prefix_rows,
+                    new_rows,
+                    None,
+                    &[],
+                    &[],
+                );
+            }
+        }
+        return Ok((extract_final_hidden(out.exit)?, None, attn_row));
+    }
+    if want_upgrade.is_none() {
         if want_ephemeral.is_some() || want_attn.is_some() {
             let mut kv = v3_continuation(runtime)?.build();
             return run_resumed_with_taps(&mut *kv, None, want_ephemeral);

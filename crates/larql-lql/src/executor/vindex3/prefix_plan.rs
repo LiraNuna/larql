@@ -11,12 +11,12 @@ use larql_kv::CanonicalKvState;
 use larql_vindex::format::vindex3::opplan::exec::continuation::plan_continuation_geometry;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
-    prefill_prepared_observed_resumed, prefill_prepared_observed_with_taps, BatchTapOutput,
-    BatchTapRequest, Plane, ResumePoint,
+    prefill_prepared_hidden_resumed, prefill_prepared_observed_resumed,
+    prefill_prepared_observed_with_taps, BatchTapOutput, BatchTapRequest, Plane, ResumePoint,
 };
 
-use super::prefix_cache::MIN_SHARED_PREFIX_TOKENS;
-use super::{encode_raw_prompt, PreparedCache, V3Runtime};
+use super::prefix_cache::{PrefixAcquireOut, PrefixStateCache, MIN_SHARED_PREFIX_TOKENS};
+use super::{encode_raw_prompt, PrefixCacheKey, PreparedCache, V3Runtime};
 use crate::error::LqlError;
 use crate::executor::Session;
 
@@ -308,6 +308,115 @@ pub(crate) fn prefill_with_dirty_layer_cache(
         }
     }
     Ok((kv, logits, false))
+}
+
+/// Acquire a resumed-layer (`start_layer > 0`) `CanonicalKvState` at the deepest cached or
+/// planned LCP prefix along `prompt_ids`, so warm-disk `layer_L` resume stacks with batch
+/// prefix-trie sharing across `start_layer..num_layers` — AND optionally captures/stitches
+/// `layer_inputs[cap_l]` along internal LCP split points so cold `--ref-cache` upgrades
+/// (`L12 -> L16` / `L12 -> L23`) also share prefix-trie KV snapshots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_resumed_prefix_state(
+    runtime: &V3Runtime,
+    ops: &PreparedOperands,
+    cache: &PrefixStateCache,
+    key: &PrefixCacheKey,
+    start_layer: usize,
+    prompt_ids: &[u32],
+    layer_rows: &[Vec<f32>],
+    max_prefix_len: usize,
+    capture_layer: Option<(&PreparedCache, usize, &str)>,
+) -> Result<PrefixAcquireOut, LqlError> {
+    let limit = max_prefix_len.min(prompt_ids.len().saturating_sub(1));
+    let (mut cur_len, mut kv) =
+        match cache.find_longest_resumed_prefix(key, start_layer, prompt_ids, limit) {
+            Some((p, st)) => (p, st),
+            None => (0, CanonicalKvState::new()),
+        };
+    let mut prefix_rows: Option<Vec<Vec<f32>>> = if cur_len > 0 {
+        capture_layer.and_then(|(pc, cap_l, cap_fp)| {
+            pc.get_state_layer_prefix(cap_fp, &prompt_ids[..cur_len], cap_l)
+        })
+    } else {
+        None
+    };
+
+    let splits = cache.planned_split_lengths(prompt_ids, cur_len, limit);
+    for split_len in splits {
+        if split_len <= cur_len {
+            continue;
+        }
+        let existing_split_rows = capture_layer.and_then(|(pc, cap_l, cap_fp)| {
+            pc.get_state_layer_prefix(cap_fp, &prompt_ids[..split_len], cap_l)
+        });
+        let need_tap = capture_layer.filter(|_| {
+            existing_split_rows.is_none()
+                && (cur_len == 0 || prefix_rows.as_ref().is_some_and(|r| r.len() == cur_len))
+        });
+        let resume = ResumePoint {
+            next_layer: start_layer,
+            hidden: Plane::Rows(layer_rows[cur_len..split_len].to_vec()),
+        };
+        if let Some((pc, cap_l, cap_fp)) = need_tap {
+            let mut tap_req = BatchTapRequest::default();
+            tap_req.layer_inputs.insert(cap_l);
+            let mut tap_out = BatchTapOutput::default();
+            let _ = prefill_prepared_hidden_resumed(
+                runtime.plan(),
+                ops,
+                &prompt_ids[cur_len..split_len],
+                runtime.backend(),
+                &mut kv,
+                Some(resume),
+                &mut |_| Ok(()),
+                Some((&tap_req, &mut tap_out)),
+            )
+            .map_err(|e| LqlError::exec("v3 resumed prefix tap prefill failed", e))?;
+            if let Some(new_rows) = tap_out.layer_inputs.remove(&cap_l) {
+                let stitched = if cur_len == 0 && new_rows.len() == split_len {
+                    Some(new_rows.clone())
+                } else if cur_len > 0 && new_rows.len() == split_len - cur_len {
+                    prefix_rows.take().map(|mut full| {
+                        full.extend(new_rows.iter().cloned());
+                        full
+                    })
+                } else {
+                    None
+                };
+                if let Some(full) = stitched {
+                    pc.record_state_layer_prefix_ram(
+                        cap_fp,
+                        &prompt_ids[..split_len],
+                        cap_l,
+                        0,
+                        full.clone(),
+                    );
+                    prefix_rows = Some(full);
+                }
+            }
+        } else {
+            let _ = prefill_prepared_hidden_resumed(
+                runtime.plan(),
+                ops,
+                &prompt_ids[cur_len..split_len],
+                runtime.backend(),
+                &mut kv,
+                Some(resume),
+                &mut |_| Ok(()),
+                None,
+            )
+            .map_err(|e| LqlError::exec("v3 resumed prefix prefill failed", e))?;
+            prefix_rows = existing_split_rows;
+        }
+        cache.record_resumed_prefix(
+            key,
+            start_layer,
+            prompt_ids[..split_len].to_vec(),
+            kv.clone(),
+        );
+        cur_len = split_len;
+    }
+    Ok((kv, cur_len, prefix_rows))
 }
 
 #[cfg(test)]

@@ -98,7 +98,7 @@ pub(super) fn run_dla_traversal(
                 weights: wkey.clone(),
                 soft_prompt_sha256: None,
             };
-            let (mut kv, prefix_len) = prefix_cache::acquire_resumed_prefix_state(
+            let (mut kv, prefix_len, _) = prefix_cache::acquire_resumed_prefix_state(
                 runtime,
                 ops,
                 prepared_cache.prefix(),
@@ -107,6 +107,7 @@ pub(super) fn run_dla_traversal(
                 prompt_ids,
                 &ckpt.rows,
                 last,
+                None,
             )?;
             let local_last = last - prefix_len;
             let resume = ResumePoint {
