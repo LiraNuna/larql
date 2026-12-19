@@ -121,6 +121,9 @@ pub(super) fn parse_jsonl_items(text: &str) -> Vec<ParsedBatchItem> {
 /// In non-streaming mode, returns `(probes_in_original_order, error_count)`.
 /// In streaming mode (`stream_jsonl = true`), flushes each probe result line immediately
 /// to stdout as it completes and returns `(Vec::new(), error_count)`.
+/// Upper bound on concurrent subtree workers to prevent unbounded OS thread spawning.
+pub(super) const MAX_BATCH_WORKERS: usize = 64;
+
 pub(super) fn execute_planned_items(
     session: &mut Session,
     items: Vec<ParsedBatchItem>,
@@ -130,7 +133,7 @@ pub(super) fn execute_planned_items(
     workers: usize,
 ) -> (Vec<Value>, usize) {
     let total = items.len();
-    let eff_workers = workers.max(1);
+    let eff_workers = workers.clamp(1, MAX_BATCH_WORKERS);
     let mut slots: Vec<Option<Value>> = if stream_jsonl {
         Vec::new()
     } else {
@@ -164,10 +167,18 @@ pub(super) fn execute_planned_items(
         }
 
         let seg_start = idx;
+        let first_parallel = eff_workers > 1
+            && matches!(
+                &items[idx],
+                ParsedBatchItem::Valid { op_name, rec, .. } if is_parallel_read_only_op(op_name, rec)
+            );
         while idx < items.len() {
             let ok = matches!(
                 &items[idx],
-                ParsedBatchItem::Valid { op_name, rec, .. } if is_reorderable_prompt_op(op_name, rec)
+                ParsedBatchItem::Valid { op_name, rec, .. }
+                    if is_reorderable_prompt_op(op_name, rec)
+                        && (eff_workers <= 1
+                            || is_parallel_read_only_op(op_name, rec) == first_parallel)
             );
             if !ok {
                 break;
@@ -302,7 +313,7 @@ fn run_parallel_subtrees(
     slots: &mut [Option<Value>],
     errors: &mut usize,
 ) {
-    let n_threads = workers.max(1).min(subtrees.len());
+    let n_threads = workers.clamp(1, MAX_BATCH_WORKERS).min(subtrees.len());
     let next_subtree = AtomicUsize::new(0);
     let step_counter = AtomicUsize::new(*step);
     let err_counter = AtomicUsize::new(0);
@@ -373,7 +384,7 @@ fn run_parallel_subtrees(
                         };
                         if stream_jsonl {
                             let line = serde_json::to_string(&val).unwrap();
-                            let _guard = out_lock.lock().unwrap();
+                            let _guard = out_lock.lock().unwrap_or_else(|e| e.into_inner());
                             println!("{line}");
                             let _ = std::io::stdout().flush();
                         } else {
@@ -382,7 +393,10 @@ fn run_parallel_subtrees(
                     }
                 }
                 if !local_out.is_empty() {
-                    col_ref.lock().unwrap().extend(local_out);
+                    col_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local_out);
                 }
             });
         }
@@ -391,7 +405,7 @@ fn run_parallel_subtrees(
     *step = step_counter.load(Ordering::Relaxed);
     *errors += err_counter.load(Ordering::Relaxed);
     if !stream_jsonl {
-        for (orig_index, val) in collected.into_inner().unwrap() {
+        for (orig_index, val) in collected.into_inner().unwrap_or_else(|e| e.into_inner()) {
             if let Some(slot) = slots.get_mut(orig_index) {
                 *slot = Some(val);
             }

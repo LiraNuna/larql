@@ -166,16 +166,16 @@ pub(super) fn build_diff_attn_report(
     let active_keys = spec.query_pos + 1;
     let ref_stride = seq_len;
     let cand_stride = sp_len + seq_len;
-    if ref_row.len() < spec.num_q_heads * ref_stride {
+    if ref_row.len() != spec.num_q_heads * ref_stride {
         return Err(LqlError::Execution(format!(
-            "diff_attn: unexpected Ref attention weight length {} (expected >= {})",
+            "diff_attn: unexpected Ref attention weight length {} (expected {})",
             ref_row.len(),
             spec.num_q_heads * ref_stride
         )));
     }
-    if cand_row.len() < spec.num_q_heads * cand_stride {
+    if cand_row.len() != spec.num_q_heads * cand_stride {
         return Err(LqlError::Execution(format!(
-            "diff_attn: unexpected Candidate attention weight length {} (expected >= {})",
+            "diff_attn: unexpected Candidate attention weight length {} (expected {})",
             cand_row.len(),
             spec.num_q_heads * cand_stride
         )));

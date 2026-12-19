@@ -14,7 +14,9 @@ use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residua
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use serde::Serialize;
 
-use super::diff_attn::{finalize_fused_attn, validate_attn_spec, AttnSpanProbeSpec};
+use super::diff_attn::{
+    attn_prefix_fp, finalize_fused_attn, validate_attn_spec, AttnSpanProbeSpec,
+};
 use super::dla::compute_dla_on;
 use super::dla_math::{
     min_dla_tap_layer, plan_plain_dla_checkpoint_opts, resolve_dla_layers, DlaCheckpointOpts,
@@ -158,75 +160,92 @@ impl super::V3ReadOnlyView<'_> {
 
             let state_fp =
                 super::disk_cache::state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref());
+            let cand_attn_fp = validated_attn.as_ref().and_then(|vs| {
+                attn_prefix_fp(
+                    runtime.plan(),
+                    cache_key.as_ref(),
+                    soft_prompt.as_deref(),
+                    vs.layer,
+                )
+            });
             let cached_attn = validated_attn.as_ref().and_then(|vs| {
-                state_fp.as_deref().and_then(|fp| {
+                cand_attn_fp.as_deref().and_then(|fp| {
                     prepared_cache
                         .get_state_attn_row(fp, &prompt_ids, vs.layer, vs.query_pos)
-                        .filter(|w| w.len() >= vs.num_q_heads * (sp_len + prompt_ids.len()))
+                        .filter(|w| w.len() == vs.num_q_heads * (sp_len + prompt_ids.len()))
                 })
             });
             let mut resume_layer = None;
-            let (final_hidden, cand_tap, cand_attn_row) = if let Some(cached) = state_fp
-                .as_deref()
-                .filter(|_| validated_attn.is_none() || cached_attn.is_some())
-                .and_then(|fp| prepared_cache.get_state_hidden(fp, &prompt_ids))
-            {
-                (cached, None, cached_attn)
-            } else {
-                let dirty_layer = (!has_soft_prompt && executes_patched)
-                    .then(|| {
-                        best_plain_dirty_layer(runtime.plan(), prepared_cache, cache_key.as_ref())
-                    })
-                    .flatten();
-                let dirty_pfp = dirty_layer.and_then(|l| {
-                    super::disk_cache::prefix_state_fingerprint(
-                        runtime.plan(),
-                        cache_key.as_ref(),
-                        None,
-                        l,
-                    )
-                });
-                let (h, tap, attn_row) = if let Some((rl, ckpt)) = dirty_layer.and_then(|max_l| {
-                    prepared_cache.get_prefix_layer_at_most(
-                        runtime.plan(),
-                        cache_key.as_ref(),
-                        None,
-                        &prompt_ids,
-                        max_l,
-                    )
-                }) {
-                    resume_layer = Some(rl);
-                    let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
-                    forward_final_hidden_resumed_upgrading_with_tap(
-                        runtime,
-                        &ops,
-                        prepared_cache,
-                        cache_key.as_ref(),
-                        &prompt_ids,
-                        rl,
-                        &ckpt,
-                        upgrade,
-                        ephemeral_tap,
-                        attn_tap_layer,
-                    )?
+            let (final_hidden, cand_tap, cand_attn_row, cand_attn_from_cache) =
+                if let Some(cached) = state_fp
+                    .as_deref()
+                    .filter(|_| validated_attn.is_none() || cached_attn.is_some())
+                    .and_then(|fp| prepared_cache.get_state_hidden(fp, &prompt_ids))
+                {
+                    let from_cache = cached_attn.is_some();
+                    (cached, None, cached_attn, from_cache)
                 } else {
-                    forward_final_hidden_capturing_with_tap(
-                        runtime,
-                        &ops,
-                        prepared_cache,
-                        cache_key.as_ref(),
-                        soft_prompt.as_deref(),
-                        &prompt_ids,
-                        dirty_layer.zip(dirty_pfp.as_deref()),
-                        ephemeral_tap,
-                        attn_tap_layer,
-                    )?
+                    let dirty_layer = (!has_soft_prompt && executes_patched)
+                        .then(|| {
+                            best_plain_dirty_layer(
+                                runtime.plan(),
+                                prepared_cache,
+                                cache_key.as_ref(),
+                            )
+                        })
+                        .flatten();
+                    let dirty_pfp = dirty_layer.and_then(|l| {
+                        super::disk_cache::prefix_state_fingerprint(
+                            runtime.plan(),
+                            cache_key.as_ref(),
+                            None,
+                            l,
+                        )
+                    });
+                    let tap_attn = attn_tap_layer.filter(|_| cached_attn.is_none());
+                    let (h, tap, attn_row) = if let Some((rl, ckpt)) =
+                        dirty_layer.and_then(|max_l| {
+                            prepared_cache.get_prefix_layer_at_most(
+                                runtime.plan(),
+                                cache_key.as_ref(),
+                                None,
+                                &prompt_ids,
+                                max_l,
+                            )
+                        }) {
+                        resume_layer = Some(rl);
+                        let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
+                        forward_final_hidden_resumed_upgrading_with_tap(
+                            runtime,
+                            &ops,
+                            prepared_cache,
+                            cache_key.as_ref(),
+                            &prompt_ids,
+                            rl,
+                            &ckpt,
+                            upgrade,
+                            ephemeral_tap,
+                            tap_attn,
+                        )?
+                    } else {
+                        forward_final_hidden_capturing_with_tap(
+                            runtime,
+                            &ops,
+                            prepared_cache,
+                            cache_key.as_ref(),
+                            soft_prompt.as_deref(),
+                            &prompt_ids,
+                            dirty_layer.zip(dirty_pfp.as_deref()),
+                            ephemeral_tap,
+                            tap_attn,
+                        )?
+                    };
+                    if let Some(fp) = state_fp.as_deref() {
+                        prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
+                    }
+                    let from_cache = attn_row.is_none() && cached_attn.is_some();
+                    (h, tap, attn_row.or(cached_attn), from_cache)
                 };
-                if let Some(fp) = state_fp.as_deref() {
-                    prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
-                }
-                (h, tap, attn_row.or(cached_attn))
-            };
             let source = match &overrides {
                 Some(ov) => OperandSource::overlaid(runtime.store(), ov),
                 None => runtime.operands(),
@@ -246,12 +265,13 @@ impl super::V3ReadOnlyView<'_> {
                     &ops,
                     overrides.as_ref(),
                     cache_key.as_ref(),
-                    state_fp.as_deref(),
+                    cand_attn_fp.as_deref(),
                     soft_prompt.as_deref(),
                     &prompt_ids,
                     vs,
                     &ap.spans,
                     cand_attn_row,
+                    cand_attn_from_cache,
                     resume_layer,
                     attn_t0.elapsed().as_secs_f64() * 1000.0,
                 )?)
@@ -434,10 +454,16 @@ impl super::V3ReadOnlyView<'_> {
                     l,
                 )
             });
+            let ref_attn_fp = validated_attn.as_ref().map(|vs| {
+                attn_prefix_fp(runtime.plan(), Some(&ref_state.key), None, vs.layer)
+                    .unwrap_or_else(|| ref_state.state_fp.clone())
+            });
             let cached_ref_attn = validated_attn.as_ref().and_then(|vs| {
-                prepared_cache
-                    .get_state_attn_row(&ref_state.state_fp, &prompt_ids, vs.layer, vs.query_pos)
-                    .filter(|w| w.len() >= vs.num_q_heads * prompt_ids.len())
+                ref_attn_fp.as_deref().and_then(|fp| {
+                    prepared_cache
+                        .get_state_attn_row(fp, &prompt_ids, vs.layer, vs.query_pos)
+                        .filter(|w| w.len() == vs.num_q_heads * prompt_ids.len())
+                })
             });
             let (base_hidden, base_cached) = if let Some(cached) = prepared_cache
                 .get_state_hidden(&ref_state.state_fp, &prompt_ids)
@@ -454,12 +480,14 @@ impl super::V3ReadOnlyView<'_> {
                     &prompt_ids,
                     dirty_layer.zip(dirty_pfp.as_deref()),
                     None,
-                    attn_tap_layer,
+                    attn_tap_layer.filter(|_| cached_ref_attn.is_none()),
                 )?;
                 prepared_cache.put_state_hidden(&ref_state.state_fp, prompt_ids.clone(), h.clone());
-                if let (Some(vs), Some(rw)) = (validated_attn.as_ref(), ref_attn) {
+                if let (Some(vs), Some(fp), Some(rw)) =
+                    (validated_attn.as_ref(), ref_attn_fp.as_deref(), ref_attn)
+                {
                     prepared_cache.put_state_attn_row(
-                        &ref_state.state_fp,
+                        fp,
                         prompt_ids.clone(),
                         vs.layer,
                         vs.query_pos,
@@ -486,15 +514,24 @@ impl super::V3ReadOnlyView<'_> {
             let mut candidate_cached = false;
             let cand_fp =
                 super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
+            let cand_attn_fp = validated_attn.as_ref().and_then(|vs| {
+                attn_prefix_fp(
+                    runtime.plan(),
+                    cand_key.as_ref(),
+                    soft_prompt.as_deref(),
+                    vs.layer,
+                )
+            });
             let same_as_ref = cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
             let cached_cand_attn = validated_attn.as_ref().and_then(|vs| {
-                cand_fp.as_deref().and_then(|fp| {
+                cand_attn_fp.as_deref().and_then(|fp| {
                     prepared_cache
                         .get_state_attn_row(fp, &prompt_ids, vs.layer, vs.query_pos)
-                        .filter(|w| w.len() >= vs.num_q_heads * (sp_len + prompt_ids.len()))
+                        .filter(|w| w.len() == vs.num_q_heads * (sp_len + prompt_ids.len()))
                 })
             });
             let mut cand_attn_row: Option<Vec<f32>> = cached_cand_attn.clone();
+            let mut cand_attn_from_cache = cached_cand_attn.is_some();
             let cand_eval = if same_as_ref {
                 candidate_cached = base_cached;
                 EvaluatedPair {
@@ -514,6 +551,7 @@ impl super::V3ReadOnlyView<'_> {
                     candidate_cached = true;
                     cached
                 } else {
+                    let tap_attn = attn_tap_layer.filter(|_| cached_cand_attn.is_none());
                     let (h, tap, attn_row) = if let Some((rl, ckpt)) =
                         cand_dirty_layer.and_then(|max_l| {
                             prepared_cache.get_prefix_layer_at_most(
@@ -538,7 +576,7 @@ impl super::V3ReadOnlyView<'_> {
                             &ckpt,
                             upgrade,
                             ephemeral_tap,
-                            attn_tap_layer,
+                            tap_attn,
                         )?
                     } else {
                         forward_final_hidden_capturing_with_tap(
@@ -550,12 +588,13 @@ impl super::V3ReadOnlyView<'_> {
                             &prompt_ids,
                             cand_dirty_layer.zip(cand_dirty_pfp.as_deref()),
                             ephemeral_tap,
-                            attn_tap_layer,
+                            tap_attn,
                         )?
                     };
                     cand_tap = tap;
                     if attn_row.is_some() {
                         cand_attn_row = attn_row;
+                        cand_attn_from_cache = false;
                     }
                     if let Some(fp) = cand_fp.as_deref() {
                         prepared_cache.put_state_hidden(fp, prompt_ids.clone(), h.clone());
@@ -588,12 +627,13 @@ impl super::V3ReadOnlyView<'_> {
                     &cand_ops,
                     cand_overrides.as_ref(),
                     cand_key.as_ref(),
-                    cand_fp.as_deref(),
+                    cand_attn_fp.as_deref(),
                     soft_prompt.as_deref(),
                     &prompt_ids,
                     vs,
                     &ap.spans,
                     cand_attn_row,
+                    cand_attn_from_cache,
                     resume_layer,
                     attn_t0.elapsed().as_secs_f64() * 1000.0,
                 )?)

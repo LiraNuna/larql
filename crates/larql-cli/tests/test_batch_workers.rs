@@ -383,4 +383,55 @@ fn batch_workers_matches_serial_bit_for_bit_and_preserves_order_and_streaming() 
     assert_eq!(stream_lines[5]["_summary"], serde_json::json!(true));
     assert_eq!(stream_lines[5]["ok"], serde_json::json!(true));
     assert_eq!(stream_lines[5]["errors"], serde_json::json!(0));
+
+    // 4. Adjacent non-parallel op (`infer`) must NOT disable parallelism on preceding probes.
+    let mixed_jsonl = dir.path().join("mixed_parallel.jsonl");
+    let mixed_lines = [
+        serde_json::json!({
+            "id": "m1", "op": "logit_diff", "prompt": p_a1, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "m2", "op": "logit_diff", "prompt": p_b1, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "m3", "op": "infer", "prompt": p_c1, "top": 2
+        })
+        .to_string(),
+    ];
+    std::fs::write(&mixed_jsonl, mixed_lines.join("\n")).unwrap();
+    let out_mixed = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args([
+            "lql",
+            "--batch-workers",
+            "2",
+            "--prompts-jsonl",
+            mixed_jsonl.to_str().unwrap(),
+            &setup,
+        ])
+        .output()
+        .expect("runs mixed parallel batch");
+    assert_eq!(out_mixed.status.code(), Some(0));
+    let mixed_stderr = String::from_utf8_lossy(&out_mixed.stderr);
+    assert!(
+        mixed_stderr.contains("2 subtrees (workers=2)"),
+        "expected mixed segment to keep logit_diff parallel, got: {mixed_stderr}"
+    );
+
+    // 5. Invalid `--batch-workers 0` must fail closed at CLI parsing.
+    let out_zero = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args([
+            "lql",
+            "--batch-workers",
+            "0",
+            "--prompts-jsonl",
+            mixed_jsonl.to_str().unwrap(),
+            &setup,
+        ])
+        .output()
+        .expect("runs invalid batch-workers 0");
+    assert_ne!(out_zero.status.code(), Some(0));
 }

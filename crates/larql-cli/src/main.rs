@@ -447,10 +447,10 @@ struct LqlArgs {
     stream_jsonl: bool,
 
     /// Number of parallel worker threads for independent top-level prefix-trie subtrees in
-    /// `--prompts-jsonl` mode (`1` = sequential, `2..=8` = concurrent subtrees sharing read-only
+    /// `--prompts-jsonl` mode (`1` = sequential, `2..=64` = concurrent subtrees sharing read-only
     /// `PreparedOperands` and per-key prefix/disk caches).
-    #[arg(long, default_value_t = 1)]
-    batch_workers: usize,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
+    batch_workers: u16,
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -627,7 +627,7 @@ fn real_main() -> i32 {
                     args.head_mask_out.as_deref(),
                     args.projector_out.as_deref(),
                     args.stream_jsonl,
-                    args.batch_workers,
+                    usize::from(args.batch_workers),
                 );
             }
             let stmt = args.statement.as_deref().unwrap_or_default();

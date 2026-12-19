@@ -1,6 +1,9 @@
 //! Override utility helpers (compose/execution override resolution, continuation selection,
 //! layer residual capture, and top-k softmax) split out of `overrides.rs`.
 
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use larql_kv::{shipped_continuations, CanonicalFactory};
 use larql_vindex::format::vindex3::opplan::exec::continuation_authority::ContinuationConfig;
 use larql_vindex::format::vindex3::opplan::exec::continuation_registry::{
@@ -10,6 +13,22 @@ use larql_vindex::tokenizers::Tokenizer;
 
 use super::V3Runtime;
 use crate::error::LqlError;
+
+/// Insert into a bounded RAM cache, evicting at most one existing entry instead of clearing
+/// the entire map (which would drop concurrent workers' in-flight prefix entries).
+pub(crate) fn insert_bounded<K: Eq + Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    max: usize,
+    key: K,
+    val: V,
+) {
+    if map.len() >= max && !map.contains_key(&key) {
+        if let Some(evict) = map.keys().next().cloned() {
+            map.remove(&evict);
+        }
+    }
+    map.insert(key, val);
+}
 
 /// The one raw-prompt encoder every V3 surface calls — the BOS rule
 /// lives with it in larql-inference, not here.
@@ -206,10 +225,66 @@ impl super::PreparedCache {
         overlay: std::sync::Arc<larql_vindex::format::vindex3::knowledge::ExternalWeightOverlay>,
     ) {
         if let Ok(mut g) = self.overlay_bank.lock() {
-            if g.len() >= 16 && !g.contains_key(&key) {
-                g.clear();
+            insert_bounded(&mut g, 16, key, overlay);
+        }
+    }
+
+    pub(crate) fn get_seq_kl_ref_normed(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        s_pos: usize,
+        e_pos: usize,
+    ) -> Option<Vec<Vec<f32>>> {
+        self.disk_cache().lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|dc| dc.get_seq_kl_normed(state_fp, prompt_ids, s_pos, e_pos))
+        })
+    }
+
+    pub(crate) fn put_seq_kl_ref_normed(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        s_pos: usize,
+        e_pos: usize,
+        rows: &[Vec<f32>],
+    ) {
+        if let Ok(guard) = self.disk_cache().lock() {
+            if let Some(dc) = guard.as_ref() {
+                dc.put_seq_kl_normed(state_fp, prompt_ids, s_pos, e_pos, rows);
             }
-            g.insert(key, overlay);
+        }
+    }
+
+    pub(crate) fn get_state_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
+        let key = (state_fp.to_string(), prompt_ids.to_vec());
+        if let Some(hit) = self
+            .state_hidden_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+        {
+            return Some(hit);
+        }
+        let disk_hit = self.disk_cache().lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|dc| dc.get_hidden(state_fp, prompt_ids))
+        })?;
+        if let Ok(mut guard) = self.state_hidden_cache.lock() {
+            insert_bounded(&mut guard, 512, key, disk_hit.clone());
+        }
+        Some(disk_hit)
+    }
+
+    pub(crate) fn put_state_hidden(&self, state_fp: &str, prompt_ids: Vec<u32>, hidden: Vec<f32>) {
+        if let Ok(guard) = self.disk_cache().lock() {
+            if let Some(dc) = guard.as_ref() {
+                dc.put_hidden(state_fp, &prompt_ids, &hidden);
+            }
+        }
+        if let Ok(mut guard) = self.state_hidden_cache.lock() {
+            insert_bounded(&mut guard, 512, (state_fp.to_string(), prompt_ids), hidden);
         }
     }
 
@@ -270,10 +345,7 @@ impl super::PreparedCache {
                 .and_then(|dc| dc.get_attn_row(state_fp, prompt_ids, layer, query_pos))
         })?;
         if let Ok(mut guard) = self.state_attn_cache.lock() {
-            if guard.len() >= 64 {
-                guard.clear();
-            }
-            guard.insert(key, disk_hit.clone());
+            insert_bounded(&mut guard, 64, key, disk_hit.clone());
         }
         Some(disk_hit)
     }
@@ -292,11 +364,12 @@ impl super::PreparedCache {
             }
         }
         if let Ok(mut guard) = self.state_attn_cache.lock() {
-            let key = (state_fp.to_string(), prompt_ids, layer, query_pos);
-            if guard.len() >= 64 && !guard.contains_key(&key) {
-                guard.clear();
-            }
-            guard.insert(key, weights);
+            insert_bounded(
+                &mut guard,
+                64,
+                (state_fp.to_string(), prompt_ids, layer, query_pos),
+                weights,
+            );
         }
     }
 }

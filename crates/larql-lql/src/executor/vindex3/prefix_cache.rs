@@ -149,7 +149,10 @@ impl PrefixStateCache {
         tokens: &[u32],
         limit: usize,
     ) -> Option<(usize, CanonicalKvState)> {
-        let mut guard = self.resumed_entries.lock().unwrap();
+        let mut guard = self
+            .resumed_entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let best_idx = guard
             .iter()
             .enumerate()
@@ -178,7 +181,10 @@ impl PrefixStateCache {
         if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
             return;
         }
-        let mut guard = self.resumed_entries.lock().unwrap();
+        let mut guard = self
+            .resumed_entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard
             .iter()
             .position(|e| e.start_layer == start_layer && e.key == *key && e.tokens == tokens)
@@ -202,7 +208,10 @@ impl PrefixStateCache {
         sim_bf16: bool,
         tokens: &[u32],
     ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
-        let mut guard = self.dirty_prefix_kv.lock().unwrap();
+        let mut guard = self
+            .dirty_prefix_kv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let pos = guard.iter().rposition(|e| {
             e.layer == layer
                 && e.sim_bf16 == sim_bf16
@@ -224,7 +233,10 @@ impl PrefixStateCache {
         kv: CanonicalKvState,
         layer_input_rows: Vec<Vec<f32>>,
     ) {
-        let mut guard = self.dirty_prefix_kv.lock().unwrap();
+        let mut guard = self
+            .dirty_prefix_kv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.iter().position(|e| {
             e.layer == layer
                 && e.sim_bf16 == sim_bf16
@@ -272,7 +284,7 @@ impl PrefixStateCache {
         key: &PrefixCacheKey,
         tokens: &[u32],
     ) -> Option<(CanonicalKvState, Vec<f32>)> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let pos = guard
             .entries
             .iter()
@@ -292,7 +304,7 @@ impl PrefixStateCache {
         key: &PrefixCacheKey,
         tokens: &[u32],
     ) -> Option<Vec<f32>> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.entries.iter().rev().find_map(|e| {
             if e.key == *key && e.tokens == tokens {
                 e.last_hidden.clone()
@@ -308,7 +320,7 @@ impl PrefixStateCache {
         tokens: &[u32],
         max_prefix_len: usize,
     ) -> Option<(usize, CanonicalKvState)> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let limit = max_prefix_len.min(tokens.len().saturating_sub(1));
         let best_idx = guard
             .entries
@@ -338,7 +350,7 @@ impl PrefixStateCache {
         tokens: &[u32],
         max_prefix_len: usize,
     ) -> usize {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let limit = max_prefix_len.min(tokens.len().saturating_sub(1));
         guard
             .recent_prompts
@@ -350,7 +362,7 @@ impl PrefixStateCache {
     }
 
     fn cached_soft_base(&self, key: &PrefixCacheKey) -> Option<CanonicalKvState> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let pos = guard.soft_bases.iter().rposition(|(k, _)| k == key)?;
         let kv = guard.soft_bases[pos].1.clone();
         let item = guard.soft_bases.remove(pos);
@@ -359,7 +371,7 @@ impl PrefixStateCache {
     }
 
     fn record_soft_base(&self, key: &PrefixCacheKey, kv: CanonicalKvState) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.soft_bases.iter().position(|(k, _)| k == key) {
             guard.soft_bases.remove(pos);
         } else if guard.soft_bases.len() >= MAX_SOFT_BASES {
@@ -375,7 +387,7 @@ impl PrefixStateCache {
         kv: CanonicalKvState,
         last_logits: Option<Vec<f32>>,
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::push_recent(&mut guard.recent_prompts, key, &tokens);
         if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
             return;
@@ -414,7 +426,7 @@ impl PrefixStateCache {
         kv: CanonicalKvState,
         last_hidden: Vec<f32>,
     ) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::push_recent(&mut guard.recent_prompts, key, &tokens);
         let (merged_logits, merged_planned) = if let Some(pos) = guard
             .entries
@@ -450,7 +462,7 @@ impl PrefixStateCache {
         if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
             return;
         }
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (merged_logits, merged_hidden, merged_planned) = if let Some(pos) = guard
             .entries
             .iter()
@@ -479,7 +491,7 @@ impl PrefixStateCache {
     }
 
     pub(crate) fn record_last_prompt(&self, key: &PrefixCacheKey, tokens: &[u32]) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::push_recent(&mut guard.recent_prompts, key, tokens);
     }
 }
@@ -529,6 +541,8 @@ fn initial_kv_state(
 ///   `layer_inputs[cap_l]` into RAM so `record_state_layer_tap` can stitch full-prompt
 ///   `layer_L` checkpoints to `--base-cache` without extra passes);
 /// - Falls back to retroactive `recent_prompts` LCP detection when no batch plan covers it.
+pub(crate) type PrefixAcquireOut = (CanonicalKvState, usize, Option<Vec<Vec<f32>>>);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_prefix_state_capturing(
     runtime: &V3Runtime,
@@ -539,11 +553,20 @@ pub(crate) fn acquire_prefix_state_capturing(
     prompt_ids: &[u32],
     max_prefix_len: usize,
     capture_layer: Option<(&PreparedCache, usize, &str)>,
-) -> Result<(CanonicalKvState, usize), LqlError> {
+) -> Result<PrefixAcquireOut, LqlError> {
     let limit = max_prefix_len.min(prompt_ids.len().saturating_sub(1));
     let (cached_len, cached_kv) = match cache.find_longest_prefix(key, prompt_ids, limit) {
         Some((p, st)) => (p, Some(st)),
         None => (0, None),
+    };
+    let mut prefix_rows: Option<Vec<Vec<f32>>> = if cached_len > 0 {
+        capture_layer
+            .filter(|_| soft_prompt.is_none())
+            .and_then(|(pc, cap_l, cap_fp)| {
+                pc.get_state_layer_prefix(cap_fp, &prompt_ids[..cached_len], cap_l)
+            })
+    } else {
+        None
     };
 
     let mut splits = cache.planned_split_lengths(prompt_ids, cached_len, limit);
@@ -558,10 +581,10 @@ pub(crate) fn acquire_prefix_state_capturing(
 
     if splits.is_empty() {
         if let Some(st) = cached_kv {
-            return Ok((st, cached_len));
+            return Ok((st, cached_len, prefix_rows));
         }
         let kv = initial_kv_state(runtime, ops, cache, key, soft_prompt)?;
-        return Ok((kv, 0));
+        return Ok((kv, 0, None));
     }
 
     let mut kv = match cached_kv {
@@ -573,15 +596,16 @@ pub(crate) fn acquire_prefix_state_capturing(
         if split_len <= cur_len {
             continue;
         }
-        let need_tap = capture_layer.filter(|&(pc, cap_l, cap_fp)| {
+        let existing_split_rows =
+            capture_layer
+                .filter(|_| soft_prompt.is_none())
+                .and_then(|(pc, cap_l, cap_fp)| {
+                    pc.get_state_layer_prefix(cap_fp, &prompt_ids[..split_len], cap_l)
+                });
+        let need_tap = capture_layer.filter(|_| {
             soft_prompt.is_none()
-                && pc
-                    .get_state_layer_prefix(cap_fp, &prompt_ids[..split_len], cap_l)
-                    .is_none()
-                && (cur_len == 0
-                    || pc
-                        .get_state_layer_prefix(cap_fp, &prompt_ids[..cur_len], cap_l)
-                        .is_some())
+                && existing_split_rows.is_none()
+                && (cur_len == 0 || prefix_rows.as_ref().is_some_and(|r| r.len() == cur_len))
         });
         if let Some((pc, cap_l, cap_fp)) = need_tap {
             let mut tap_req = BatchTapRequest::default();
@@ -599,13 +623,26 @@ pub(crate) fn acquire_prefix_state_capturing(
             )
             .map_err(|e| LqlError::exec("v3 prefix tap prefill failed", e))?;
             if let Some(new_rows) = tap_out.layer_inputs.remove(&cap_l) {
-                pc.record_state_layer_prefix_ram(
-                    cap_fp,
-                    &prompt_ids[..split_len],
-                    cap_l,
-                    cur_len,
-                    new_rows,
-                );
+                let stitched = if cur_len == 0 && new_rows.len() == split_len {
+                    Some(new_rows.clone())
+                } else if cur_len > 0 && new_rows.len() == split_len - cur_len {
+                    prefix_rows.take().map(|mut full| {
+                        full.extend(new_rows.iter().cloned());
+                        full
+                    })
+                } else {
+                    None
+                };
+                if let Some(full) = stitched {
+                    pc.record_state_layer_prefix_ram(
+                        cap_fp,
+                        &prompt_ids[..split_len],
+                        cap_l,
+                        0,
+                        full.clone(),
+                    );
+                    prefix_rows = Some(full);
+                }
             }
         } else {
             let _ = prefill_prepared_hidden(
@@ -616,6 +653,7 @@ pub(crate) fn acquire_prefix_state_capturing(
                 &mut kv,
             )
             .map_err(|e| LqlError::exec("v3 prefix prefill failed", e))?;
+            prefix_rows = existing_split_rows;
         }
         cache.record_prefix_only(
             key,
@@ -626,7 +664,7 @@ pub(crate) fn acquire_prefix_state_capturing(
         );
         cur_len = split_len;
     }
-    Ok((kv, cur_len))
+    Ok((kv, cur_len, prefix_rows))
 }
 
 /// Acquire a `CanonicalKvState` positioned at `prefix_len <= max_prefix_len` for `prompt_ids`.
@@ -639,7 +677,7 @@ pub(crate) fn acquire_prefix_state(
     prompt_ids: &[u32],
     max_prefix_len: usize,
 ) -> Result<(CanonicalKvState, usize), LqlError> {
-    acquire_prefix_state_capturing(
+    let (kv, len, _) = acquire_prefix_state_capturing(
         runtime,
         ops,
         cache,
@@ -648,7 +686,8 @@ pub(crate) fn acquire_prefix_state(
         prompt_ids,
         max_prefix_len,
         None,
-    )
+    )?;
+    Ok((kv, len))
 }
 
 /// Acquire a resumed-layer (`start_layer > 0`) `CanonicalKvState` at the deepest cached or

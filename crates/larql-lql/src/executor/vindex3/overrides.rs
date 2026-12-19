@@ -56,9 +56,8 @@ pub(crate) struct BaseDlaCacheKey {
     pub want_channels: bool,
 }
 
-const MAX_BASE_HIDDEN_ENTRIES: usize = 512;
 const MAX_BASE_DLA_ENTRIES: usize = 128;
-const MAX_BASE_LAYER_ENTRIES: usize = 48;
+const MAX_BASE_LAYER_ENTRIES: usize = 128;
 const MAX_SEQ_KL_REF_ENTRIES: usize = 12;
 
 /// Cached residual entering a layer boundary `L` for Base (or a Reference overlay), allowing
@@ -94,7 +93,7 @@ pub(crate) struct PreparedCache {
     base: Mutex<Option<Arc<PreparedOperands>>>,
     patched: Mutex<Option<CachedPrepared>>,
     soft_prompt: Mutex<Option<Arc<super::SoftPromptState>>>,
-    state_hidden_cache: Mutex<StateHiddenMap>,
+    pub(super) state_hidden_cache: Mutex<StateHiddenMap>,
     pub(super) state_attn_cache: Mutex<StateAttnMap>,
     state_dla_cache: Mutex<StateDlaMap>,
     state_layer_cache: Mutex<StateLayerMap>,
@@ -231,72 +230,6 @@ impl PreparedCache {
         arc
     }
 
-    pub(crate) fn get_seq_kl_ref_normed(
-        &self,
-        state_fp: &str,
-        prompt_ids: &[u32],
-        s_pos: usize,
-        e_pos: usize,
-    ) -> Option<Vec<Vec<f32>>> {
-        self.disk_cache.lock().ok().and_then(|g| {
-            g.as_ref()
-                .and_then(|dc| dc.get_seq_kl_normed(state_fp, prompt_ids, s_pos, e_pos))
-        })
-    }
-
-    pub(crate) fn put_seq_kl_ref_normed(
-        &self,
-        state_fp: &str,
-        prompt_ids: &[u32],
-        s_pos: usize,
-        e_pos: usize,
-        rows: &[Vec<f32>],
-    ) {
-        if let Ok(guard) = self.disk_cache.lock() {
-            if let Some(dc) = guard.as_ref() {
-                dc.put_seq_kl_normed(state_fp, prompt_ids, s_pos, e_pos, rows);
-            }
-        }
-    }
-
-    pub(crate) fn get_state_hidden(&self, state_fp: &str, prompt_ids: &[u32]) -> Option<Vec<f32>> {
-        let key = (state_fp.to_string(), prompt_ids.to_vec());
-        if let Some(hit) = self
-            .state_hidden_cache
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&key).cloned())
-        {
-            return Some(hit);
-        }
-        let disk_hit = self.disk_cache.lock().ok().and_then(|g| {
-            g.as_ref()
-                .and_then(|dc| dc.get_hidden(state_fp, prompt_ids))
-        })?;
-        if let Ok(mut guard) = self.state_hidden_cache.lock() {
-            if guard.len() >= MAX_BASE_HIDDEN_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(key, disk_hit.clone());
-        }
-        Some(disk_hit)
-    }
-
-    pub(crate) fn put_state_hidden(&self, state_fp: &str, prompt_ids: Vec<u32>, hidden: Vec<f32>) {
-        if let Ok(guard) = self.disk_cache.lock() {
-            if let Some(dc) = guard.as_ref() {
-                dc.put_hidden(state_fp, &prompt_ids, &hidden);
-            }
-        }
-        if let Ok(mut guard) = self.state_hidden_cache.lock() {
-            let key = (state_fp.to_string(), prompt_ids);
-            if guard.len() >= MAX_BASE_HIDDEN_ENTRIES && !guard.contains_key(&key) {
-                guard.clear();
-            }
-            guard.insert(key, hidden);
-        }
-    }
-
     pub(crate) fn get_state_dla(
         &self,
         state_fp: &str,
@@ -317,10 +250,12 @@ impl PreparedCache {
             .ok()
             .and_then(|g| g.as_ref().and_then(|dc| dc.get_dla(state_fp, key)))?;
         if let Ok(mut guard) = self.state_dla_cache.lock() {
-            if guard.len() >= MAX_BASE_DLA_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(full_key, disk_hit.clone());
+            super::overrides_util::insert_bounded(
+                &mut guard,
+                MAX_BASE_DLA_ENTRIES,
+                full_key,
+                disk_hit.clone(),
+            );
         }
         Some(disk_hit)
     }
@@ -337,11 +272,12 @@ impl PreparedCache {
             }
         }
         if let Ok(mut guard) = self.state_dla_cache.lock() {
-            let full_key = (state_fp.to_string(), key);
-            if guard.len() >= MAX_BASE_DLA_ENTRIES && !guard.contains_key(&full_key) {
-                guard.clear();
-            }
-            guard.insert(full_key, report);
+            super::overrides_util::insert_bounded(
+                &mut guard,
+                MAX_BASE_DLA_ENTRIES,
+                (state_fp.to_string(), key),
+                report,
+            );
         }
     }
 
@@ -372,10 +308,12 @@ impl PreparedCache {
             .filter(|ckpt| ckpt.rows.len() == prompt_ids.len())?;
         let arc = Arc::new(disk_hit);
         if let Ok(mut guard) = self.state_layer_cache.lock() {
-            if guard.len() >= MAX_BASE_LAYER_ENTRIES {
-                guard.clear();
-            }
-            guard.insert(full_key, Arc::clone(&arc));
+            super::overrides_util::insert_bounded(
+                &mut guard,
+                MAX_BASE_LAYER_ENTRIES,
+                full_key,
+                Arc::clone(&arc),
+            );
         }
         Some(arc)
     }
@@ -461,10 +399,9 @@ impl PreparedCache {
             (_, Some((dl, dckpt))) => {
                 let arc = Arc::new(dckpt);
                 if let Ok(mut guard) = self.state_layer_cache.lock() {
-                    if guard.len() >= MAX_BASE_LAYER_ENTRIES {
-                        guard.clear();
-                    }
-                    guard.insert(
+                    super::overrides_util::insert_bounded(
+                        &mut guard,
+                        MAX_BASE_LAYER_ENTRIES,
                         (state_fp.to_string(), prompt_ids.to_vec(), dl),
                         Arc::clone(&arc),
                     );
@@ -491,11 +428,12 @@ impl PreparedCache {
             }
         }
         if let Ok(mut guard) = self.state_layer_cache.lock() {
-            let key = (state_fp.to_string(), prompt_ids, layer);
-            if guard.len() >= MAX_BASE_LAYER_ENTRIES && !guard.contains_key(&key) {
-                guard.clear();
-            }
-            guard.insert(key, Arc::new(ckpt));
+            super::overrides_util::insert_bounded(
+                &mut guard,
+                MAX_BASE_LAYER_ENTRIES,
+                (state_fp.to_string(), prompt_ids, layer),
+                Arc::new(ckpt),
+            );
         }
     }
 
@@ -556,12 +494,10 @@ impl PreparedCache {
         };
         let Some(rows) = full_rows else { return };
         if let Ok(mut guard) = self.state_layer_cache.lock() {
-            let key = (state_fp.to_string(), prefix_ids.to_vec(), layer);
-            if guard.len() >= MAX_BASE_LAYER_ENTRIES && !guard.contains_key(&key) {
-                guard.clear();
-            }
-            guard.insert(
-                key,
+            super::overrides_util::insert_bounded(
+                &mut guard,
+                MAX_BASE_LAYER_ENTRIES,
+                (state_fp.to_string(), prefix_ids.to_vec(), layer),
                 Arc::new(BaseLayerCheckpoint {
                     rows,
                     emb_last: None,
@@ -573,12 +509,13 @@ impl PreparedCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_state_layer_tap(
+    pub(crate) fn record_state_layer_tap_with_prefix(
         &self,
         state_fp: &str,
         prompt_ids: &[u32],
         layer: usize,
         prefix_len: usize,
+        prefix_rows: Option<Vec<Vec<f32>>>,
         new_rows: Vec<Vec<f32>>,
         emb_last: Option<Vec<f32>>,
         post_attn: &[Option<Vec<f32>>],
@@ -587,7 +524,9 @@ impl PreparedCache {
         let full_rows = if prefix_len == 0 && new_rows.len() == prompt_ids.len() {
             Some(new_rows)
         } else if prefix_len > 0 && new_rows.len() == prompt_ids.len() - prefix_len {
-            self.get_state_layer_prefix(state_fp, &prompt_ids[..prefix_len], layer)
+            prefix_rows
+                .filter(|r| r.len() == prefix_len)
+                .or_else(|| self.get_state_layer_prefix(state_fp, &prompt_ids[..prefix_len], layer))
                 .map(|mut full| {
                     full.reserve(new_rows.len());
                     full.extend(new_rows);
@@ -614,6 +553,24 @@ impl PreparedCache {
                 post_attn_last,
                 post_layer_last,
             },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_state_layer_tap(
+        &self,
+        state_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        prefix_len: usize,
+        new_rows: Vec<Vec<f32>>,
+        emb_last: Option<Vec<f32>>,
+        post_attn: &[Option<Vec<f32>>],
+        post_layer: &[Option<Vec<f32>>],
+    ) {
+        self.record_state_layer_tap_with_prefix(
+            state_fp, prompt_ids, layer, prefix_len, None, new_rows, emb_last, post_attn,
+            post_layer,
         );
     }
 
@@ -686,7 +643,7 @@ pub(crate) fn prepared_operands_for_session(
         return Ok((Arc::new(ops), overrides, None));
     }
 
-    let patched_tensors = match overlay.live_weights() {
+    let mut patched_tensors: Vec<(String, String)> = match overlay.live_weights() {
         Ok(Some(view)) => view
             .tensors()
             .iter()
@@ -700,11 +657,17 @@ pub(crate) fn prepared_operands_for_session(
             )));
         }
     };
+    patched_tensors.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let key = PreparedCacheKey { patched_tensors };
 
     // Unpatched base model path: reuse `cache.base` directly (0ms on DISCARD WEIGHT EDITS).
     if key.patched_tensors.is_empty() {
-        if let Some(base) = cache.base.lock().unwrap().as_ref() {
+        if let Some(base) = cache
+            .base
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             return Ok((Arc::clone(base), overrides, Some(key)));
         }
         let ops = Arc::new(
@@ -716,14 +679,14 @@ pub(crate) fn prepared_operands_for_session(
             )
             .map_err(|e| LqlError::exec("prepare operands failed", e))?,
         );
-        *cache.base.lock().unwrap() = Some(Arc::clone(&ops));
+        *cache.base.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&ops));
         return Ok((ops, overrides, Some(key)));
     }
 
     // Patched model path: hit `cache.patched` if same digest set, otherwise release previous
     // patched layer(s) and incrementally rebuild over `cache.base` when available.
     {
-        let mut guard = cache.patched.lock().unwrap();
+        let mut guard = cache.patched.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.as_ref().filter(|e| e.key == key) {
             return Ok((Arc::clone(&entry.operands), overrides, Some(key)));
         }
@@ -735,7 +698,12 @@ pub(crate) fn prepared_operands_for_session(
         Some(ov) => OperandSource::overlaid(runtime.store(), ov),
         None => runtime.operands(),
     };
-    let base_ref = cache.base.lock().unwrap().as_ref().map(Arc::clone);
+    let base_ref = cache
+        .base
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(Arc::clone);
     let ops = Arc::new(match base_ref {
         Some(ref base) => PreparedOperands::load_reusing(
             runtime.plan(),
@@ -754,7 +722,7 @@ pub(crate) fn prepared_operands_for_session(
         .map_err(|e| LqlError::exec("prepare operands failed", e))?,
     });
     confirm_patched_weights_ran(overrides.as_ref())?;
-    *cache.patched.lock().unwrap() = Some(CachedPrepared {
+    *cache.patched.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedPrepared {
         key: key.clone(),
         operands: Arc::clone(&ops),
     });

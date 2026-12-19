@@ -617,5 +617,56 @@ fn resume_overlay_skips_parent_layers_while_comparing_against_raw_base_bit_for_b
     assert!(kl_b.ref_source.is_none());
     assert_eq!(kl_b.resume_layer, Some(3), "diff_seq_kl must resume at L3!");
     assert_eq!(kl_b.mean_kl.to_bits(), cold_kl.mean_kl.to_bits());
+
+    // Regression: when cand == resume_overlay, first_dirty_layer == plan.layers.len() (4).
+    // Caching layer_L4.bin and resuming diff_seq_kl at layer == plan.layers.len() must not crash!
+    let cold_parent_kl = open_session(&container, None, Some(&ov_parent))
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            larql_lql::operations::SeqKlTeacher::Reference,
+            2,
+            2,
+            2,
+            false,
+        )
+        .unwrap();
+    let mut s3 = open_session(&container, Some(&base_cache), Some(&ov_parent));
+    s3.set_ref_cache_dir(Some(dir.path().join("ref_cache_parent")));
+    s3.set_resume_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let _ = s3.diff_logit_diff(prompt, 5u32, 12u32).unwrap();
+    let kl_p1 = s3
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            larql_lql::operations::SeqKlTeacher::Reference,
+            2,
+            2,
+            2,
+            false,
+        )
+        .unwrap();
+    // Second run hits cached layer_L4.bin directly at layer == plan.layers.len()!
+    let mut s4 = open_session(&container, Some(&base_cache), Some(&ov_parent));
+    s4.set_ref_cache_dir(Some(dir.path().join("ref_cache_parent")));
+    s4.set_resume_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let kl_p2 = s4
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            larql_lql::operations::SeqKlTeacher::Reference,
+            2,
+            2,
+            2,
+            false,
+        )
+        .unwrap();
+    assert_eq!(kl_p1.mean_kl.to_bits(), cold_parent_kl.mean_kl.to_bits());
+    assert_eq!(kl_p2.mean_kl.to_bits(), cold_parent_kl.mean_kl.to_bits());
     assert!(s2.clear_resume_overlay().unwrap());
 }

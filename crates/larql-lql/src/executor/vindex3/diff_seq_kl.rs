@@ -5,7 +5,6 @@
 //! projects `[start_pos..end_pos]` via batched GEMM, and reports KL/JSD/flips/margin erosion.
 
 use larql_inference::vindex3::PlaneEvent;
-use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
     prefill_prepared_embeds, prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest,
@@ -19,13 +18,8 @@ use super::diff_seq_kl_math::{
     RawPosStats, DEFAULT_BORDERLINE_MARGIN,
 };
 pub use super::diff_seq_kl_math::{CompetingToken, SeqKlBucket, TopTokenDiff};
-use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
-use super::{
-    encode_raw_prompt, prefix_cache, prepared_operands_for_session, v3_continuation,
-    PreparedCacheKey, V3Runtime,
-};
+use super::{encode_raw_prompt, prefix_cache, v3_continuation, PreparedCacheKey, V3Runtime};
 use crate::error::LqlError;
-use crate::executor::Session;
 
 /// Which side acts as the teacher distribution `P_teacher` in `KL(P_teacher || P_student)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,77 +103,6 @@ pub struct DiffSeqKlReport {
 }
 
 const LM_HEAD_CHUNK: usize = 32;
-
-impl Session {
-    /// Profile full-sequence per-token teacher–student divergence (`KL(P_teacher || P_student)`,
-    /// `reverse_kl`, `JSD`, `exact_top1_flip_count`, `margin_erosion`, positional buckets, and
-    /// top-`k` competing-token breakdowns) in ONE forward pass per side + batched `lm_head`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn diff_seq_kl(
-        &self,
-        prompt: &str,
-        start_pos: Option<isize>,
-        end_pos: Option<isize>,
-        teacher_side: SeqKlTeacher,
-        top_k: usize,
-        top_tokens: usize,
-        buckets: usize,
-        include_per_token: bool,
-    ) -> Result<DiffSeqKlReport, LqlError> {
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DIFF SEQ KL")?;
-        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
-        let (cand_ops, cand_overrides, cand_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
-        let dirty_layer = if soft_prompt.is_some() {
-            None
-        } else {
-            first_dirty_layer_between(
-                runtime,
-                &cand_ops,
-                cand_overrides.as_ref(),
-                cand_key.as_ref(),
-                &ref_state,
-            )
-        };
-        let cand_dirty_layer = if soft_prompt.is_some() {
-            None
-        } else {
-            super::ref_overlay::best_cand_resume_dirty_layer(
-                runtime,
-                prepared_cache,
-                &cand_ops,
-                cand_overrides.as_ref(),
-                cand_key.as_ref(),
-                &ref_state,
-            )
-        };
-        with_sim_bf16_residual(self.sim_bf16, || {
-            diff_seq_kl_with_resolved(
-                runtime,
-                tokenizer,
-                bos_token,
-                prepared_cache,
-                &ref_state,
-                &cand_ops,
-                cand_key.as_ref(),
-                soft_prompt.as_deref(),
-                dirty_layer,
-                cand_dirty_layer,
-                prompt,
-                start_pos,
-                end_pos,
-                teacher_side,
-                top_k,
-                top_tokens,
-                buckets,
-                include_per_token,
-                true,
-            )
-        })
-    }
-}
 
 /// Core `diff_seq_kl` execution over already-resolved, thread-safe (`Sync`) runtime & operand
 /// handles — shared by [`Session::diff_seq_kl`] and parallel [`Session::diff_seq_kl_batch`].
@@ -651,6 +574,20 @@ fn forward_all_post_layer(
     prefix_opt: Option<(&super::PreparedCache, &PreparedCacheKey, usize)>,
 ) -> Result<AllHiddenOut, LqlError> {
     let plan = runtime.plan();
+    if let Some((l, rows)) = resume.filter(|(l, _)| *l >= plan.layers.len()) {
+        if rows.len() != prompt_ids.len() {
+            return Err(LqlError::Execution(format!(
+                "diff_seq_kl: resumed layer-{l} rows {} != {}",
+                rows.len(),
+                prompt_ids.len()
+            )));
+        }
+        return Ok((
+            rows.to_vec(),
+            (capture_layer == Some(l)).then(|| rows.to_vec()),
+            0,
+        ));
+    }
     let last_layer = plan.layers.len().saturating_sub(1);
 
     // Optional shared-prefix KV/conv reuse when we don't need positions `< max_prefix_len`.

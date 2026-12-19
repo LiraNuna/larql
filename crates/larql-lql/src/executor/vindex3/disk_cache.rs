@@ -46,9 +46,15 @@ pub(crate) fn state_fingerprint(
     if wkey.patched_tensors().is_empty() && soft_prompt.is_none() {
         return Some(String::new());
     }
+    let mut sorted: Vec<(&str, &str)> = wkey
+        .patched_tensors()
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    sorted.sort_unstable_by_key(|(name, _)| *name);
     let mut h = Sha256::new();
-    h.update((wkey.patched_tensors().len() as u64).to_le_bytes());
-    for (name, sha) in wkey.patched_tensors() {
+    h.update((sorted.len() as u64).to_le_bytes());
+    for (name, sha) in sorted {
         h.update((name.len() as u64).to_le_bytes());
         h.update(name.as_bytes());
         h.update((sha.len() as u64).to_le_bytes());
@@ -84,6 +90,7 @@ pub(crate) fn prefix_state_fingerprint(
     if kept.is_empty() && soft_prompt.is_none() {
         return Some(String::new());
     }
+    kept.sort_unstable_by_key(|(name, _)| *name);
     let mut h = Sha256::new();
     h.update((kept.len() as u64).to_le_bytes());
     for (name, sha) in kept {

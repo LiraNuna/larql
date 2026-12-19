@@ -22,7 +22,9 @@ pub use super::diff_attn_report::{
     AttnKeySpan, AttnPositionDiff, AttnSpanMass, AttnSpanProbeSpec, DiffAttnHeadReport,
     DiffAttnReport,
 };
-use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref, DiffRefState};
+use super::ref_overlay::{
+    best_cand_resume_dirty_layer, first_dirty_layer_between, resolve_diff_ref, DiffRefState,
+};
 use super::{
     encode_raw_prompt, prefix_cache, prepared_operands_for_session, v3_continuation,
     PrefixCacheKey, PreparedCache, PreparedCacheKey, V3Runtime,
@@ -31,6 +33,17 @@ use crate::error::LqlError;
 use crate::executor::Session;
 
 type RefAttnOut = (Vec<f32>, Option<Vec<Vec<f32>>>, Option<usize>);
+
+/// Prefix-exact fingerprint for attention weights at `layer` (depends ONLY on layers `0..=layer`).
+/// Sharing this key lets `L23`-only surgery sweeps reuse `L22` attention rows at 0ms!
+pub(super) fn attn_prefix_fp(
+    plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
+    key: Option<&PreparedCacheKey>,
+    soft_prompt: Option<&super::SoftPromptState>,
+    layer: usize,
+) -> Option<String> {
+    super::disk_cache::prefix_state_fingerprint(plan, key, soft_prompt, layer + 1)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_ref_attn_row(
@@ -41,16 +54,18 @@ pub(super) fn resolve_ref_attn_row(
     spec: &ValidatedAttnSpec,
     capture_layer: Option<(usize, &str)>,
 ) -> Result<RefAttnOut, LqlError> {
+    let plan = runtime.plan();
+    let ref_attn_fp = attn_prefix_fp(plan, Some(&ref_state.key), None, spec.layer)
+        .unwrap_or_else(|| ref_state.state_fp.clone());
     let expected_len = spec.num_q_heads * prompt_ids.len();
     if capture_layer.is_none() {
         if let Some(hit) = prepared_cache
-            .get_state_attn_row(&ref_state.state_fp, prompt_ids, spec.layer, spec.query_pos)
-            .filter(|w| w.len() >= expected_len)
+            .get_state_attn_row(&ref_attn_fp, prompt_ids, spec.layer, spec.query_pos)
+            .filter(|w| w.len() == expected_len)
         {
             return Ok((hit, None, None));
         }
     }
-    let plan = runtime.plan();
     let max_resume = capture_layer.map_or(spec.layer, |(cl, _)| cl.min(spec.layer));
     let cached = prepared_cache.get_prefix_layer_at_most(
         plan,
@@ -78,7 +93,7 @@ pub(super) fn resolve_ref_attn_row(
         want_cap.map(|(_, fp)| (prepared_cache, fp)),
     )?;
     prepared_cache.put_state_attn_row(
-        &ref_state.state_fp,
+        &ref_attn_fp,
         prompt_ids.to_vec(),
         spec.layer,
         spec.query_pos,
@@ -100,66 +115,85 @@ pub(super) fn finalize_fused_attn(
     cand_ops: &PreparedOperands,
     cand_overrides: Option<&larql_inference::vindex3::OperandOverrides>,
     cand_key: Option<&PreparedCacheKey>,
-    cand_fp: Option<&str>,
+    cand_attn_fp: Option<&str>,
     soft_prompt: Option<&super::SoftPromptState>,
     prompt_ids: &[u32],
     spec: &ValidatedAttnSpec,
     spans: &[AttnKeySpan],
     cand_attn_row: Option<Vec<f32>>,
-    resume_layer: Option<usize>,
+    cand_attn_from_cache: bool,
+    stage1_resume_layer: Option<usize>,
     elapsed_ms: f64,
 ) -> Result<DiffAttnReport, LqlError> {
+    let plan = runtime.plan();
     let sp_len = soft_prompt.map_or(0, |sp| sp.embeds.len());
     let expected_cand_len = spec.num_q_heads * (sp_len + prompt_ids.len());
+    let ref_attn_fp = attn_prefix_fp(plan, Some(&ref_state.key), None, spec.layer)
+        .unwrap_or_else(|| ref_state.state_fp.clone());
     let cand_same_up_to_layer = soft_prompt.is_none()
-        && (cand_fp == Some(ref_state.state_fp.as_str())
+        && (cand_attn_fp == Some(ref_attn_fp.as_str())
             || first_dirty_layer_between(runtime, cand_ops, cand_overrides, cand_key, ref_state)
                 .is_some_and(|dl| dl > spec.layer));
 
-    let ref_row = if cand_same_up_to_layer {
+    let (ref_row, ref_used_l) = if cand_same_up_to_layer {
         if let Some(cw) = cand_attn_row
             .as_ref()
-            .filter(|w| w.len() >= expected_cand_len)
+            .filter(|w| w.len() == expected_cand_len)
         {
-            prepared_cache.put_state_attn_row(
-                &ref_state.state_fp,
-                prompt_ids.to_vec(),
-                spec.layer,
-                spec.query_pos,
+            if !cand_attn_from_cache {
+                prepared_cache.put_state_attn_row(
+                    &ref_attn_fp,
+                    prompt_ids.to_vec(),
+                    spec.layer,
+                    spec.query_pos,
+                    cw.clone(),
+                );
+            }
+            (
                 cw.clone(),
-            );
-            cw.clone()
+                (!cand_attn_from_cache)
+                    .then_some(stage1_resume_layer)
+                    .flatten(),
+            )
         } else {
-            resolve_ref_attn_row(runtime, prepared_cache, ref_state, prompt_ids, spec, None)?.0
+            let (r, _, ul) =
+                resolve_ref_attn_row(runtime, prepared_cache, ref_state, prompt_ids, spec, None)?;
+            (r, ul)
         }
     } else {
-        resolve_ref_attn_row(runtime, prepared_cache, ref_state, prompt_ids, spec, None)?.0
+        let (r, _, ul) =
+            resolve_ref_attn_row(runtime, prepared_cache, ref_state, prompt_ids, spec, None)?;
+        (r, ul)
     };
 
-    let cand_row = if let Some(cw) = cand_attn_row.filter(|w| w.len() >= expected_cand_len) {
-        if let Some(fp) = cand_fp {
-            prepared_cache.put_state_attn_row(
-                fp,
-                prompt_ids.to_vec(),
-                spec.layer,
-                spec.query_pos,
-                cw.clone(),
-            );
+    let (cand_row, attn_resume_layer) = if let Some(cw) =
+        cand_attn_row.filter(|w| w.len() == expected_cand_len)
+    {
+        if !cand_attn_from_cache {
+            if let Some(fp) = cand_attn_fp {
+                if !cand_same_up_to_layer || fp != ref_attn_fp.as_str() {
+                    prepared_cache.put_state_attn_row(
+                        fp,
+                        prompt_ids.to_vec(),
+                        spec.layer,
+                        spec.query_pos,
+                        cw.clone(),
+                    );
+                }
+            }
         }
-        cw
+        let used = (!cand_attn_from_cache)
+            .then_some(stage1_resume_layer)
+            .flatten();
+        (cw, used)
     } else if cand_same_up_to_layer {
-        ref_row.clone()
+        (ref_row.clone(), ref_used_l)
     } else {
         let cached_layer = soft_prompt.is_none().then(|| {
-            prepared_cache.get_prefix_layer_at_most(
-                runtime.plan(),
-                cand_key,
-                None,
-                prompt_ids,
-                spec.layer,
-            )
+            prepared_cache.get_prefix_layer_at_most(plan, cand_key, None, prompt_ids, spec.layer)
         });
         let resume_buf = cached_layer.flatten();
+        let used_l = resume_buf.as_ref().map(|(l, _)| *l);
         let (cw, _) = forward_attn_weights(
             runtime,
             cand_ops,
@@ -173,7 +207,7 @@ pub(super) fn finalize_fused_attn(
             None,
             None,
         )?;
-        if let Some(fp) = cand_fp {
+        if let Some(fp) = cand_attn_fp {
             prepared_cache.put_state_attn_row(
                 fp,
                 prompt_ids.to_vec(),
@@ -182,7 +216,7 @@ pub(super) fn finalize_fused_attn(
                 cw.clone(),
             );
         }
-        cw
+        (cw, used_l)
     };
 
     build_diff_attn_report(
@@ -194,7 +228,7 @@ pub(super) fn finalize_fused_attn(
         &ref_row,
         &cand_row,
         ref_state.ref_source.clone(),
-        resume_layer,
+        attn_resume_layer,
         elapsed_ms,
     )
 }
@@ -280,12 +314,26 @@ impl super::V3ReadOnlyView<'_> {
             };
 
             let plan = runtime.plan();
-            let cand_fp =
-                super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
+            let ref_attn_fp = attn_prefix_fp(plan, Some(&ref_state.key), None, layer)
+                .unwrap_or_else(|| ref_state.state_fp.clone());
+            let cand_attn_fp =
+                attn_prefix_fp(plan, cand_key.as_ref(), soft_prompt.as_deref(), layer);
             let same_as_ref =
-                soft_prompt.is_none() && cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
+                soft_prompt.is_none() && cand_attn_fp.as_deref() == Some(ref_attn_fp.as_str());
             let expected_ref_len = spec.num_q_heads * seq_len;
             let expected_cand_len = spec.num_q_heads * (sp_len + seq_len);
+            let cand_dirty_layer = if soft_prompt.is_some() {
+                None
+            } else {
+                best_cand_resume_dirty_layer(
+                    runtime,
+                    prepared_cache,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    &ref_state,
+                )
+            };
 
             let (ref_row, cand_row, resume_layer) = if same_as_ref
                 || (soft_prompt.is_none() && dirty_layer.is_some_and(|l| l > layer))
@@ -309,14 +357,14 @@ impl super::V3ReadOnlyView<'_> {
                 .unwrap_or_else(|| ref_state.state_fp.clone());
 
                 let cached_ref = prepared_cache
-                    .get_state_attn_row(&ref_state.state_fp, &prompt_ids, layer, spec.query_pos)
-                    .filter(|w| w.len() >= expected_ref_len);
-                let cached_cand = cand_fp
+                    .get_state_attn_row(&ref_attn_fp, &prompt_ids, layer, spec.query_pos)
+                    .filter(|w| w.len() == expected_ref_len);
+                let cached_cand = cand_attn_fp
                     .as_deref()
                     .and_then(|fp| {
                         prepared_cache.get_state_attn_row(fp, &prompt_ids, layer, spec.query_pos)
                     })
-                    .filter(|w| w.len() >= expected_cand_len);
+                    .filter(|w| w.len() == expected_cand_len);
 
                 let (ref_w, captured_rl, ref_used_l) = if let Some(rw) = cached_ref {
                     (rw, None, None)
@@ -331,8 +379,45 @@ impl super::V3ReadOnlyView<'_> {
                     )?
                 };
 
+                let deeper_cand_ckpt = cand_dirty_layer
+                    .map(|cd| cd.min(layer))
+                    .filter(|&cd| cd > rl)
+                    .and_then(|cd| {
+                        prepared_cache.get_prefix_layer_at_most(
+                            plan,
+                            cand_key.as_ref(),
+                            None,
+                            &prompt_ids,
+                            cd,
+                        )
+                    });
+
                 let (cand_w, used_l) = if let Some(cw) = cached_cand {
-                    (cw, ref_used_l.or(Some(rl)))
+                    (cw, ref_used_l)
+                } else if let Some((cl, ckpt)) = deeper_cand_ckpt {
+                    let (cw, _) = forward_attn_weights(
+                        runtime,
+                        &cand_ops,
+                        prepared_cache,
+                        cand_key.as_ref(),
+                        &prompt_ids,
+                        layer,
+                        spec.query_pos,
+                        None,
+                        Some((cl, ckpt.rows.as_slice())),
+                        None,
+                        None,
+                    )?;
+                    if let Some(fp) = cand_attn_fp.as_deref() {
+                        prepared_cache.put_state_attn_row(
+                            fp,
+                            prompt_ids.clone(),
+                            layer,
+                            spec.query_pos,
+                            cw.clone(),
+                        );
+                    }
+                    (cw, Some(cl))
                 } else if let Some(rows) = captured_rl {
                     let (cw, _) = forward_attn_weights(
                         runtime,
@@ -347,7 +432,7 @@ impl super::V3ReadOnlyView<'_> {
                         None,
                         None,
                     )?;
-                    if let Some(fp) = cand_fp.as_deref() {
+                    if let Some(fp) = cand_attn_fp.as_deref() {
                         prepared_cache.put_state_attn_row(
                             fp,
                             prompt_ids.clone(),
@@ -377,7 +462,7 @@ impl super::V3ReadOnlyView<'_> {
                         None,
                         None,
                     )?;
-                    if let Some(fp) = cand_fp.as_deref() {
+                    if let Some(fp) = cand_attn_fp.as_deref() {
                         prepared_cache.put_state_attn_row(
                             fp,
                             prompt_ids.clone(),
@@ -401,7 +486,7 @@ impl super::V3ReadOnlyView<'_> {
                         Some(rl),
                         Some((prepared_cache, rl_pfp.as_str())),
                     )?;
-                    if let Some(fp) = cand_fp.as_deref() {
+                    if let Some(fp) = cand_attn_fp.as_deref() {
                         prepared_cache.put_state_attn_row(
                             fp,
                             prompt_ids.clone(),
@@ -422,12 +507,12 @@ impl super::V3ReadOnlyView<'_> {
                     &spec,
                     None,
                 )?;
-                let cached_cand = cand_fp
+                let cached_cand = cand_attn_fp
                     .as_deref()
                     .and_then(|fp| {
                         prepared_cache.get_state_attn_row(fp, &prompt_ids, layer, spec.query_pos)
                     })
-                    .filter(|w| w.len() >= expected_cand_len);
+                    .filter(|w| w.len() == expected_cand_len);
                 let cand_w = if let Some(cw) = cached_cand {
                     cw
                 } else {
@@ -444,7 +529,7 @@ impl super::V3ReadOnlyView<'_> {
                         None,
                         None,
                     )?;
-                    if let Some(fp) = cand_fp.as_deref() {
+                    if let Some(fp) = cand_attn_fp.as_deref() {
                         prepared_cache.put_state_attn_row(
                             fp,
                             prompt_ids.clone(),

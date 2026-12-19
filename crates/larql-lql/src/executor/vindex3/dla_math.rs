@@ -176,13 +176,13 @@ pub(super) fn run_dla_traversal(
     };
 
     let can_prefix_cache = prefix_cache::plan_supports_prefix_cache(runtime);
-    let (observed, mut tap_out, prefix_len) =
+    let (observed, mut tap_out, prefix_len, prefix_rows) =
         if let Some(ref wkey) = cache_key.filter(|_| can_prefix_cache) {
             let pkey = PrefixCacheKey {
                 weights: wkey.clone(),
                 soft_prompt_sha256: soft_prompt.map(|sp| sp.sha256.clone()),
             };
-            let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state_capturing(
+            let (mut kv, prefix_len, prefix_rows) = prefix_cache::acquire_prefix_state_capturing(
                 runtime,
                 ops,
                 prepared_cache.prefix(),
@@ -210,7 +210,7 @@ pub(super) fn run_dla_traversal(
                 kv,
                 obs.output.logits.clone(),
             );
-            (obs, to, prefix_len)
+            (obs, to, prefix_len, prefix_rows)
         } else if let Some(sp) = soft_prompt {
             let mut kv = v3_continuation(runtime)?.build();
             prefill_prepared_embeds(plan, ops, &sp.embeds, runtime.backend(), &mut *kv)
@@ -226,7 +226,7 @@ pub(super) fn run_dla_traversal(
                 &mut sink,
             )
             .map_err(|e| LqlError::exec("DLA forward pass failed", e))?;
-            (obs, to, 0)
+            (obs, to, 0, None)
         } else {
             let continuation = v3_continuation(runtime)?;
             let state = requires_continuation(plan).then(|| continuation.build());
@@ -241,16 +241,17 @@ pub(super) fn run_dla_traversal(
                 &mut sink,
             )
             .map_err(|e| LqlError::exec("DLA forward pass failed", e))?;
-            (obs, to, 0)
+            (obs, to, 0, None)
         };
 
     if let Some(l) = capture_layer {
         if let Some(new_rows) = tap_out.layer_inputs.remove(&l) {
-            prepared_cache.record_state_layer_tap(
+            prepared_cache.record_state_layer_tap_with_prefix(
                 &ckpt_opts.capture_state_fp,
                 prompt_ids,
                 l,
                 prefix_len,
+                prefix_rows,
                 new_rows,
                 h_emb.clone(),
                 &post_attn,

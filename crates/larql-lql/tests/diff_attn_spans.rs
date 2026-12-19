@@ -420,3 +420,124 @@ fn fused_logit_diff_attn_spans_matches_standalone_diff_attn_bit_for_bit_with_tri
         expected_b.heads[0].tv_distance.to_bits()
     );
 }
+
+#[test]
+fn fused_attn_spans_with_deeper_resume_layer_shares_prefix_attn_cache_without_looping() {
+    use larql_lql::operations::AttnSpanProbeSpec;
+    let (dir, vindex, _) = build_fixture();
+    let base_cache = dir.path().join("base_cache");
+    let ref_cache = dir.path().join("ref_cache");
+    let prompt = "t1 t2 t3 t4 t5 t6 t7 t8";
+
+    // Parent edits L0 (so L1 attn differs from RAW_BASE); children A & B share L0..L2 and differ
+    // only at L3 FFN, so --resume-ref yields resume_layer=3 > attn_layer=1!
+    let l0_w = lcg_values(HIDDEN * INTERMEDIATE, 8101);
+    let make_ov = |name: &str, l3_seed: Option<u64>| {
+        let out = dir.path().join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut sh = ShardBuilder::new();
+        push_bf16(
+            &mut sh,
+            "model.layers.0.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            &l0_w,
+        );
+        if let Some(s) = l3_seed {
+            push_bf16(
+                &mut sh,
+                "model.layers.3.feed_forward.w2.weight",
+                &[HIDDEN, INTERMEDIATE],
+                &lcg_values(HIDDEN * INTERMEDIATE, s),
+            );
+        }
+        sh.write(&out);
+        out
+    };
+    let ov_parent = make_ov("ov_parent", None);
+    let ov_a = make_ov("ov_a", Some(8201));
+    let ov_b = make_ov("ov_b", Some(8202));
+
+    let spans = vec![
+        AttnKeySpan {
+            name: "first".into(),
+            start: 0,
+            end: 4,
+        },
+        AttnKeySpan {
+            name: "second".into(),
+            start: 4,
+            end: 8,
+        },
+    ];
+    let spec = AttnSpanProbeSpec {
+        layer: 1,
+        heads: Some(vec![0]),
+        top_k: Some(4),
+        spans: spans.clone(),
+    };
+
+    let mut cold_b = Session::new();
+    cold_b
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    cold_b
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_b))).unwrap())
+        .unwrap();
+    let exp_attn = cold_b
+        .diff_attn_with_spans(prompt, 1, Some(&[0]), Some(-1), 4, &spans)
+        .unwrap();
+
+    // Session 1: primes Parent@L3 checkpoint + L1 prefix-fingerprinted attn row on ov_a.
+    let mut s1 = Session::new();
+    s1.set_base_cache_dir(Some(base_cache.clone()));
+    s1.set_ref_cache_dir(Some(ref_cache.clone()));
+    s1.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s1.set_resume_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    s1.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_a))).unwrap())
+        .unwrap();
+    let d_a = s1
+        .diff_logit_diff_with_options(prompt, "t7", "t8", None, Some(&spec))
+        .unwrap();
+    let a_a = d_a.attn.as_ref().expect("fused attn on ov_a");
+    assert_ne!(
+        a_a.resume_layer,
+        Some(3),
+        "L1 attn report must never claim resume_layer=3"
+    );
+
+    // Session 2 (fresh RAM, warm disk caches): ov_b resumes Stage 1 at L3 AND hits ov_a's cached
+    // L1 attn row via prefix_state_fingerprint(L2) (0ms hit -> attn.resume_layer == None)!
+    let mut s2 = Session::new();
+    s2.set_base_cache_dir(Some(base_cache));
+    s2.set_ref_cache_dir(Some(ref_cache));
+    s2.execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s2.set_resume_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    s2.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_b))).unwrap())
+        .unwrap();
+    let d_b1 = s2
+        .diff_logit_diff_with_options(prompt, "t7", "t8", None, Some(&spec))
+        .unwrap();
+    assert_eq!(d_b1.resume_layer, Some(3));
+    let a_b1 = d_b1.attn.as_ref().expect("fused attn on ov_b");
+    assert_eq!(
+        a_b1.resume_layer, None,
+        "L1 attn must hit shared L0..L1 disk cache"
+    );
+    assert_eq!(
+        a_b1.heads[0].tv_distance.to_bits(),
+        exp_attn.heads[0].tv_distance.to_bits()
+    );
+
+    // Repeat on ov_b must hit candidate_cached=true (no permanent hidden-cache miss loop!).
+    let d_b2 = s2
+        .diff_logit_diff_with_options(prompt, "t7", "t8", None, Some(&spec))
+        .unwrap();
+    assert!(
+        d_b2.candidate_cached,
+        "repeat call must hit cached candidate hidden"
+    );
+}

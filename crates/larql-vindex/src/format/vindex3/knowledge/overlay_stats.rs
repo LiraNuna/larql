@@ -17,6 +17,8 @@ use super::overlay_stats_math::{
     compute_bf16_attn_slices, compute_f32_attn_slices, find_ballast_rows, AttnSliceRole,
     SliceSqResult,
 };
+use crate::format::vindex3::opplan::exec::backend::MatrixClass;
+use crate::format::vindex3::opplan::planned::Operation;
 use crate::format::vindex3::opplan::{ComponentOpPlan, LayerAttention, LayerFfn};
 
 /// Per-head and per-KV-group Frobenius delta norms (`||ΔW||_F`) for one modified softmax
@@ -99,8 +101,19 @@ pub(super) fn compute_overlay_integrity_stats(
     let mut tensor_layer: BTreeMap<(String, String), usize> = BTreeMap::new();
     let mut tensor_submodule: BTreeMap<(String, String), LayerSubmodule> = BTreeMap::new();
     for planned in plan.planned_operands() {
-        if let Some(l) = planned.layer {
-            tensor_layer.insert((planned.operand.object, planned.operand.tensor), l);
+        let Some(l) = planned.layer else { continue };
+        let key = (planned.operand.object, planned.operand.tensor);
+        tensor_layer.insert(key.clone(), l);
+        match planned.operation {
+            Operation::Project(MatrixClass::AttentionProjection) => {
+                tensor_submodule.insert(key, LayerSubmodule::Attn(l));
+            }
+            Operation::Project(MatrixClass::FfnProjection)
+            | Operation::ExpertBankSlice
+            | Operation::ExpertProject { .. } => {
+                tensor_submodule.insert(key, LayerSubmodule::Ffn(l));
+            }
+            _ => {}
         }
     }
 
@@ -215,34 +228,52 @@ pub(super) fn compute_overlay_integrity_stats(
             _ => {}
         }
         if let Some(ffn) = &lp.ffn {
-            let mut register_dense = |dense: &crate::format::vindex3::opplan::FfnOp| {
-                for op in [&dense.up, &dense.down] {
+            let mut register_routed_glue = |r: &crate::format::vindex3::opplan::RoutedFfnOp| {
+                let mut reg = |op: &crate::format::vindex3::opplan::OperandRef| {
                     let k = (op.object.clone(), op.tensor.clone());
                     tensor_layer.insert(k.clone(), l);
                     tensor_submodule.insert(k, LayerSubmodule::Ffn(l));
+                };
+                reg(&r.router);
+                for op in [&r.router_bias, &r.router_scale, &r.router_per_expert_scale]
+                    .into_iter()
+                    .flatten()
+                {
+                    reg(op);
                 }
-                if let Some(g) = &dense.gate {
-                    let k = (g.object.clone(), g.tensor.clone());
-                    tensor_layer.insert(k.clone(), l);
-                    tensor_submodule.insert(k, LayerSubmodule::Ffn(l));
+                if let crate::format::vindex3::opplan::ExpertBank::Packed { gate_up, down } =
+                    &r.bank
+                {
+                    for p in [gate_up.as_ref(), down.as_ref()] {
+                        reg(&p.weights);
+                        if let Some(s) = &p.scales {
+                            reg(s);
+                        }
+                        if let Some(b) = &p.bias {
+                            reg(b);
+                        }
+                    }
+                }
+                if let Some(sh) = &r.shared {
+                    for op in [&sh.gate, &sh.up, &sh.down] {
+                        reg(op);
+                    }
+                    if let Some(bg) = &sh.branch_gate {
+                        reg(&bg.weight);
+                    }
+                }
+                if let Some(lat) = &r.latent {
+                    reg(&lat.down);
+                    reg(&lat.up);
+                    if let Some(n) = &lat.norm {
+                        reg(&n.weight);
+                    }
                 }
             };
             match ffn {
-                LayerFfn::Dense(dense) => register_dense(dense),
-                LayerFfn::Hybrid(h) => {
-                    register_dense(&h.dense);
-                    let k = (
-                        h.routed.router.object.clone(),
-                        h.routed.router.tensor.clone(),
-                    );
-                    tensor_layer.insert(k.clone(), l);
-                    tensor_submodule.insert(k, LayerSubmodule::Ffn(l));
-                }
-                LayerFfn::Routed(r) => {
-                    let k = (r.router.object.clone(), r.router.tensor.clone());
-                    tensor_layer.insert(k.clone(), l);
-                    tensor_submodule.insert(k, LayerSubmodule::Ffn(l));
-                }
+                LayerFfn::Dense(_) => {}
+                LayerFfn::Hybrid(h) => register_routed_glue(&h.routed),
+                LayerFfn::Routed(r) => register_routed_glue(r),
             }
         }
         if let Some(post_attn) = &lp.post_attention_norm {

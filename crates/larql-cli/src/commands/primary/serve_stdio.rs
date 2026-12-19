@@ -28,7 +28,9 @@ use larql_lql::{run_batch_json_in, Session};
 use serde_json::{json, Value};
 
 use super::lql_batch::exec_probe;
-use super::lql_batch_plan::{execute_planned_items, resolve_op_name, ParsedBatchItem};
+use super::lql_batch_plan::{
+    execute_planned_items, resolve_op_name, ParsedBatchItem, MAX_BATCH_WORKERS,
+};
 use super::lql_batch_record::ProbeRecord;
 use super::lql_session;
 
@@ -70,10 +72,10 @@ pub struct ServeStdioArgs {
     pub setup: Option<String>,
 
     /// Default number of parallel worker threads for independent top-level prefix-trie subtrees
-    /// during `batch` RPC calls (`1` = sequential, `2..=8` = concurrent subtrees; overridable
+    /// during `batch` RPC calls (`1` = sequential, `2..=64` = concurrent subtrees; overridable
     /// per-request via `params.workers` or live via `config.batch_workers`).
-    #[arg(long, default_value_t = 1)]
-    pub batch_workers: usize,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
+    pub batch_workers: u16,
 }
 
 fn escape_lql_str(s: &str) -> String {
@@ -113,7 +115,7 @@ pub fn run(args: ServeStdioArgs) -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| std::env::var(lql_session::REPRESENTATION_SOURCE_ENV).ok())
         .unwrap_or_else(|| "stored".to_string());
     let mut current_sim_bf16 = args.sim_bf16;
-    let mut current_batch_workers = args.batch_workers.max(1);
+    let mut current_batch_workers = usize::from(args.batch_workers).clamp(1, MAX_BATCH_WORKERS);
 
     if let Some(ref cache_dir) = args.base_cache {
         session.set_base_cache_dir(Some(cache_dir.clone()));
@@ -316,11 +318,17 @@ fn dispatch_rpc(
             };
             let next_batch_workers = match obj.get("batch_workers") {
                 None => None,
-                Some(v) => match v.as_u64() {
-                    Some(n) if n >= 1 => Some(n as usize),
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if (1..=MAX_BATCH_WORKERS).contains(&n) => Some(n),
                     _ => {
                         return (
-                            rpc_err(id, -32602, "`config.batch_workers` must be an integer >= 1"),
+                            rpc_err(
+                                id,
+                                -32602,
+                                format!(
+                                    "`config.batch_workers` must be an integer in 1..={MAX_BATCH_WORKERS}"
+                                ),
+                            ),
                             false,
                         );
                     }
@@ -418,11 +426,17 @@ fn dispatch_rpc(
         "batch" => {
             let batch_workers = match params.and_then(|p| p.get("workers")) {
                 None => *current_batch_workers,
-                Some(v) => match v.as_u64() {
-                    Some(n) if n >= 1 => n as usize,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if (1..=MAX_BATCH_WORKERS).contains(&n) => n,
                     _ => {
                         return (
-                            rpc_err(id, -32602, "`batch.workers` must be an integer >= 1"),
+                            rpc_err(
+                                id,
+                                -32602,
+                                format!(
+                                    "`batch.workers` must be an integer in 1..={MAX_BATCH_WORKERS}"
+                                ),
+                            ),
                             false,
                         );
                     }

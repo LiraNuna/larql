@@ -76,6 +76,75 @@ pub struct DiffSeqKlBatchReport {
 }
 
 impl Session {
+    /// Profile full-sequence per-token teacher–student divergence (`KL(P_teacher || P_student)`,
+    /// `reverse_kl`, `JSD`, `exact_top1_flip_count`, `margin_erosion`, positional buckets, and
+    /// top-`k` competing-token breakdowns) in ONE forward pass per side + batched `lm_head`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_seq_kl(
+        &self,
+        prompt: &str,
+        start_pos: Option<isize>,
+        end_pos: Option<isize>,
+        teacher_side: SeqKlTeacher,
+        top_k: usize,
+        top_tokens: usize,
+        buckets: usize,
+        include_per_token: bool,
+    ) -> Result<DiffSeqKlReport, LqlError> {
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
+            self.v3_text_program("DIFF SEQ KL")?;
+        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+        let (cand_ops, cand_overrides, cand_key) =
+            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+        let soft_prompt = prepared_cache.soft_prompt();
+        let dirty_layer = if soft_prompt.is_some() {
+            None
+        } else {
+            first_dirty_layer_between(
+                runtime,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            )
+        };
+        let cand_dirty_layer = if soft_prompt.is_some() {
+            None
+        } else {
+            best_cand_resume_dirty_layer(
+                runtime,
+                prepared_cache,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            )
+        };
+        with_sim_bf16_residual(self.sim_bf16, || {
+            diff_seq_kl_with_resolved(
+                runtime,
+                tokenizer,
+                bos_token,
+                prepared_cache,
+                &ref_state,
+                &cand_ops,
+                cand_key.as_ref(),
+                soft_prompt.as_deref(),
+                dirty_layer,
+                cand_dirty_layer,
+                prompt,
+                start_pos,
+                end_pos,
+                teacher_side,
+                top_k,
+                top_tokens,
+                buckets,
+                include_per_token,
+                true,
+            )
+        })
+    }
+
     /// Score a batch of traces with `diff_seq_kl` sharing the immutable `Ref` + `Cand`
     /// `PreparedOperands` and RAM/disk caches across `opts.workers` threads.
     pub fn diff_seq_kl_batch(

@@ -273,6 +273,7 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
         ephemeral_tap_layer.filter(|&l| l > 0 && l < plan.layers.len() && soft_prompt.is_none());
 
     let run_with_taps = |prefix_len: usize,
+                         prefix_rows: Option<Vec<Vec<f32>>>,
                          kv: &mut dyn larql_vindex::format::vindex3::opplan::exec::kv::KvState,
                          do_ephemeral: Option<usize>|
      -> Result<ForwardTapOut, LqlError> {
@@ -348,11 +349,12 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
         });
         if let Some((l, fp)) = want_layer {
             if let Some(new_rows) = tap_out.layer_inputs.remove(&l) {
-                prepared_cache.record_state_layer_tap(
+                prepared_cache.record_state_layer_tap_with_prefix(
                     fp,
                     prompt_ids,
                     l,
                     prefix_len,
+                    prefix_rows,
                     new_rows,
                     emb_last,
                     &post_attn[..l],
@@ -373,7 +375,7 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
                 return Ok((hit, None, None));
             }
         }
-        let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state_capturing(
+        let (mut kv, prefix_len, prefix_rows) = prefix_cache::acquire_prefix_state_capturing(
             runtime,
             ops,
             prepared_cache.prefix(),
@@ -388,7 +390,8 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
         } else {
             None
         };
-        let (hidden, eph, attn_row) = run_with_taps(prefix_len, &mut kv, do_ephemeral)?;
+        let (hidden, eph, attn_row) =
+            run_with_taps(prefix_len, prefix_rows, &mut kv, do_ephemeral)?;
         prepared_cache.prefix().record_snapshot_hidden(
             &pkey,
             prompt_ids.to_vec(),
@@ -403,7 +406,7 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
         prefill_prepared_embeds(plan, ops, &sp.embeds, runtime.backend(), &mut *kv)
             .map_err(|e| LqlError::exec("soft-prompt prefix prefill failed", e))?;
     }
-    run_with_taps(0, &mut *kv, want_ephemeral)
+    run_with_taps(0, None, &mut *kv, want_ephemeral)
 }
 
 pub(super) fn forward_final_hidden_resumed(
