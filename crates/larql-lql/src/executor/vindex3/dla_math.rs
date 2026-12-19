@@ -138,7 +138,7 @@ pub(super) fn run_dla_traversal(
                 weights: wkey.clone(),
                 soft_prompt_sha256: soft_prompt.map(|sp| sp.sha256.clone()),
             };
-            let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state(
+            let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state_capturing(
                 runtime,
                 ops,
                 prepared_cache.prefix(),
@@ -146,6 +146,7 @@ pub(super) fn run_dla_traversal(
                 soft_prompt,
                 prompt_ids,
                 last,
+                capture_layer.map(|l| (prepared_cache, l, ckpt_opts.capture_state_fp.as_str())),
             )?;
             let local_last = last - prefix_len;
             let (obs, to) = execute_prepared_prefill_position_exits_with_taps(

@@ -297,7 +297,7 @@ pub(super) fn forward_final_hidden_capturing(
                 return Ok(hit);
             }
         }
-        let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state(
+        let (mut kv, prefix_len) = prefix_cache::acquire_prefix_state_capturing(
             runtime,
             ops,
             prepared_cache.prefix(),
@@ -305,6 +305,7 @@ pub(super) fn forward_final_hidden_capturing(
             soft_prompt,
             prompt_ids,
             prompt_ids.len().saturating_sub(1),
+            want_layer.map(|(l, fp)| (prepared_cache, l, fp)),
         )?;
         let out = if want_layer.is_some() {
             prefill_prepared_hidden_resumed(
@@ -388,14 +389,16 @@ pub(super) fn forward_final_hidden_resumed(
     extract_final_hidden(out.exit)
 }
 
-/// Resume from an earlier cached checkpoint `(resume_layer, ckpt)` and optionally capture +
-/// persist a deeper frozen-prefix checkpoint `(upgrade_layer, upgrade_fp)` (`upgrade_layer >
-/// resume_layer`) during the same forward pass with zero extra compute.
+/// Resume from an earlier cached checkpoint `(resume_layer, ckpt)` — stacking batch prefix-trie
+/// KV reuse across `resume_layer..num_layers` when `upgrade_capture` is `None`, or tapping and
+/// persisting a deeper frozen-prefix checkpoint `(upgrade_layer, upgrade_fp)` when `upgrade_layer
+/// > resume_layer`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward_final_hidden_resumed_upgrading(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
     prepared_cache: &PreparedCache,
+    weight_key: Option<&PreparedCacheKey>,
     prompt_ids: &[u32],
     resume_layer: usize,
     ckpt: &BaseLayerCheckpoint,
@@ -410,6 +413,39 @@ pub(super) fn forward_final_hidden_resumed_upgrading(
                 .is_none()
     });
     let Some((ul, fp)) = want_upgrade else {
+        if let Some(wkey) = weight_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime))
+        {
+            let pkey = PrefixCacheKey {
+                weights: wkey.clone(),
+                soft_prompt_sha256: None,
+            };
+            let (mut kv, prefix_len) = prefix_cache::acquire_resumed_prefix_state(
+                runtime,
+                ops,
+                prepared_cache.prefix(),
+                &pkey,
+                resume_layer,
+                prompt_ids,
+                &ckpt.rows,
+                prompt_ids.len().saturating_sub(1),
+            )?;
+            let resume = ResumePoint {
+                next_layer: resume_layer,
+                hidden: Plane::Rows(ckpt.rows[prefix_len..].to_vec()),
+            };
+            let out = prefill_prepared_hidden_resumed(
+                plan,
+                ops,
+                &prompt_ids[prefix_len..],
+                runtime.backend(),
+                &mut kv,
+                Some(resume),
+                &mut |_| Ok(()),
+                None,
+            )
+            .map_err(|e| LqlError::exec("LOGIT DIFF resumed forward pass failed", e))?;
+            return extract_final_hidden(out.exit);
+        }
         return forward_final_hidden_resumed(runtime, ops, prompt_ids, resume_layer, &ckpt.rows);
     };
 

@@ -429,3 +429,114 @@ fn lql_json_flag_and_prompts_jsonl_run_raw_probes_without_escaping() {
         p1[1]["data"]["candidate_logit_diff"]
     );
 }
+
+#[test]
+fn prompts_jsonl_plans_prefix_trie_within_segments_and_preserves_output_order() {
+    let (dir, vindex) = build_fixture();
+    let ov_dir = dir.path().join("ov_trie");
+    std::fs::create_dir_all(&ov_dir).unwrap();
+    let mut ov = ShardBuilder::new();
+    push_bf16(
+        &mut ov,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 6666),
+    );
+    ov.write(&ov_dir);
+
+    let p_a1 = "alpha beta gamma tok4 tok5 tok6 tok10 tok11";
+    let p_other = "tok20 tok21 tok22 tok23";
+    let p_a2 = "alpha beta gamma tok4 tok5 tok6 tok12 tok13";
+
+    let jsonl = dir.path().join("trie_batch.jsonl");
+    let lines = [
+        serde_json::json!({
+            "id": "base_a1", "op": "logit_diff", "prompt": p_a1, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "base_other", "op": "logit_diff", "prompt": p_other, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "base_a2", "op": "logit_diff", "prompt": p_a2, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "mount_ov", "op": "overlay_safetensors", "path": ov_dir.to_str().unwrap()
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "ov_a1", "op": "logit_diff", "prompt": p_a1, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "ov_other", "op": "logit_diff", "prompt": p_other, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+        serde_json::json!({
+            "id": "ov_a2", "op": "logit_diff", "prompt": p_a2, "for": "gamma", "vs": "alpha"
+        })
+        .to_string(),
+    ];
+    std::fs::write(&jsonl, lines.join("\n")).unwrap();
+
+    let setup = format!(
+        r#"USE "{}";"#,
+        vindex.display().to_string().replace('\\', "\\\\")
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_larql"))
+        .env("LARQL_VERIFIER", "")
+        .args(["lql", "--prompts-jsonl", jsonl.to_str().unwrap(), &setup])
+        .output()
+        .expect("runs larql trie batch");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr_str.contains("[larql trie] planned 3 probes -> 1 shared LCP node(s)"),
+        "expected upfront prefix-trie planning stderr log, got: {stderr_str}"
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], serde_json::json!(true));
+    let probes = doc["probes"].as_array().unwrap();
+    let ids: Vec<&str> = probes.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "base_a1",
+            "base_other",
+            "base_a2",
+            "mount_ov",
+            "ov_a1",
+            "ov_other",
+            "ov_a2"
+        ],
+        "output order must match original JSONL order across barrier"
+    );
+    // Barrier respected: pre-mount probes ran on Base, post-mount probes ran on Overlay!
+    assert_eq!(
+        probes[0]["data"]["executes_patched"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        probes[2]["data"]["executes_patched"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        probes[4]["data"]["executes_patched"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        probes[6]["data"]["executes_patched"],
+        serde_json::json!(true)
+    );
+    assert_ne!(
+        probes[0]["data"]["logit_diff"],
+        probes[4]["data"]["logit_diff"]
+    );
+}

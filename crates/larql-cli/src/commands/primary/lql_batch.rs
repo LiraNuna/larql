@@ -15,12 +15,13 @@ use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde_json::{json, Value};
 
 use super::lql_batch_parse::{
-    extract_overlay_targets, format_progress_meta, parse_audit_probes, parse_audit_traces,
-    parse_head_mask_probes, parse_layers, parse_nullspace_options, parse_nullspace_traces,
-    parse_optional_layer_vec, parse_optional_usize_vec, parse_pairs, parse_profile_snr_options,
-    parse_solve_ffn_columns, parse_solve_heads, parse_solve_protected, parse_solve_targets,
-    parse_target, parse_token_weight_rules,
+    extract_overlay_targets, parse_audit_probes, parse_audit_traces, parse_head_mask_probes,
+    parse_layers, parse_nullspace_options, parse_nullspace_traces, parse_optional_layer_vec,
+    parse_optional_usize_vec, parse_pairs, parse_profile_snr_options, parse_solve_ffn_columns,
+    parse_solve_heads, parse_solve_protected, parse_solve_targets, parse_target,
+    parse_token_weight_rules,
 };
+use super::lql_batch_plan::{execute_planned_items, parse_jsonl_items};
 use super::lql_batch_record::{parse_greedy_prompts_and_stops, ProbeRecord};
 
 pub fn run_prompts_jsonl(
@@ -67,97 +68,15 @@ pub fn run_prompts_jsonl(
         }
     };
 
-    let non_empty: Vec<(usize, &str)> = text
-        .lines()
-        .enumerate()
-        .filter_map(|(i, raw)| {
-            let trimmed = raw.trim();
-            (!trimmed.is_empty()).then_some((i, trimmed))
-        })
-        .collect();
-    let total = non_empty.len();
-
-    let mut probes = Vec::with_capacity(total);
-    let mut errors = 0usize;
-
-    for (pos, (line_idx, line)) in non_empty.into_iter().enumerate() {
-        let step = pos + 1;
-        let rec: ProbeRecord = match serde_json::from_str(line) {
-            Ok(r) => r,
-            Err(e) => {
-                errors += 1;
-                eprintln!(
-                    "[larql {step}/{total}] line_{} (parse) ERROR: {e}",
-                    line_idx + 1
-                );
-                probes.push(json!({
-                    "id": format!("line_{}", line_idx + 1),
-                    "ok": false,
-                    "error": format!("invalid JSONL record at line {}: {e}", line_idx + 1),
-                }));
-                continue;
-            }
-        };
-        let id = rec
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("probe_{}", probes.len()));
-        let op_name = rec
-            .op
-            .as_deref()
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| {
-                if rec.for_target.is_some() || rec.vs_target.is_some() {
-                    "dla".to_string()
-                } else {
-                    "infer".to_string()
-                }
-            });
-
-        let t0 = std::time::Instant::now();
-        let rec_json = match exec_probe(
-            session,
-            &op_name,
-            &rec,
-            default_head_mask_out,
-            default_projector_out,
-        ) {
-            Ok(data) => {
-                let elapsed_s = t0.elapsed().as_secs_f64();
-                let meta = format_progress_meta(&data);
-                eprintln!("[larql {step}/{total}] {id} ({op_name}) {elapsed_s:.2}s{meta}");
-                json!({
-                    "id": id,
-                    "op": op_name,
-                    "ok": true,
-                    "step": step,
-                    "total": total,
-                    "elapsed_ms": elapsed_s * 1000.0,
-                    "data": data,
-                })
-            }
-            Err(err) => {
-                let elapsed_s = t0.elapsed().as_secs_f64();
-                eprintln!("[larql {step}/{total}] {id} ({op_name}) {elapsed_s:.2}s ERROR: {err}");
-                errors += 1;
-                json!({
-                    "id": id,
-                    "op": op_name,
-                    "ok": false,
-                    "step": step,
-                    "total": total,
-                    "elapsed_ms": elapsed_s * 1000.0,
-                    "error": err,
-                })
-            }
-        };
-        if stream_jsonl {
-            println!("{}", serde_json::to_string(&rec_json).unwrap());
-            let _ = std::io::stdout().flush();
-        } else {
-            probes.push(rec_json);
-        }
-    }
+    let items = parse_jsonl_items(&text);
+    let total = items.len();
+    let (probes, errors) = execute_planned_items(
+        session,
+        items,
+        default_head_mask_out,
+        default_projector_out,
+        stream_jsonl,
+    );
 
     if stream_jsonl {
         let summary = json!({
@@ -184,7 +103,7 @@ pub fn run_prompts_jsonl(
     }
 }
 
-fn exec_probe(
+pub(super) fn exec_probe(
     session: &mut Session,
     op: &str,
     rec: &ProbeRecord,
@@ -266,9 +185,7 @@ fn exec_probe(
                 "`blend_overlays` requires `sources: [{\"path\": ..., \"weight\": ...}, ...]`"
                     .to_string()
             })?;
-            let summary = session
-                .blend_overlays(sources)
-                .map_err(|e| e.to_string())?;
+            let summary = session.blend_overlays(sources).map_err(|e| e.to_string())?;
             serde_json::to_value(&summary).map_err(|e| e.to_string())
         }
         "set_ref_overlay" => {
@@ -426,12 +343,14 @@ fn exec_probe(
             let layer = rec
                 .layer
                 .ok_or_else(|| "`diff_attn` requires integer `layer`".to_string())?;
-            let heads_vec: Option<Vec<usize>> =
-                match (parse_optional_usize_vec(rec.heads.as_ref(), "heads")?, rec.head) {
-                    (Some(hs), _) => Some(hs),
-                    (None, Some(h)) => Some(vec![h]),
-                    (None, None) => None,
-                };
+            let heads_vec: Option<Vec<usize>> = match (
+                parse_optional_usize_vec(rec.heads.as_ref(), "heads")?,
+                rec.head,
+            ) {
+                (Some(hs), _) => Some(hs),
+                (None, Some(h)) => Some(vec![h]),
+                (None, None) => None,
+            };
             let top_k = rec
                 .top_k
                 .or_else(|| rec.top.map(|t| t as usize))
@@ -482,18 +401,19 @@ fn exec_probe(
             serde_json::to_value(&rep).map_err(|e| e.to_string())
         }
         "superposition_audit" => {
-            let a = rec
-                .path_a
-                .as_deref()
-                .ok_or_else(|| "`superposition_audit` requires `overlay_a` / `path_a`".to_string())?;
-            let b = rec
-                .path_b
-                .as_deref()
-                .ok_or_else(|| "`superposition_audit` requires `overlay_b` / `path_b`".to_string())?;
+            let a = rec.path_a.as_deref().ok_or_else(|| {
+                "`superposition_audit` requires `overlay_a` / `path_a`".to_string()
+            })?;
+            let b = rec.path_b.as_deref().ok_or_else(|| {
+                "`superposition_audit` requires `overlay_b` / `path_b`".to_string()
+            })?;
             let probes = parse_audit_probes(rec.probes.as_deref())?;
             let traces = parse_audit_traces(rec.traces.as_deref())?;
             let thresh = rec.near_flip_threshold.unwrap_or(0.25);
-            let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(20);
+            let top_k = rec
+                .top_k
+                .or_else(|| rec.top.map(|t| t as usize))
+                .unwrap_or(20);
             let rep = session
                 .superposition_audit(a, b, &probes, &traces, thresh, top_k)
                 .map_err(|e| e.to_string())?;
@@ -505,9 +425,7 @@ fn exec_probe(
             let targets = parse_solve_targets(rec.target_probes.as_deref())?;
             let protected = parse_solve_protected(rec.protected_probes.as_deref())?;
             let nullspace_traces = parse_nullspace_traces(
-                rec.nullspace_traces
-                    .as_deref()
-                    .or(rec.traces.as_deref()),
+                rec.nullspace_traces.as_deref().or(rec.traces.as_deref()),
                 "nullspace_traces",
             )?;
             let nullspace_token_weights =
@@ -516,10 +434,9 @@ fn exec_probe(
                 None | Some(Value::Null) => (None, false),
                 Some(Value::String(s)) if s.eq_ignore_ascii_case("auto") => (None, true),
                 Some(Value::Number(n)) => (
-                    Some(
-                        n.as_f64()
-                            .ok_or_else(|| "`ffn_weight` must be a positive number or \"auto\"".to_string())?,
-                    ),
+                    Some(n.as_f64().ok_or_else(|| {
+                        "`ffn_weight` must be a positive number or \"auto\"".to_string()
+                    })?),
                     false,
                 ),
                 Some(_) => {
@@ -567,7 +484,10 @@ fn exec_probe(
                 .as_deref()
                 .ok_or_else(|| "`diff_seq_kl` requires `prompt`".to_string())?;
             let teacher = rec.teacher.unwrap_or(SeqKlTeacher::Candidate);
-            let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(15);
+            let top_k = rec
+                .top_k
+                .or_else(|| rec.top.map(|t| t as usize))
+                .unwrap_or(15);
             let top_tokens = rec.top_tokens.unwrap_or(5);
             let buckets = rec.buckets.unwrap_or(8);
             let include_per_token = rec.include_per_token.unwrap_or(true);
@@ -633,12 +553,16 @@ fn exec_probe(
                 .path_a
                 .as_deref()
                 .or(rec.path.as_deref())
-                .ok_or_else(|| "`overlay_interference` requires `path_a` (or `overlay_a`)".to_string())?;
-            let b = rec
-                .path_b
-                .as_deref()
-                .ok_or_else(|| "`overlay_interference` requires `path_b` (or `overlay_b`)".to_string())?;
-            let top_k = rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(24);
+                .ok_or_else(|| {
+                    "`overlay_interference` requires `path_a` (or `overlay_a`)".to_string()
+                })?;
+            let b = rec.path_b.as_deref().ok_or_else(|| {
+                "`overlay_interference` requires `path_b` (or `overlay_b`)".to_string()
+            })?;
+            let top_k = rec
+                .top_k
+                .or_else(|| rec.top.map(|t| t as usize))
+                .unwrap_or(24);
             let report = session
                 .overlay_interference(a, b, top_k)
                 .map_err(|e| e.to_string())?;
@@ -649,7 +573,9 @@ fn exec_probe(
                 .path_a
                 .as_deref()
                 .or(rec.path.as_deref())
-                .ok_or_else(|| "`project_orthogonal` requires `candidate` / `path_a`".to_string())?;
+                .ok_or_else(|| {
+                    "`project_orthogonal` requires `candidate` / `path_a`".to_string()
+                })?;
             let prot = rec
                 .path_b
                 .as_deref()

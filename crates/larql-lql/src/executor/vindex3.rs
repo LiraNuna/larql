@@ -60,6 +60,7 @@ mod overrides;
 mod overrides_util;
 mod patch_unit;
 mod prefix_cache;
+mod prefix_plan;
 mod project_out;
 mod ref_overlay;
 mod scale_overlay;
@@ -92,7 +93,6 @@ pub use diff_seq_kl_batch::{
 pub use diff_seq_kl_math::MarginErosionEntry;
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
-pub use generate::{GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken};
 pub use export_weight::WeightRead;
 pub use fit_swiglu::{
     FitSwigluNeuronOptions, FitSwigluNeuronReport, FitSwigluTokenDelta, SwigluTokenDeltaOutcome,
@@ -102,6 +102,7 @@ pub use fit_swiglu_multi::{
     FitSwigluNeuronsOptions, FitSwigluNeuronsReport, SwigluNegLeak, SwigluNeuronFitOutcome,
     SwigluNeuronSpec,
 };
+pub use generate::{GreedyBatchReport, GreedyPromptResult, GreedyPromptSpec, GreedyStopToken};
 pub use head_mask::{HeadMaskEntry, HeadMaskProbe, SuggestHeadMaskReport};
 pub use layer_chaos::{LayerChaosEntry, LayerChaosOptions, LayerChaosReport};
 pub(crate) use live::{live_weight_lines, nothing_in_effect_line};
@@ -121,6 +122,7 @@ pub use nullspace_snr::{
 };
 pub use overlay_ops::{BlendComponent, OverlayTargetSpec};
 pub(crate) use overrides::*;
+pub use prefix_plan::{plan_prefix_trie_order, PrefixTriePlan};
 pub use project_out::ProjectOutSummary;
 pub use scale_overlay::{ScaleOverlayOptions, ScaleOverlayReport};
 pub use scan_ffn_slots::{FfnSlotScanEntry, ScanFfnSlotsOptions, ScanFfnSlotsReport};

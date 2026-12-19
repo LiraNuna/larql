@@ -14,18 +14,20 @@ use larql_vindex::format::vindex3::opplan::exec::continuation::plan_continuation
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
     prefill_prepared, prefill_prepared_embeds, prefill_prepared_hidden,
-    prefill_prepared_observed_resumed, prefill_prepared_observed_with_taps, BatchTapOutput,
-    BatchTapRequest, Plane, ResumePoint,
+    prefill_prepared_hidden_resumed, BatchTapOutput, BatchTapRequest, Plane, ResumePoint,
 };
 
+pub(crate) use super::prefix_plan::prefill_with_dirty_layer_cache;
 use super::{PrefixCacheKey, PreparedCache, SoftPromptState, V3Runtime};
 use crate::error::LqlError;
 
 /// Minimum shared prefix length (in tokens) before splitting a prefill to snapshot the prefix.
-const MIN_SHARED_PREFIX_TOKENS: usize = 4;
+pub(super) const MIN_SHARED_PREFIX_TOKENS: usize = 4;
 /// Maximum number of prefix snapshots kept resident in one session (keeps RAM bounded while
 /// supporting interleaved multi-domain batches: 5-shot GSM8K, tool schemas, math pairs).
-const MAX_SNAPSHOTS: usize = 16;
+const MAX_SNAPSHOTS: usize = 32;
+/// Maximum number of resumed-layer prefix snapshots kept resident in one session.
+const MAX_RESUMED_SNAPSHOTS: usize = 16;
 /// Number of recent prompts remembered for longest-common-prefix detection across interleaved ops.
 const MAX_RECENT_PROMPTS: usize = 32;
 /// Maximum number of frozen-prefix `(0..dirty_layer)` KV + residual checkpoints kept in RAM across
@@ -37,6 +39,14 @@ struct PrefixSnapshot {
     kv: CanonicalKvState,
     last_logits: Option<Vec<f32>>,
     last_hidden: Option<Vec<f32>>,
+    is_planned: bool,
+}
+
+struct ResumedPrefixSnapshot {
+    key: PrefixCacheKey,
+    start_layer: usize,
+    tokens: Vec<u32>,
+    kv: CanonicalKvState,
 }
 
 struct DirtyPrefixKvEntry {
@@ -63,6 +73,12 @@ pub(crate) struct PrefixStateCache {
     /// Cross-overlay frozen-prefix `(0..dirty_layer)` KV + layer-input cache shared across
     /// Reference and Candidate checkpoints whose `0..dirty_layer` weights are identical.
     dirty_prefix_kv: Mutex<Vec<DirtyPrefixKvEntry>>,
+    /// Upfront batch prefix-trie internal LCP split points (`len >= MIN_SHARED_PREFIX_TOKENS`),
+    /// kept independent of `inner.key` so Ref/Cand switches inside one batch preserve the plan.
+    planned_splits: Mutex<Vec<Vec<u32>>>,
+    /// Resumed-layer (`start_layer > 0`) prefix `CanonicalKvState` snapshots so warm-disk
+    /// `layer_L` resume stacks multiplicatively with shared-prefix trie skipping.
+    resumed_entries: Mutex<Vec<ResumedPrefixSnapshot>>,
 }
 
 impl PrefixStateCache {
@@ -76,6 +92,101 @@ impl PrefixStateCache {
         if let Ok(mut dguard) = self.dirty_prefix_kv.lock() {
             dguard.clear();
         }
+        if let Ok(mut rguard) = self.resumed_entries.lock() {
+            rguard.clear();
+        }
+    }
+
+    pub(crate) fn set_planned_splits(&self, splits: Vec<Vec<u32>>) {
+        if let Ok(mut guard) = self.planned_splits.lock() {
+            *guard = splits;
+        }
+    }
+
+    pub(crate) fn clear_planned_splits(&self) {
+        if let Ok(mut guard) = self.planned_splits.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Return all planned internal LCP split lengths strictly between `after_len` and `limit`
+    /// that match a prefix of `tokens`, sorted ascending.
+    pub(crate) fn planned_split_lengths(
+        &self,
+        tokens: &[u32],
+        after_len: usize,
+        limit: usize,
+    ) -> Vec<usize> {
+        let Ok(guard) = self.planned_splits.lock() else {
+            return Vec::new();
+        };
+        let mut lens: Vec<usize> = guard
+            .iter()
+            .filter_map(|p| {
+                let l = p.len();
+                (l >= MIN_SHARED_PREFIX_TOKENS
+                    && l > after_len
+                    && l <= limit
+                    && tokens.starts_with(p))
+                .then_some(l)
+            })
+            .collect();
+        lens.sort_unstable();
+        lens.dedup();
+        lens
+    }
+
+    fn find_longest_resumed_prefix(
+        &self,
+        key: &PrefixCacheKey,
+        start_layer: usize,
+        tokens: &[u32],
+        limit: usize,
+    ) -> Option<(usize, CanonicalKvState)> {
+        let mut guard = self.resumed_entries.lock().unwrap();
+        let best_idx = guard
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.start_layer == start_layer
+                    && e.key == *key
+                    && !e.tokens.is_empty()
+                    && e.tokens.len() <= limit
+                    && tokens.starts_with(&e.tokens)
+            })
+            .max_by_key(|(_, e)| e.tokens.len())
+            .map(|(i, _)| i)?;
+        let res = (guard[best_idx].tokens.len(), guard[best_idx].kv.clone());
+        let entry = guard.remove(best_idx);
+        guard.push(entry);
+        Some(res)
+    }
+
+    fn record_resumed_prefix(
+        &self,
+        key: &PrefixCacheKey,
+        start_layer: usize,
+        tokens: Vec<u32>,
+        kv: CanonicalKvState,
+    ) {
+        if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
+            return;
+        }
+        let mut guard = self.resumed_entries.lock().unwrap();
+        if let Some(pos) = guard
+            .iter()
+            .position(|e| e.start_layer == start_layer && e.key == *key && e.tokens == tokens)
+        {
+            guard.remove(pos);
+        } else if guard.len() >= MAX_RESUMED_SNAPSHOTS {
+            guard.remove(0);
+        }
+        guard.push(ResumedPrefixSnapshot {
+            key: key.clone(),
+            start_layer,
+            tokens,
+            kv,
+        });
     }
 
     pub(crate) fn get_dirty_prefix_kv(
@@ -92,10 +203,7 @@ impl PrefixStateCache {
                 && e.prefix_fp == prefix_fp
                 && e.tokens.as_slice() == tokens
         })?;
-        let hit = (
-            guard[pos].kv.clone(),
-            guard[pos].layer_input_rows.clone(),
-        );
+        let hit = (guard[pos].kv.clone(), guard[pos].layer_input_rows.clone());
         let entry = guard.remove(pos);
         guard.push(entry);
         Some(hit)
@@ -279,13 +387,14 @@ impl PrefixStateCache {
         if let Some(pos) = guard.entries.iter().position(|e| e.tokens == tokens) {
             guard.entries.remove(pos);
         } else if guard.entries.len() >= MAX_SNAPSHOTS {
-            guard.entries.remove(0);
+            evict_one_snapshot(&mut guard.entries);
         }
         guard.entries.push(PrefixSnapshot {
             tokens,
             kv,
             last_logits,
             last_hidden: None,
+            is_planned: false,
         });
     }
 
@@ -304,13 +413,14 @@ impl PrefixStateCache {
         if let Some(pos) = guard.entries.iter().position(|e| e.tokens == tokens) {
             guard.entries.remove(pos);
         } else if guard.entries.len() >= MAX_SNAPSHOTS {
-            guard.entries.remove(0);
+            evict_one_snapshot(&mut guard.entries);
         }
         guard.entries.push(PrefixSnapshot {
             tokens,
             kv,
             last_logits: None,
             last_hidden: Some(last_hidden),
+            is_planned: false,
         });
     }
 
@@ -320,6 +430,7 @@ impl PrefixStateCache {
         tokens: Vec<u32>,
         kv: CanonicalKvState,
         last_logits: Option<Vec<f32>>,
+        is_planned: bool,
     ) {
         if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
             return;
@@ -331,13 +442,14 @@ impl PrefixStateCache {
         if let Some(pos) = guard.entries.iter().position(|e| e.tokens == tokens) {
             guard.entries.remove(pos);
         } else if guard.entries.len() >= MAX_SNAPSHOTS {
-            guard.entries.remove(0);
+            evict_one_snapshot(&mut guard.entries);
         }
         guard.entries.push(PrefixSnapshot {
             tokens,
             kv,
             last_logits,
             last_hidden: None,
+            is_planned,
         });
     }
 
@@ -346,6 +458,14 @@ impl PrefixStateCache {
         if guard.key.as_ref() == Some(key) {
             Self::push_recent(&mut guard.recent_prompts, tokens);
         }
+    }
+}
+
+fn evict_one_snapshot(entries: &mut Vec<PrefixSnapshot>) {
+    if let Some(pos) = entries.iter().position(|e| !e.is_planned) {
+        entries.remove(pos);
+    } else if !entries.is_empty() {
+        entries.remove(0);
     }
 }
 
@@ -381,10 +501,113 @@ fn initial_kv_state(
 
 /// Acquire a `CanonicalKvState` positioned at `prefix_len <= max_prefix_len` for `prompt_ids`:
 /// - Reuses the longest cached strict prefix snapshot if one matches;
-/// - Otherwise, if `prompt_ids` shares a prefix of at least `MIN_SHARED_PREFIX_TOKENS` with
-///   the previous prompt, prefills that shared prefix once (on top of any active soft prompt),
-///   caches it, and returns it;
-/// - Otherwise returns a fresh `CanonicalKvState` (prefilled with any active soft prompt).
+/// - Advances through every uncached upfront planned trie LCP split point along `prompt_ids`,
+///   snapshotting `CanonicalKvState` at each internal node (and optionally tapping
+///   `layer_inputs[cap_l]` into RAM so `record_state_layer_tap` can stitch full-prompt
+///   `layer_L` checkpoints to `--base-cache` without extra passes);
+/// - Falls back to retroactive `recent_prompts` LCP detection when no batch plan covers it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_prefix_state_capturing(
+    runtime: &V3Runtime,
+    ops: &PreparedOperands,
+    cache: &PrefixStateCache,
+    key: &PrefixCacheKey,
+    soft_prompt: Option<&SoftPromptState>,
+    prompt_ids: &[u32],
+    max_prefix_len: usize,
+    capture_layer: Option<(&PreparedCache, usize, &str)>,
+) -> Result<(CanonicalKvState, usize), LqlError> {
+    cache.ensure_key(key);
+    let limit = max_prefix_len.min(prompt_ids.len().saturating_sub(1));
+    let (cached_len, cached_kv) = match cache.find_longest_prefix(key, prompt_ids, limit) {
+        Some((p, st)) => (p, Some(st)),
+        None => (0, None),
+    };
+
+    let mut splits = cache.planned_split_lengths(prompt_ids, cached_len, limit);
+    let mut is_planned_split = !splits.is_empty();
+    if splits.is_empty() && cached_len == 0 {
+        let lcp = cache.shared_prefix_with_recent(key, prompt_ids, limit);
+        if lcp >= MIN_SHARED_PREFIX_TOKENS {
+            splits.push(lcp);
+            is_planned_split = false;
+        }
+    }
+
+    if splits.is_empty() {
+        if let Some(st) = cached_kv {
+            return Ok((st, cached_len));
+        }
+        let kv = initial_kv_state(runtime, ops, cache, key, soft_prompt)?;
+        return Ok((kv, 0));
+    }
+
+    let mut kv = match cached_kv {
+        Some(st) => st,
+        None => initial_kv_state(runtime, ops, cache, key, soft_prompt)?,
+    };
+    let mut cur_len = cached_len;
+    for split_len in splits {
+        if split_len <= cur_len {
+            continue;
+        }
+        let need_tap = capture_layer.filter(|&(pc, cap_l, cap_fp)| {
+            soft_prompt.is_none()
+                && pc
+                    .get_state_layer_prefix(cap_fp, &prompt_ids[..split_len], cap_l)
+                    .is_none()
+                && (cur_len == 0
+                    || pc
+                        .get_state_layer_prefix(cap_fp, &prompt_ids[..cur_len], cap_l)
+                        .is_some())
+        });
+        if let Some((pc, cap_l, cap_fp)) = need_tap {
+            let mut tap_req = BatchTapRequest::default();
+            tap_req.layer_inputs.insert(cap_l);
+            let mut tap_out = BatchTapOutput::default();
+            let _ = prefill_prepared_hidden_resumed(
+                runtime.plan(),
+                ops,
+                &prompt_ids[cur_len..split_len],
+                runtime.backend(),
+                &mut kv,
+                None,
+                &mut |_| Ok(()),
+                Some((&tap_req, &mut tap_out)),
+            )
+            .map_err(|e| LqlError::exec("v3 prefix tap prefill failed", e))?;
+            if let Some(new_rows) = tap_out.layer_inputs.remove(&cap_l) {
+                pc.record_state_layer_prefix_ram(
+                    cap_fp,
+                    &prompt_ids[..split_len],
+                    cap_l,
+                    cur_len,
+                    new_rows,
+                );
+            }
+        } else {
+            let _ = prefill_prepared_hidden(
+                runtime.plan(),
+                ops,
+                &prompt_ids[cur_len..split_len],
+                runtime.backend(),
+                &mut kv,
+            )
+            .map_err(|e| LqlError::exec("v3 prefix prefill failed", e))?;
+        }
+        cache.record_prefix_only(
+            key,
+            prompt_ids[..split_len].to_vec(),
+            kv.clone(),
+            None,
+            is_planned_split,
+        );
+        cur_len = split_len;
+    }
+    Ok((kv, cur_len))
+}
+
+/// Acquire a `CanonicalKvState` positioned at `prefix_len <= max_prefix_len` for `prompt_ids`.
 pub(crate) fn acquire_prefix_state(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
@@ -394,38 +617,67 @@ pub(crate) fn acquire_prefix_state(
     prompt_ids: &[u32],
     max_prefix_len: usize,
 ) -> Result<(CanonicalKvState, usize), LqlError> {
-    cache.ensure_key(key);
+    acquire_prefix_state_capturing(
+        runtime,
+        ops,
+        cache,
+        key,
+        soft_prompt,
+        prompt_ids,
+        max_prefix_len,
+        None,
+    )
+}
+
+/// Acquire a resumed-layer (`start_layer > 0`) `CanonicalKvState` at the deepest cached or
+/// planned LCP prefix along `prompt_ids`, so warm-disk `layer_L` resume stacks with batch
+/// prefix-trie sharing across `start_layer..num_layers`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn acquire_resumed_prefix_state(
+    runtime: &V3Runtime,
+    ops: &PreparedOperands,
+    cache: &PrefixStateCache,
+    key: &PrefixCacheKey,
+    start_layer: usize,
+    prompt_ids: &[u32],
+    layer_rows: &[Vec<f32>],
+    max_prefix_len: usize,
+) -> Result<(CanonicalKvState, usize), LqlError> {
     let limit = max_prefix_len.min(prompt_ids.len().saturating_sub(1));
-    if let Some((p, state)) = cache.find_longest_prefix(key, prompt_ids, limit) {
-        return Ok((state, p));
-    }
-    let lcp = cache.shared_prefix_with_recent(key, prompt_ids, limit);
-    if lcp >= MIN_SHARED_PREFIX_TOKENS {
-        // If we already cached an even shorter strict prefix of `prompt_ids[..lcp]`, extend it
-        // instead of prefilling from token 0!
-        let (mut kv, base_len) = cache
-            .find_longest_prefix(key, &prompt_ids[..lcp], lcp.saturating_sub(1))
-            .map(|(p, st)| (st, p))
-            .unwrap_or_else(|| {
-                (
-                    initial_kv_state(runtime, ops, cache, key, soft_prompt)
-                        .unwrap_or_else(|_| CanonicalKvState::new()),
-                    0,
-                )
-            });
-        let _ = prefill_prepared_hidden(
+    let (mut cur_len, mut kv) =
+        match cache.find_longest_resumed_prefix(key, start_layer, prompt_ids, limit) {
+            Some((p, st)) => (p, st),
+            None => (0, CanonicalKvState::new()),
+        };
+    let splits = cache.planned_split_lengths(prompt_ids, cur_len, limit);
+    for split_len in splits {
+        if split_len <= cur_len {
+            continue;
+        }
+        let resume = ResumePoint {
+            next_layer: start_layer,
+            hidden: Plane::Rows(layer_rows[cur_len..split_len].to_vec()),
+        };
+        let _ = prefill_prepared_hidden_resumed(
             runtime.plan(),
             ops,
-            &prompt_ids[base_len..lcp],
+            &prompt_ids[cur_len..split_len],
             runtime.backend(),
             &mut kv,
+            Some(resume),
+            &mut |_| Ok(()),
+            None,
         )
-        .map_err(|e| LqlError::exec("v3 prefix prefill failed", e))?;
-        cache.record_prefix_only(key, prompt_ids[..lcp].to_vec(), kv.clone(), None);
-        return Ok((kv, lcp));
+        .map_err(|e| LqlError::exec("v3 resumed prefix prefill failed", e))?;
+        cache.record_resumed_prefix(
+            key,
+            start_layer,
+            prompt_ids[..split_len].to_vec(),
+            kv.clone(),
+        );
+        cur_len = split_len;
     }
-    let kv = initial_kv_state(runtime, ops, cache, key, soft_prompt)?;
-    Ok((kv, 0))
+    Ok((kv, cur_len))
 }
 
 /// Prefill `prompt_ids` into a `CanonicalKvState` (reusing an exact cached match or shared
@@ -465,142 +717,4 @@ pub(crate) fn prefill_for_generate_cached(
         .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
     cache.record_snapshot(key, prompt_ids.to_vec(), kv.clone(), Some(logits.clone()));
     Ok((kv, logits))
-}
-
-impl PreparedCache {
-    /// Look up a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot from
-    /// RAM first, falling back to `--base-cache` / `--ref-cache` on disk and warming RAM on hit.
-    pub(crate) fn get_dirty_prefix_kv(
-        &self,
-        plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
-        prefix_fp: &str,
-        layer: usize,
-        sim_bf16: bool,
-        tokens: &[u32],
-    ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
-        if let Some(hit) = self
-            .prefix()
-            .get_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens)
-        {
-            return Some(hit);
-        }
-        let geom = plan_continuation_geometry(plan).ok()?;
-        let (kv, rows) = self.disk_cache().lock().ok().and_then(|g| {
-            g.as_ref()?.get_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens, &geom)
-        })?;
-        if rows.len() != tokens.len() {
-            return None;
-        }
-        self.prefix().put_dirty_prefix_kv(
-            prefix_fp,
-            layer,
-            sim_bf16,
-            tokens.to_vec(),
-            kv.clone(),
-            rows.clone(),
-        );
-        Some((kv, rows))
-    }
-
-    /// Persist a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot into
-    /// both session RAM and persistent `--base-cache` / `--ref-cache` on disk.
-    pub(crate) fn put_dirty_prefix_kv(
-        &self,
-        prefix_fp: &str,
-        layer: usize,
-        sim_bf16: bool,
-        tokens: Vec<u32>,
-        kv: CanonicalKvState,
-        layer_input_rows: Vec<Vec<f32>>,
-    ) {
-        if let Ok(guard) = self.disk_cache().lock() {
-            if let Some(dc) = guard.as_ref() {
-                dc.put_dirty_prefix_kv(prefix_fp, layer, sim_bf16, &tokens, &kv, &layer_input_rows);
-            }
-        }
-        self.prefix()
-            .put_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens, kv, layer_input_rows);
-    }
-}
-
-/// Prefill `prompt_ids` into a `CanonicalKvState` while sharing frozen `0..dirty_layer`
-/// continuation state + residual inputs across checkpoints with identical `prefix_fp`
-/// (backed by both RAM and persistent `--base-cache` / `--ref-cache` on disk).
-///
-/// - **Cache hit:** clones the cached `0..dirty_layer` `CanonicalKvState`, calls
-///   `kv.reset_layers_from(dirty_layer)`, and executes ONLY `dirty_layer..num_layers` via
-///   [`prefill_prepared_observed_resumed`], returning `(kv, logits, true)`.
-/// - **Cache miss:** runs one full prefill tapping `layer_inputs[dirty_layer]`, stores
-///   `(kv, layer_input_rows)` in RAM and disk cache for subsequent checkpoints/ops, and returns
-///   `(kv, logits, false)`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn prefill_with_dirty_layer_cache(
-    runtime: &V3Runtime,
-    ops: &PreparedOperands,
-    prepared_cache: &PreparedCache,
-    prefix_fp: &str,
-    dirty_layer: usize,
-    sim_bf16: bool,
-    prompt_ids: &[u32],
-) -> Result<(CanonicalKvState, Vec<f32>, bool), LqlError> {
-    if let Some((mut kv, rows)) = prepared_cache.get_dirty_prefix_kv(
-        runtime.plan(),
-        prefix_fp,
-        dirty_layer,
-        sim_bf16,
-        prompt_ids,
-    ) {
-        kv.reset_layers_from(dirty_layer);
-        let out = prefill_prepared_observed_resumed(
-            runtime.plan(),
-            ops,
-            prompt_ids,
-            runtime.backend(),
-            &mut kv,
-            Some(ResumePoint {
-                next_layer: dirty_layer,
-                hidden: Plane::Rows(rows),
-            }),
-            &mut |_| Ok(()),
-            None,
-        )
-        .map_err(|e| LqlError::exec("v3 dirty-layer resumed prefill failed", e))?;
-        let logits = out
-            .logits
-            .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
-        return Ok((kv, logits, true));
-    }
-
-    let mut kv = CanonicalKvState::new();
-    let req = BatchTapRequest {
-        layer_inputs: std::collections::BTreeSet::from([dirty_layer]),
-        ..Default::default()
-    };
-    let mut taps = BatchTapOutput::default();
-    let out = prefill_prepared_observed_with_taps(
-        runtime.plan(),
-        ops,
-        prompt_ids,
-        runtime.backend(),
-        &mut kv,
-        &mut |_| Ok(()),
-        Some((&req, &mut taps)),
-    )
-    .map_err(|e| LqlError::exec("v3 dirty-layer capture prefill failed", e))?;
-    let logits = out
-        .logits
-        .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
-    if let Some(rows) = taps.layer_inputs.remove(&dirty_layer) {
-        if rows.len() == prompt_ids.len() {
-            prepared_cache.put_dirty_prefix_kv(
-                prefix_fp,
-                dirty_layer,
-                sim_bf16,
-                prompt_ids.to_vec(),
-                kv.clone(),
-                rows,
-            );
-        }
-    }
-    Ok((kv, logits, false))
 }

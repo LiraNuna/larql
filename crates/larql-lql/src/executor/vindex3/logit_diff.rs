@@ -142,13 +142,12 @@ impl Session {
                     )
                 }) {
                     resume_layer = Some(rl);
-                    let upgrade = dirty_layer
-                        .filter(|&dl| dl > rl)
-                        .zip(dirty_pfp.as_deref());
+                    let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
                     forward_final_hidden_resumed_upgrading(
                         runtime,
                         &ops,
                         prepared_cache,
+                        cache_key.as_ref(),
                         &prompt_ids,
                         rl,
                         &ckpt,
@@ -174,14 +173,8 @@ impl Session {
                 Some(ov) => OperandSource::overlaid(runtime.store(), ov),
                 None => runtime.operands(),
             };
-            let eval = evaluate_contrastive_pair(
-                runtime,
-                tokenizer,
-                &ops,
-                &source,
-                &final_hidden,
-                &plan,
-            )?;
+            let eval =
+                evaluate_contrastive_pair(runtime, tokenizer, &ops, &source, &final_hidden, &plan)?;
 
             Ok(LogitDiffReport {
                 prompt_ids,
@@ -269,11 +262,7 @@ impl Session {
                     &prompt_ids,
                     dirty_layer.zip(dirty_pfp.as_deref()),
                 )?;
-                prepared_cache.put_state_hidden(
-                    &ref_state.state_fp,
-                    prompt_ids.clone(),
-                    h.clone(),
-                );
+                prepared_cache.put_state_hidden(&ref_state.state_fp, prompt_ids.clone(), h.clone());
                 (h, false)
             };
             let ref_source_op = match &ref_state.overrides {
@@ -323,13 +312,12 @@ impl Session {
                         )
                     }) {
                         resume_layer = Some(rl);
-                        let upgrade = dirty_layer
-                            .filter(|&dl| dl > rl)
-                            .zip(dirty_pfp.as_deref());
+                        let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
                         forward_final_hidden_resumed_upgrading(
                             runtime,
                             &cand_ops,
                             prepared_cache,
+                            cand_key.as_ref(),
                             &prompt_ids,
                             rl,
                             &ckpt,

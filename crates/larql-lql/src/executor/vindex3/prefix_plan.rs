@@ -1,0 +1,323 @@
+//! Upfront batch prefix-trie planner for `--prompts-jsonl` and batch callers.
+//!
+//! Pre-tokenizes a contiguous read-only batch of prompts, sorts them lexicographically
+//! so shared-prefix families execute contiguously, and computes every internal trie
+//! longest-common-prefix (LCP) split node (`len >= MIN_SHARED_PREFIX_TOKENS`) so that
+//! Prompt #1 of a pair snapshots the exact branch point before Prompt #2 arrives.
+
+use std::collections::HashMap;
+
+use larql_kv::CanonicalKvState;
+use larql_vindex::format::vindex3::opplan::exec::continuation::plan_continuation_geometry;
+use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
+use larql_vindex::format::vindex3::opplan::exec::{
+    prefill_prepared_observed_resumed, prefill_prepared_observed_with_taps, BatchTapOutput,
+    BatchTapRequest, Plane, ResumePoint,
+};
+
+use super::prefix_cache::MIN_SHARED_PREFIX_TOKENS;
+use super::{encode_raw_prompt, PreparedCache, V3Runtime};
+use crate::error::LqlError;
+use crate::executor::Session;
+
+/// Planned execution permutation and internal LCP split nodes for a batch of prompts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixTriePlan {
+    /// Permutation of input indices `0..n` sorted lexicographically by token IDs so every
+    /// shared-prefix cluster executes contiguously.
+    pub execution_order: Vec<usize>,
+    /// Distinct internal trie branch prefixes (`len >= MIN_SHARED_PREFIX_TOKENS`) shared by
+    /// `>= 2` prompts in the batch, paired with how many prompts start with each prefix.
+    pub shared_prefixes: Vec<(Vec<u32>, usize)>,
+    /// Exact total prompt tokens saved across the batch when every internal LCP node is
+    /// snapshotted once (sum of adjacent LCPs `>= MIN_SHARED_PREFIX_TOKENS`).
+    pub estimated_tokens_saved: usize,
+}
+
+/// Compute a lexicographic prefix-trie execution order and all internal LCP split nodes
+/// (`len >= MIN_SHARED_PREFIX_TOKENS`) for `token_seqs`.
+pub fn plan_prefix_trie_order(token_seqs: &[Vec<u32>]) -> PrefixTriePlan {
+    let n = token_seqs.len();
+    if n <= 1 {
+        return PrefixTriePlan {
+            execution_order: (0..n).collect(),
+            shared_prefixes: Vec::new(),
+            estimated_tokens_saved: 0,
+        };
+    }
+
+    let mut execution_order: Vec<usize> = (0..n).collect();
+    execution_order.sort_by(|&a, &b| token_seqs[a].cmp(&token_seqs[b]).then_with(|| a.cmp(&b)));
+
+    let mut lcp = vec![0usize; n - 1];
+    let mut estimated_tokens_saved = 0usize;
+    for k in 0..n - 1 {
+        let a = &token_seqs[execution_order[k]];
+        let b = &token_seqs[execution_order[k + 1]];
+        let c = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+        lcp[k] = c;
+        if c >= MIN_SHARED_PREFIX_TOKENS {
+            // Identical prompts share up to `len - 1` tokens in prefix prefill (plus exact cache).
+            let effective = if c == a.len() && c == b.len() {
+                c.saturating_sub(1)
+            } else {
+                c
+            };
+            estimated_tokens_saved += effective;
+        }
+    }
+
+    // Collect every distinct strict internal branch prefix shared by >= 2 prompts.
+    let mut prefix_counts: HashMap<Vec<u32>, usize> = HashMap::new();
+    for (k, &len) in lcp.iter().enumerate() {
+        if len < MIN_SHARED_PREFIX_TOKENS {
+            continue;
+        }
+        let seq = &token_seqs[execution_order[k]];
+        // Only snapshot strict prefixes (the full prompt is already snapshotted by leaf caching,
+        // and we must leave at least 1 suffix token for evaluation).
+        let split_len = if len == seq.len() {
+            len.saturating_sub(1)
+        } else {
+            len
+        };
+        if split_len < MIN_SHARED_PREFIX_TOKENS {
+            continue;
+        }
+        let prefix = &seq[..split_len];
+        if prefix_counts.contains_key(prefix) {
+            continue;
+        }
+        // In lexicographic order, every prompt sharing `prefix` forms a contiguous range around k.
+        let mut lo = k;
+        while lo > 0 && lcp[lo - 1] >= split_len {
+            lo -= 1;
+        }
+        let mut hi = k + 1;
+        while hi + 1 < n && lcp[hi] >= split_len {
+            hi += 1;
+        }
+        let count = hi - lo + 1;
+        if count >= 2 {
+            prefix_counts.insert(prefix.to_vec(), count);
+        }
+    }
+
+    let mut shared_prefixes: Vec<(Vec<u32>, usize)> = prefix_counts.into_iter().collect();
+    shared_prefixes.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    PrefixTriePlan {
+        execution_order,
+        shared_prefixes,
+        estimated_tokens_saved,
+    }
+}
+
+impl Session {
+    /// Pre-tokenize `prompts` with the bound VINDEX3 container's exact raw-prompt encoder and
+    /// compute a prefix-trie execution order + internal LCP split nodes.
+    pub fn plan_batch_prefix_trie(&self, prompts: &[&str]) -> Result<PrefixTriePlan, LqlError> {
+        let (_, tokenizer, _, bos_token, _) = self.v3_text_program("PREFIX TRIE PLAN")?;
+        let mut token_seqs = Vec::with_capacity(prompts.len());
+        for &p in prompts {
+            token_seqs.push(encode_raw_prompt(tokenizer, p, bos_token)?);
+        }
+        Ok(plan_prefix_trie_order(&token_seqs))
+    }
+
+    /// Install planned internal LCP split prefixes on the active VINDEX3 session so the very
+    /// first prompt of each shared-prefix group snapshots every internal branch point upfront.
+    pub fn set_planned_prefixes(&self, prefixes: Vec<Vec<u32>>) {
+        if let crate::executor::Backend::Vindex3 { prepared_cache, .. } = &self.backend {
+            prepared_cache.prefix().set_planned_splits(prefixes);
+        }
+    }
+
+    /// Clear any active batch prefix-trie split plan from the session.
+    pub fn clear_planned_prefixes(&self) {
+        if let crate::executor::Backend::Vindex3 { prepared_cache, .. } = &self.backend {
+            prepared_cache.prefix().clear_planned_splits();
+        }
+    }
+}
+
+impl PreparedCache {
+    /// Look up a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot from
+    /// RAM first, falling back to `--base-cache` / `--ref-cache` on disk and warming RAM on hit.
+    pub(crate) fn get_dirty_prefix_kv(
+        &self,
+        plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
+        prefix_fp: &str,
+        layer: usize,
+        sim_bf16: bool,
+        tokens: &[u32],
+    ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+        if let Some(hit) = self
+            .prefix()
+            .get_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens)
+        {
+            return Some(hit);
+        }
+        let geom = plan_continuation_geometry(plan).ok()?;
+        let (kv, rows) = self.disk_cache().lock().ok().and_then(|g| {
+            g.as_ref()?
+                .get_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens, &geom)
+        })?;
+        if rows.len() != tokens.len() {
+            return None;
+        }
+        self.prefix().put_dirty_prefix_kv(
+            prefix_fp,
+            layer,
+            sim_bf16,
+            tokens.to_vec(),
+            kv.clone(),
+            rows.clone(),
+        );
+        Some((kv, rows))
+    }
+
+    /// Persist a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot into
+    /// both session RAM and persistent `--base-cache` / `--ref-cache` on disk.
+    pub(crate) fn put_dirty_prefix_kv(
+        &self,
+        prefix_fp: &str,
+        layer: usize,
+        sim_bf16: bool,
+        tokens: Vec<u32>,
+        kv: CanonicalKvState,
+        layer_input_rows: Vec<Vec<f32>>,
+    ) {
+        if let Ok(guard) = self.disk_cache().lock() {
+            if let Some(dc) = guard.as_ref() {
+                dc.put_dirty_prefix_kv(prefix_fp, layer, sim_bf16, &tokens, &kv, &layer_input_rows);
+            }
+        }
+        self.prefix()
+            .put_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens, kv, layer_input_rows);
+    }
+}
+
+/// Prefill `prompt_ids` into a `CanonicalKvState` while sharing frozen `0..dirty_layer`
+/// continuation state + residual inputs across checkpoints with identical `prefix_fp`
+/// (backed by both RAM and persistent `--base-cache` / `--ref-cache` on disk).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_with_dirty_layer_cache(
+    runtime: &V3Runtime,
+    ops: &PreparedOperands,
+    prepared_cache: &PreparedCache,
+    prefix_fp: &str,
+    dirty_layer: usize,
+    sim_bf16: bool,
+    prompt_ids: &[u32],
+) -> Result<(CanonicalKvState, Vec<f32>, bool), LqlError> {
+    if let Some((mut kv, rows)) = prepared_cache.get_dirty_prefix_kv(
+        runtime.plan(),
+        prefix_fp,
+        dirty_layer,
+        sim_bf16,
+        prompt_ids,
+    ) {
+        kv.reset_layers_from(dirty_layer);
+        let out = prefill_prepared_observed_resumed(
+            runtime.plan(),
+            ops,
+            prompt_ids,
+            runtime.backend(),
+            &mut kv,
+            Some(ResumePoint {
+                next_layer: dirty_layer,
+                hidden: Plane::Rows(rows),
+            }),
+            &mut |_| Ok(()),
+            None,
+        )
+        .map_err(|e| LqlError::exec("v3 dirty-layer resumed prefill failed", e))?;
+        let logits = out
+            .logits
+            .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
+        return Ok((kv, logits, true));
+    }
+
+    let mut kv = CanonicalKvState::new();
+    let req = BatchTapRequest {
+        layer_inputs: std::collections::BTreeSet::from([dirty_layer]),
+        ..Default::default()
+    };
+    let mut taps = BatchTapOutput::default();
+    let out = prefill_prepared_observed_with_taps(
+        runtime.plan(),
+        ops,
+        prompt_ids,
+        runtime.backend(),
+        &mut kv,
+        &mut |_| Ok(()),
+        Some((&req, &mut taps)),
+    )
+    .map_err(|e| LqlError::exec("v3 dirty-layer capture prefill failed", e))?;
+    let logits = out
+        .logits
+        .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
+    if let Some(rows) = taps.layer_inputs.remove(&dirty_layer) {
+        if rows.len() == prompt_ids.len() {
+            prepared_cache.put_dirty_prefix_kv(
+                prefix_fp,
+                dirty_layer,
+                sim_bf16,
+                prompt_ids.to_vec(),
+                kv.clone(),
+                rows,
+            );
+        }
+    }
+    Ok((kv, logits, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_three_way_trie_plans_exact_lcp_nodes_and_contiguous_order() {
+        // Interleaved input:
+        //   0: [1,2,3,4,5,  10,11,12,  99]
+        //   1: [7,8,9,10,11]
+        //   2: [1,2,3,4,5,  20,21]
+        //   3: [1,2,3,4,5,  10,11,12,  88]
+        let seqs = vec![
+            vec![1, 2, 3, 4, 5, 10, 11, 12, 99],
+            vec![7, 8, 9, 10, 11],
+            vec![1, 2, 3, 4, 5, 20, 21],
+            vec![1, 2, 3, 4, 5, 10, 11, 12, 88],
+        ];
+        let plan = plan_prefix_trie_order(&seqs);
+        // Lexicographic order groups 3, 0, 2 together and puts 1 at the end.
+        assert_eq!(plan.execution_order, vec![3, 0, 2, 1]);
+        // Internal LCP nodes: [1,2,3,4,5] (shared by 3) and [1,2,3,4,5,10,11,12] (shared by 2).
+        assert_eq!(
+            plan.shared_prefixes,
+            vec![
+                (vec![1, 2, 3, 4, 5], 3),
+                (vec![1, 2, 3, 4, 5, 10, 11, 12], 2),
+            ]
+        );
+        // Saved tokens: 8 (between 3 and 0) + 5 (between 0 and 2) = 13.
+        assert_eq!(plan.estimated_tokens_saved, 13);
+    }
+
+    #[test]
+    fn short_prefixes_below_threshold_are_ignored() {
+        let seqs = vec![vec![1, 2, 3, 10], vec![1, 2, 3, 20]];
+        let plan = plan_prefix_trie_order(&seqs);
+        assert!(plan.shared_prefixes.is_empty());
+        assert_eq!(plan.estimated_tokens_saved, 0);
+    }
+
+    #[test]
+    fn identical_prompts_emit_len_minus_one_strict_prefix() {
+        let seqs = vec![vec![1, 2, 3, 4, 5, 6], vec![1, 2, 3, 4, 5, 6]];
+        let plan = plan_prefix_trie_order(&seqs);
+        assert_eq!(plan.shared_prefixes, vec![(vec![1, 2, 3, 4, 5], 2)]);
+        assert_eq!(plan.estimated_tokens_saved, 5);
+    }
+}

@@ -382,7 +382,9 @@ impl PreparedCache {
         if max_layer == 0 {
             return None;
         }
-        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(plan, weight_key, soft_prompt, max_layer) {
+        if let Some(pfp) =
+            super::disk_cache::prefix_state_fingerprint(plan, weight_key, soft_prompt, max_layer)
+        {
             if let Some(hit) = self.get_state_layer_exact(&pfp, prompt_ids, max_layer) {
                 return Some((max_layer, hit));
             }
@@ -392,21 +394,6 @@ impl PreparedCache {
         }
         let full_fp = super::disk_cache::state_fingerprint(weight_key, soft_prompt)?;
         self.get_state_layer_at_most(&full_fp, prompt_ids, max_layer)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn put_prefix_layer(
-        &self,
-        plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
-        weight_key: Option<&PreparedCacheKey>,
-        soft_prompt: Option<&super::SoftPromptState>,
-        prompt_ids: Vec<u32>,
-        layer: usize,
-        ckpt: BaseLayerCheckpoint,
-    ) {
-        if let Some(pfp) = super::disk_cache::prefix_state_fingerprint(plan, weight_key, soft_prompt, layer) {
-            self.put_state_layer(&pfp, prompt_ids, layer, ckpt);
-        }
     }
 
     /// Highest cached layer-input checkpoint `0 < layer <= max_layer` for `state_fp` and `prompt_ids`.
@@ -505,6 +492,50 @@ impl PreparedCache {
                     && ids[..prefix_ids.len()] == *prefix_ids
             })
             .map(|(_, ckpt)| ckpt.rows[..prefix_ids.len()].to_vec())
+    }
+
+    /// Cache an internal prefix's `layer_inputs[layer]` rows in RAM only (not persisted to disk)
+    /// so full-prompt suffixes branched off that prefix can stitch and persist complete `layer_L`
+    /// checkpoints to `--base-cache` / `--ref-cache`.
+    pub(crate) fn record_state_layer_prefix_ram(
+        &self,
+        state_fp: &str,
+        prefix_ids: &[u32],
+        layer: usize,
+        prior_prefix_len: usize,
+        new_rows: Vec<Vec<f32>>,
+    ) {
+        if layer == 0 || prefix_ids.is_empty() {
+            return;
+        }
+        let full_rows = if prior_prefix_len == 0 && new_rows.len() == prefix_ids.len() {
+            Some(new_rows)
+        } else if prior_prefix_len > 0 && new_rows.len() == prefix_ids.len() - prior_prefix_len {
+            self.get_state_layer_prefix(state_fp, &prefix_ids[..prior_prefix_len], layer)
+                .map(|mut full| {
+                    full.reserve(new_rows.len());
+                    full.extend(new_rows);
+                    full
+                })
+        } else {
+            None
+        };
+        let Some(rows) = full_rows else { return };
+        if let Ok(mut guard) = self.state_layer_cache.lock() {
+            let key = (state_fp.to_string(), prefix_ids.to_vec(), layer);
+            if guard.len() >= MAX_BASE_LAYER_ENTRIES && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(
+                key,
+                Arc::new(BaseLayerCheckpoint {
+                    rows,
+                    emb_last: None,
+                    post_attn_last: Vec::new(),
+                    post_layer_last: Vec::new(),
+                }),
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

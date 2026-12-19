@@ -366,3 +366,109 @@ fn shared_prefix_and_extension_match_fresh_uncached_sessions_on_hybrid_lfm3() {
         "discarding weight edits must restore exact base predictions"
     );
 }
+
+#[test]
+fn batch_prefix_trie_planning_snapshots_internal_lcp_and_stacks_with_layer_resume_bit_for_bit() {
+    let (dir, container) = build_lfm3_container();
+    let cache_dir = dir.path().join("base_cache");
+
+    // Two distinct L2-only overlays so L0..L1 are identical to Base.
+    let make_ov = |name: &str, seed: u64| {
+        let out = dir.path().join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        let mut sh = ShardBuilder::new();
+        push_bf16(
+            &mut sh,
+            "model.layers.2.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            &lcg_values(HIDDEN * INTERMEDIATE, seed),
+        );
+        sh.write(&out);
+        out
+    };
+    let ov_a = make_ov("ov_a", 9101);
+    let ov_b = make_ov("ov_b", 9102);
+
+    // Interleaved batch with 2 nested internal LCP nodes:
+    //   A (6t):  [1] [2] [3] [4] [5] [6]
+    //   AB (9t): [1] [2] [3] [4] [5] [6] [10] [11] [12]
+    let prompts = [
+        "[1] [2] [3] [4] [5] [6] [10] [11] [12] [20] [21]",
+        "[7] [8] [9] [10] [11] [12]",
+        "[1] [2] [3] [4] [5] [6] [15] [16] [17]",
+        "[1] [2] [3] [4] [5] [6] [10] [11] [12] [22] [23] [24]",
+    ];
+
+    // 1. Cold --base-cache pass with upfront trie planning on ov_a:
+    //    must match cold uncached sessions bit-for-bit AND persist all 4 L2 layer checkpoints!
+    let mut s1 = open(&container);
+    s1.set_base_cache_dir(Some(cache_dir.clone()));
+    s1.execute(&parse(&format!("OVERLAY SAFETENSORS \"{}\";", q(&ov_a))).unwrap())
+        .unwrap();
+    let plan = s1.plan_batch_prefix_trie(&prompts).unwrap();
+    assert_eq!(plan.shared_prefixes.len(), 2);
+    assert!(plan.estimated_tokens_saved >= 15);
+    s1.set_planned_prefixes(
+        plan.shared_prefixes
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect(),
+    );
+
+    for &idx in &plan.execution_order {
+        let got = s1.logit_diff(prompts[idx], 5u32, 12u32).unwrap();
+        let mut cold = open(&container);
+        cold.execute(&parse(&format!("OVERLAY SAFETENSORS \"{}\";", q(&ov_a))).unwrap())
+            .unwrap();
+        let exp = cold.logit_diff(prompts[idx], 5u32, 12u32).unwrap();
+        assert_eq!(
+            got.logit_diff.to_bits(),
+            exp.logit_diff.to_bits(),
+            "trie cold pass mismatch on prompt {idx}"
+        );
+    }
+    s1.clear_planned_prefixes();
+
+    // Every prompt in the trie batch must have persisted a complete Base L2 checkpoint on disk.
+    let l2_files: Vec<String> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().and_then(|e| e.file_name().into_string().ok()))
+        .filter(|n| n.starts_with("layer_") && n.ends_with("_L2.bin"))
+        .collect();
+    assert_eq!(
+        l2_files.len(),
+        prompts.len(),
+        "expected complete L2 layer checkpoints persisted for all 4 trie-planned prompts"
+    );
+
+    // 2. Fresh session with DIFFERENT L2 overlay + warm --base-cache + trie planning:
+    //    resumes from L2 AND stacks resumed-layer prefix-trie snapshots across L2..L3!
+    let mut s2 = open(&container);
+    s2.set_base_cache_dir(Some(cache_dir));
+    s2.execute(&parse(&format!("OVERLAY SAFETENSORS \"{}\";", q(&ov_b))).unwrap())
+        .unwrap();
+    s2.set_planned_prefixes(
+        plan.shared_prefixes
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect(),
+    );
+    for &idx in &plan.execution_order {
+        let got = s2.logit_diff(prompts[idx], 5u32, 12u32).unwrap();
+        assert_eq!(
+            got.resume_layer,
+            Some(2),
+            "expected warm L2 resume on prompt {idx}"
+        );
+        let mut cold = open(&container);
+        cold.execute(&parse(&format!("OVERLAY SAFETENSORS \"{}\";", q(&ov_b))).unwrap())
+            .unwrap();
+        let exp = cold.logit_diff(prompts[idx], 5u32, 12u32).unwrap();
+        assert_eq!(
+            got.logit_diff.to_bits(),
+            exp.logit_diff.to_bits(),
+            "resumed+trie pass mismatch on prompt {idx}"
+        );
+    }
+    s2.clear_planned_prefixes();
+}
