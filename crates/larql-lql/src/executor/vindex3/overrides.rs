@@ -97,7 +97,7 @@ pub(crate) struct PreparedCache {
     state_dla_cache: Mutex<StateDlaMap>,
     state_layer_cache: Mutex<StateLayerMap>,
     seq_kl_ref_logits: Mutex<SeqKlRefLogitsMap>,
-    rollout_ref_cache: Mutex<RolloutRefMap>,
+    pub(super) rollout_ref_cache: Mutex<RolloutRefMap>,
     overlay_bank: Mutex<OverlayBankMap>,
     overlay_snapshots: Mutex<OverlaySnapshotMap>,
     ref_overlay: Mutex<Option<Arc<super::ref_overlay::RefOverlaySlot>>>,
@@ -113,6 +113,7 @@ impl PreparedCache {
         ref_dir: Option<std::path::PathBuf>,
         container_path: &std::path::Path,
         rep_source: larql_vindex::format::vindex3::opplan::exec::operands::RepresentationSource,
+        sim_bf16: bool,
     ) {
         if let Ok(mut guard) = self.disk_cache.lock() {
             *guard = if base_dir.is_some() || ref_dir.is_some() {
@@ -121,11 +122,32 @@ impl PreparedCache {
                     ref_dir,
                     container_path,
                     rep_source,
+                    sim_bf16,
                 ))
             } else {
                 None
             };
         }
+    }
+
+    pub(crate) fn clear_state_caches(&self) {
+        if let Ok(mut g) = self.state_hidden_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.state_dla_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.state_layer_cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.seq_kl_ref_logits.lock() {
+            g.clear();
+        }
+        self.prefix.clear();
+    }
+
+    pub(super) fn disk_cache(&self) -> &Mutex<Option<super::disk_cache::DiskBaseCache>> {
+        &self.disk_cache
     }
 
     /// Drop the active patched image and prefix snapshots while keeping the unpatched `base`
@@ -228,67 +250,6 @@ impl PreparedCache {
             if let Some(dc) = guard.as_ref() {
                 dc.put_seq_kl_normed(state_fp, prompt_ids, s_pos, e_pos, rows);
             }
-        }
-    }
-
-    pub(crate) fn get_rollout_ref(
-        &self,
-        state_fp: &str,
-        cache_key: &str,
-    ) -> Option<Arc<super::diff_rollout::CachedRefRollout>> {
-        if let Some(hit) = self
-            .rollout_ref_cache
-            .lock()
-            .ok()
-            .and_then(|g| g.get(cache_key).cloned())
-        {
-            return Some(hit);
-        }
-        let disk_hit: super::diff_rollout::CachedRefRollout =
-            self.disk_cache.lock().ok().and_then(|g| {
-                let dc = g.as_ref()?;
-                let fname = format!("rollout_{}_{cache_key}.json", dc.fingerprint());
-                dc.get_json(state_fp, &fname)
-            })?;
-        let arc = Arc::new(disk_hit);
-        if let Ok(mut guard) = self.rollout_ref_cache.lock() {
-            if guard.len() >= 128 {
-                guard.clear();
-            }
-            guard.insert(cache_key.to_string(), Arc::clone(&arc));
-        }
-        Some(arc)
-    }
-
-    pub(crate) fn put_rollout_ref(
-        &self,
-        state_fp: &str,
-        cache_key: String,
-        val: super::diff_rollout::CachedRefRollout,
-    ) -> Arc<super::diff_rollout::CachedRefRollout> {
-        if let Ok(guard) = self.disk_cache.lock() {
-            if let Some(dc) = guard.as_ref() {
-                let fname = format!("rollout_{}_{cache_key}.json", dc.fingerprint());
-                dc.put_json(state_fp, &fname, &val);
-            }
-        }
-        let arc = Arc::new(val);
-        if let Ok(mut guard) = self.rollout_ref_cache.lock() {
-            if guard.len() >= 128 && !guard.contains_key(&cache_key) {
-                guard.clear();
-            }
-            guard.insert(cache_key, Arc::clone(&arc));
-        }
-        arc
-    }
-
-    pub(crate) fn get_disk_json<T: serde::de::DeserializeOwned>(&self, fp: &str, name: &str) -> Option<T> {
-        self.disk_cache.lock().ok()?.as_ref()?.get_json(fp, name)
-    }
-
-    pub(crate) fn put_disk_json<T: serde::Serialize>(&self, fp: &str, name: &str, val: &T) {
-        if let Ok(g) = self.disk_cache.lock() {
-            if let Some(dc) = g.as_ref() { dc.put_json(fp, name, val); }
         }
     }
 

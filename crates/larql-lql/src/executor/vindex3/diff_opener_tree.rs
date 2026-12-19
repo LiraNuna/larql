@@ -521,7 +521,7 @@ fn build_opener_tree(
                     prefix_cache::prefill_with_dirty_layer_cache(
                         runtime,
                         ops,
-                        prepared_cache.prefix(),
+                        prepared_cache,
                         pfp,
                         dl,
                         sim_bf16,
@@ -532,7 +532,7 @@ fn build_opener_tree(
                 prefix_cache::prefill_with_dirty_layer_cache(
                     runtime,
                     ops,
-                    prepared_cache.prefix(),
+                    prepared_cache,
                     pfp,
                     dl,
                     sim_bf16,

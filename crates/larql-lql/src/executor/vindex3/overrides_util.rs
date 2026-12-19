@@ -120,3 +120,72 @@ pub(crate) fn top_k_probs(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     scored.truncate(k);
     scored
 }
+
+impl super::PreparedCache {
+    pub(crate) fn get_rollout_ref(
+        &self,
+        state_fp: &str,
+        cache_key: &str,
+    ) -> Option<std::sync::Arc<super::diff_rollout::CachedRefRollout>> {
+        if let Some(hit) = self
+            .rollout_ref_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(cache_key).cloned())
+        {
+            return Some(hit);
+        }
+        let disk_hit: super::diff_rollout::CachedRefRollout =
+            self.disk_cache().lock().ok().and_then(|g| {
+                let dc = g.as_ref()?;
+                let fname = format!("rollout_{}_{cache_key}.json", dc.fingerprint());
+                dc.get_json(state_fp, &fname)
+            })?;
+        let arc = std::sync::Arc::new(disk_hit);
+        if let Ok(mut guard) = self.rollout_ref_cache.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(cache_key.to_string(), std::sync::Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
+    pub(crate) fn put_rollout_ref(
+        &self,
+        state_fp: &str,
+        cache_key: String,
+        val: super::diff_rollout::CachedRefRollout,
+    ) -> std::sync::Arc<super::diff_rollout::CachedRefRollout> {
+        if let Ok(guard) = self.disk_cache().lock() {
+            if let Some(dc) = guard.as_ref() {
+                let fname = format!("rollout_{}_{cache_key}.json", dc.fingerprint());
+                dc.put_json(state_fp, &fname, &val);
+            }
+        }
+        let arc = std::sync::Arc::new(val);
+        if let Ok(mut guard) = self.rollout_ref_cache.lock() {
+            if guard.len() >= 128 && !guard.contains_key(&cache_key) {
+                guard.clear();
+            }
+            guard.insert(cache_key, std::sync::Arc::clone(&arc));
+        }
+        arc
+    }
+
+    pub(crate) fn get_disk_json<T: serde::de::DeserializeOwned>(
+        &self,
+        fp: &str,
+        name: &str,
+    ) -> Option<T> {
+        self.disk_cache().lock().ok()?.as_ref()?.get_json(fp, name)
+    }
+
+    pub(crate) fn put_disk_json<T: serde::Serialize>(&self, fp: &str, name: &str, val: &T) {
+        if let Ok(g) = self.disk_cache().lock() {
+            if let Some(dc) = g.as_ref() {
+                dc.put_json(fp, name, val);
+            }
+        }
+    }
+}

@@ -12,7 +12,7 @@ use larql_vindex::format::vindex3::opplan::exec::{
     execute_prepared_prefill_position_exits_with_taps, prefill_prepared_embeds,
     requires_continuation, BatchTapOutput, BatchTapRequest, ObservedPrefill, Plane, ResumePoint,
 };
-use larql_vindex::format::vindex3::opplan::{LayerAttention, NormOp, OperandRef};
+use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn, NormOp, OperandRef};
 use larql_vindex::VindexError;
 
 use super::{
@@ -628,4 +628,63 @@ pub(super) fn format_dla_report(report: &super::dla::DlaReport) -> Vec<String> {
 
     out.push(format!("  {:.0}ms", report.elapsed_ms));
     out
+}
+
+/// Resolve frozen-prefix `layer_L` resume or capture options for plain `Session::dla`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_plain_dla_checkpoint_opts(
+    plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
+    tokenizer: &larql_vindex::tokenizers::Tokenizer,
+    bos_token: Option<u32>,
+    prepared_cache: &PreparedCache,
+    cache_key: Option<&PreparedCacheKey>,
+    prompt: &str,
+    layers: Option<&CaptureLayers>,
+    top_columns: Option<u32>,
+    top_heads: Option<u32>,
+    top_channels: Option<u32>,
+) -> Result<DlaCheckpointOpts, LqlError> {
+    let mut ckpt_opts = DlaCheckpointOpts::default();
+    let Some(dl) = super::ref_overlay::best_plain_dirty_layer(plan, prepared_cache, cache_key)
+    else {
+        return Ok(ckpt_opts);
+    };
+    let req_layers = resolve_dla_layers(layers, plan.layers.len())?;
+    let want_cols = top_columns.unwrap_or(0) > 0;
+    let want_heads = top_heads.unwrap_or(0) > 0;
+    let want_chans = top_channels.unwrap_or(0) > 0;
+    let min_tap_layer = req_layers
+        .iter()
+        .copied()
+        .filter(|&l| {
+            (want_cols
+                && plan.layers[l]
+                    .ffn
+                    .as_ref()
+                    .and_then(LayerFfn::dense)
+                    .is_some())
+                || (want_heads && plan.layers[l].attention.softmax().is_some())
+                || (want_chans && matches!(plan.layers[l].attention, LayerAttention::ShortConv(_)))
+        })
+        .min()
+        .unwrap_or(plan.layers.len());
+    let Some(max_l) = Some(dl.min(min_tap_layer)).filter(|&l| l > 0) else {
+        return Ok(ckpt_opts);
+    };
+    let prompt_ids = super::encode_raw_prompt(tokenizer, prompt, bos_token)?;
+    let resume_from = prepared_cache
+        .get_prefix_layer_at_most(plan, cache_key, None, &prompt_ids, max_l)
+        .filter(|(rl, ckpt)| {
+            req_layers.iter().all(|&l| l >= *rl)
+                || (ckpt.post_attn_last.len() == *rl && ckpt.post_layer_last.len() == *rl)
+        });
+    if resume_from.is_some() {
+        ckpt_opts.resume_from = resume_from;
+    } else if let Some(pfp) =
+        super::disk_cache::prefix_state_fingerprint(plan, cache_key, None, max_l)
+    {
+        ckpt_opts.capture_layer = Some(max_l);
+        ckpt_opts.capture_state_fp = pfp;
+    }
+    Ok(ckpt_opts)
 }

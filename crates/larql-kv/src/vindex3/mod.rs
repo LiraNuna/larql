@@ -50,6 +50,7 @@ use crate::cache::KvCache;
 mod codec;
 mod codec_recent;
 mod registry;
+mod snapshot;
 mod window;
 pub use codec::{CodecFactory, CodecKvState};
 pub use codec_recent::{CodecRecentFactory, CodecRecentKvState};

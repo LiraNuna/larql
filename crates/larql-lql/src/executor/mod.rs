@@ -156,7 +156,13 @@ impl Session {
 
     /// Enable or disable per-layer `bf16` residual-stream rounding emulation (`--sim-bf16`).
     pub fn set_sim_bf16(&mut self, enabled: bool) {
-        self.sim_bf16 = enabled;
+        if self.sim_bf16 != enabled {
+            self.sim_bf16 = enabled;
+            if let Backend::Vindex3 { prepared_cache, .. } = &self.backend {
+                prepared_cache.clear_state_caches();
+            }
+            self.sync_disk_cache();
+        }
     }
 
     /// Whether per-layer `bf16` residual rounding emulation is enabled on this session.
@@ -192,6 +198,7 @@ impl Session {
                 self.ref_cache_dir.clone(),
                 path,
                 self.representation_source,
+                self.sim_bf16,
             );
         }
     }

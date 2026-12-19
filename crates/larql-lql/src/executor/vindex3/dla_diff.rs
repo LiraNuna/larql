@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
 use serde::Serialize;
 
@@ -129,7 +130,7 @@ impl Session {
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
             self.v3_text_program("DIFF DLA")?;
         let start = std::time::Instant::now();
-
+        with_sim_bf16_residual(self.sim_bf16, || {
         // Build immutable Base DLA cache key so multi-checkpoint overlay sweeps reuse Base DLA!
         let plan = runtime.plan();
         let output_op = plan
@@ -451,6 +452,7 @@ impl Session {
             column_deltas,
             channel_deltas,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
         })
     }
 

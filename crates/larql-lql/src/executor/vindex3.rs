@@ -44,6 +44,7 @@ mod head_mask;
 mod layer_chaos;
 mod live;
 mod logit_diff;
+mod logit_diff_eval;
 mod logit_diff_multi;
 mod low_rank;
 mod npy;

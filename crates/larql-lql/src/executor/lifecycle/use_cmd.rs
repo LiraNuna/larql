@@ -225,6 +225,7 @@ impl Session {
                 self.ref_cache_dir.clone(),
                 &path,
                 source,
+                self.sim_bf16,
             );
         }
         self.backend = Backend::Vindex3 {

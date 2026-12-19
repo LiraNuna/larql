@@ -205,13 +205,12 @@ pub(super) fn run_shared_multi_anchor_rollouts(
     let effective_dirty = dirty_ctx.filter(|_| soft_prompt.is_none());
 
     with_sim_bf16_residual(sim_bf16, || {
-        // Fast path: if every anchor cutoff already has a frozen `0..dirty_layer` KV snapshot in RAM,
-        // resume each anchor directly from `dirty_layer` (skipping `0..dirty_layer` completely!).
+        // Fast path: if every anchor cutoff already has a frozen `0..dirty_layer` KV snapshot
+        // (in RAM or on disk in `--base-cache`/`--ref-cache`), resume directly from `dirty_layer`!
         if let Some((pfp, dl)) = effective_dirty {
-            let pcache = prepared_cache.prefix();
             let all_cached = cuts_in_order.iter().all(|&cut| {
-                pcache
-                    .get_dirty_prefix_kv(pfp, dl, sim_bf16, &full_ids[..cut])
+                prepared_cache
+                    .get_dirty_prefix_kv(runtime.plan(), pfp, dl, sim_bf16, &full_ids[..cut])
                     .is_some()
             });
             if all_cached {
@@ -220,7 +219,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
                     let (mut kv, logits, resumed) = prefix_cache::prefill_with_dirty_layer_cache(
                         runtime,
                         ops,
-                        pcache,
+                        prepared_cache,
                         pfp,
                         dl,
                         sim_bf16,
@@ -277,7 +276,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
                     if let Some(rows) = taps.layer_inputs.remove(&dl) {
                         accum_layer_rows.extend(rows);
                         if accum_layer_rows.len() == cut {
-                            prepared_cache.prefix().put_dirty_prefix_kv(
+                            prepared_cache.put_dirty_prefix_kv(
                                 pfp,
                                 dl,
                                 sim_bf16,
@@ -349,7 +348,7 @@ pub(super) fn run_tracked_greedy(
             let (state, l, res) = prefix_cache::prefill_with_dirty_layer_cache(
                 runtime,
                 ops,
-                prepared_cache.prefix(),
+                prepared_cache,
                 pfp,
                 dl,
                 sim_bf16,

@@ -15,6 +15,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use larql_kv::CanonicalKvState;
+use larql_vindex::format::vindex3::opplan::exec::continuation::LayerContinuationGeometry;
 use larql_vindex::format::vindex3::opplan::exec::operands::RepresentationSource;
 use sha2::{Digest, Sha256};
 
@@ -25,6 +27,8 @@ use super::SoftPromptState;
 const HIDDEN_MAGIC: &[u8; 8] = b"LQHB0001";
 const LAYER_MAGIC: &[u8; 8] = b"LQLC0001";
 const SEQKL_NORM_MAGIC: &[u8; 8] = b"SQNM0001";
+const DIRTY_KV_MAGIC: &[u8; 8] = b"LQDK0001";
+const DIRTY_ROWS_MAGIC: &[u8; 8] = b"LQDR0001";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -119,6 +123,7 @@ impl DiskBaseCache {
         ref_dir: Option<PathBuf>,
         container_path: &Path,
         rep_source: RepresentationSource,
+        sim_bf16: bool,
     ) -> Self {
         let mut h = Sha256::new();
         let index_path = container_path.join("index.json");
@@ -134,6 +139,9 @@ impl DiskBaseCache {
             RepresentationSource::Transient => "transient",
         };
         h.update(rep_tag.as_bytes());
+        if sim_bf16 {
+            h.update(b"\0sim_bf16");
+        }
         let digest = h.finalize();
         let fingerprint = hex_prefix(&digest, 12);
         Self {
@@ -315,6 +323,46 @@ impl DiskBaseCache {
         let _ = write_atomic(dir, &path, &buf);
     }
 
+    pub(crate) fn get_dirty_prefix_kv(
+        &self,
+        prefix_fp: &str,
+        layer: usize,
+        sim_bf16: bool,
+        prompt_ids: &[u32],
+        expected_geometry: &[LayerContinuationGeometry],
+    ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+        if layer == 0 {
+            return None;
+        }
+        let path = self.dirty_kv_path(prefix_fp, prompt_ids, layer, sim_bf16)?;
+        let bytes = fs::read(&path).ok()?;
+        decode_dirty_prefix_kv(&bytes, expected_geometry)
+    }
+
+    pub(crate) fn put_dirty_prefix_kv(
+        &self,
+        prefix_fp: &str,
+        layer: usize,
+        sim_bf16: bool,
+        prompt_ids: &[u32],
+        kv: &CanonicalKvState,
+        rows: &[Vec<f32>],
+    ) {
+        if layer == 0 {
+            return;
+        }
+        let Some(dir) = self.dir_for_state(prefix_fp) else {
+            return;
+        };
+        let Some(path) = self.dirty_kv_path(prefix_fp, prompt_ids, layer, sim_bf16) else {
+            return;
+        };
+        let Some(buf) = encode_dirty_prefix_kv(kv, layer, rows) else {
+            return;
+        };
+        let _ = write_atomic(dir, &path, &buf);
+    }
+
     pub(crate) fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         state_fp: &str,
@@ -385,6 +433,24 @@ impl DiskBaseCache {
             prompt_hash(prompt_ids),
             s_pos,
             e_pos
+        )))
+    }
+
+    fn dirty_kv_path(
+        &self,
+        prefix_fp: &str,
+        prompt_ids: &[u32],
+        layer: usize,
+        sim_bf16: bool,
+    ) -> Option<PathBuf> {
+        let bf16_tag = if sim_bf16 { "_bf16" } else { "" };
+        Some(self.dir_for_state(prefix_fp)?.join(format!(
+            "dirtykv_{}{}_{}_L{}{}.bin",
+            self.fingerprint,
+            state_suffix(prefix_fp),
+            prompt_hash(prompt_ids),
+            layer,
+            bf16_tag
         )))
     }
 }
@@ -577,4 +643,36 @@ fn decode_rows_matrix(bytes: &[u8], magic: &[u8; 8]) -> Option<Vec<Vec<f32>>> {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     Some(take_rows(&mut iter, nrows, cols))
+}
+
+fn encode_dirty_prefix_kv(
+    kv: &CanonicalKvState,
+    layer: usize,
+    rows: &[Vec<f32>],
+) -> Option<Vec<u8>> {
+    let kv_bytes = kv.encode_prefix_layers(layer)?;
+    let rows_bytes = encode_rows_matrix(rows, DIRTY_ROWS_MAGIC);
+    let kv_len = u32::try_from(kv_bytes.len()).ok()?;
+    let mut buf = Vec::with_capacity(12 + kv_bytes.len() + rows_bytes.len());
+    buf.extend_from_slice(DIRTY_KV_MAGIC);
+    buf.extend_from_slice(&kv_len.to_le_bytes());
+    buf.extend_from_slice(&kv_bytes);
+    buf.extend_from_slice(&rows_bytes);
+    Some(buf)
+}
+
+fn decode_dirty_prefix_kv(
+    bytes: &[u8],
+    expected_geometry: &[LayerContinuationGeometry],
+) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+    if bytes.len() < 12 || &bytes[..8] != DIRTY_KV_MAGIC {
+        return None;
+    }
+    let kv_len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let kv_end = 12usize.checked_add(kv_len)?;
+    let kv_slice = bytes.get(12..kv_end)?;
+    let rows_slice = bytes.get(kv_end..)?;
+    let kv = CanonicalKvState::decode_prefix_layers(kv_slice, expected_geometry)?;
+    let rows = decode_rows_matrix(rows_slice, DIRTY_ROWS_MAGIC)?;
+    Some((kv, rows))
 }

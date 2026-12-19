@@ -221,6 +221,74 @@ pub(crate) fn resolve_diff_ref(
     })
 }
 
+/// Lowest layer index where `cand` differs from untouched Base (`0..L` provably bit-identical
+/// to the bound Base container), computed directly from `cand_key` without loading `cache.base`.
+pub(crate) fn first_dirty_layer_vs_base(
+    plan: &ComponentOpPlan,
+    cand_key: Option<&PreparedCacheKey>,
+) -> Option<usize> {
+    if !plan.residual_topology.is_single_stream() {
+        return None;
+    }
+    let ckey = cand_key?;
+    if ckey.patched_tensors().is_empty() {
+        return None;
+    }
+    let diff_tensors: std::collections::BTreeSet<&str> = ckey
+        .patched_tensors()
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    lowest_layer_touching(plan, &diff_tensors).filter(|&l| l > 0)
+}
+
+/// Best frozen-prefix dirty layer for plain (`LOGIT DIFF` / `DLA`) execution: compares `cand_key`
+/// against untouched Base AND (if mounted) the active `ref_overlay`, returning the deeper match so
+/// Stage-1/2/3/L23 checkpoints automatically resume from the highest bit-identical layer boundary.
+pub(crate) fn best_plain_dirty_layer(
+    plan: &ComponentOpPlan,
+    prepared_cache: &PreparedCache,
+    cand_key: Option<&PreparedCacheKey>,
+) -> Option<usize> {
+    let base_dirty = first_dirty_layer_vs_base(plan, cand_key);
+    let ref_dirty = prepared_cache.ref_overlay().and_then(|slot| {
+        if !plan.residual_topology.is_single_stream() {
+            return None;
+        }
+        let ckey = cand_key?;
+        let ref_map: BTreeMap<&str, &str> = slot
+            .key
+            .patched_tensors()
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        let cand_map: BTreeMap<&str, &str> = ckey
+            .patched_tensors()
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        let mut diff_tensors: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for (&name, &sha) in &cand_map {
+            if ref_map.get(name).copied() != Some(sha) {
+                diff_tensors.insert(name);
+            }
+        }
+        for (&name, &sha) in &ref_map {
+            if cand_map.get(name).copied() != Some(sha) {
+                diff_tensors.insert(name);
+            }
+        }
+        if diff_tensors.is_empty() {
+            return Some(plan.layers.len()).filter(|&l| l > 0);
+        }
+        lowest_layer_touching(plan, &diff_tensors).filter(|&l| l > 0)
+    });
+    match (base_dirty, ref_dirty) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Lowest layer index where `cand` differs from `ref_state` (returning `Some(L)` with `L > 0`
 /// only when layers `0..L` are provably bit-identical between `Ref` and `Cand`).
 pub(crate) fn first_dirty_layer_between(

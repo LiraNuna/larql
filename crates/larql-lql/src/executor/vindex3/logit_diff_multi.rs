@@ -2,6 +2,7 @@
 //! scoring many `(for, vs)` pairs across many sequence positions in ONE single prefill pass.
 
 use larql_inference::vindex3::PlaneEvent;
+use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
@@ -15,7 +16,7 @@ use super::logit_diff::{
     evaluate_contrastive_pair, forward_final_hidden, forward_final_hidden_capturing,
     forward_final_hidden_resumed, plan_contrastive_targets, ContrastivePlan,
 };
-use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
+use super::ref_overlay::{best_plain_dirty_layer, first_dirty_layer_between, resolve_diff_ref};
 use super::{
     encode_raw_prompt, prepared_operands_for_session, v3_continuation, PreparedCache,
     PreparedCacheKey, SoftPromptState, V3Runtime,
@@ -46,6 +47,8 @@ pub struct MultiLogitDiffReport {
     pub entries: Vec<MultiLogitDiffEntry>,
     pub executes_patched: bool,
     pub has_soft_prompt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_layer: Option<usize>,
     pub elapsed_ms: f64,
 }
 
@@ -127,57 +130,96 @@ impl Session {
             .collect::<Result<_, _>>()?;
 
         let start = std::time::Instant::now();
-        let (ops, overrides, cache_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
-        let executes_patched = overrides.is_some();
-        let has_soft_prompt = soft_prompt.is_some();
+        with_sim_bf16_residual(self.sim_bf16, || {
+            let (ops, overrides, cache_key) =
+                prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+            let soft_prompt = prepared_cache.soft_prompt();
+            let executes_patched = overrides.is_some();
+            let has_soft_prompt = soft_prompt.is_some();
 
-        let state_fp =
-            super::disk_cache::state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref());
-        let hiddens = forward_hiddens_at_positions(
-            runtime,
-            &ops,
-            prepared_cache,
-            cache_key.as_ref(),
-            state_fp.as_deref(),
-            soft_prompt.as_deref(),
-            &prompt_ids,
-            &resolved_pos,
-            None,
-            None,
-        )?;
-        let source = match &overrides {
-            Some(ov) => OperandSource::overlaid(runtime.store(), ov),
-            None => runtime.operands(),
-        };
+            let state_fp =
+                super::disk_cache::state_fingerprint(cache_key.as_ref(), soft_prompt.as_deref());
+            let dirty_layer = (!has_soft_prompt && executes_patched)
+                .then(|| best_plain_dirty_layer(runtime.plan(), prepared_cache, cache_key.as_ref()))
+                .flatten();
+            let dirty_pfp = dirty_layer.and_then(|l| {
+                super::disk_cache::prefix_state_fingerprint(
+                    runtime.plan(),
+                    cache_key.as_ref(),
+                    None,
+                    l,
+                )
+            });
+            let resume_ckpt = dirty_layer.and_then(|max_l| {
+                prepared_cache.get_prefix_layer_at_most(
+                    runtime.plan(),
+                    cache_key.as_ref(),
+                    None,
+                    &prompt_ids,
+                    max_l,
+                )
+            });
+            let cap_target = if resume_ckpt.is_none() {
+                dirty_layer.zip(dirty_pfp.as_deref())
+            } else {
+                None
+            };
+            let hiddens = forward_hiddens_at_positions(
+                runtime,
+                &ops,
+                prepared_cache,
+                cache_key.as_ref(),
+                state_fp.as_deref(),
+                soft_prompt.as_deref(),
+                &prompt_ids,
+                &resolved_pos,
+                cap_target,
+                resume_ckpt.as_ref().map(|(rl, c)| (*rl, c.rows.as_slice())),
+            )?;
+            let resume_layer = if !hiddens.1 {
+                resume_ckpt.map(|(rl, _)| rl)
+            } else {
+                None
+            };
+            let source = match &overrides {
+                Some(ov) => OperandSource::overlaid(runtime.store(), ov),
+                None => runtime.operands(),
+            };
 
-        let mut entries = Vec::with_capacity(resolved_pos.len() * plans.len());
-        for (&pos, hidden) in resolved_pos.iter().zip(&hiddens.0) {
-            for (pair_index, plan) in plans.iter().enumerate() {
-                let ev =
-                    evaluate_contrastive_pair(runtime, tokenizer, &ops, &source, hidden, plan)?;
-                entries.push(MultiLogitDiffEntry {
-                    position: pos,
-                    pair_index,
-                    target_a: ev.label_a,
-                    token_id_a: ev.id_a,
-                    logit_a: ev.logit_a,
-                    target_b: ev.label_b,
-                    token_id_b: ev.id_b,
-                    logit_b: ev.logit_b,
-                    logit_diff: ev.logit_a - ev.logit_b,
-                });
+            let mut entries = Vec::with_capacity(resolved_pos.len() * plans.len());
+            for (&pos, hidden) in resolved_pos.iter().zip(&hiddens.0) {
+                for (pair_index, plan) in plans.iter().enumerate() {
+                    let ev = evaluate_contrastive_pair(
+                        runtime,
+                        tokenizer,
+                        &ops,
+                        &source,
+                        hidden,
+                        plan,
+                    )?;
+                    entries.push(MultiLogitDiffEntry {
+                        position: pos,
+                        pair_index,
+                        target_a: ev.label_a,
+                        token_id_a: ev.id_a,
+                        logit_a: ev.logit_a,
+                        target_b: ev.label_b,
+                        token_id_b: ev.id_b,
+                        logit_b: ev.logit_b,
+                        logit_diff: ev.logit_a - ev.logit_b,
+                    });
+                }
             }
-        }
 
-        Ok(MultiLogitDiffReport {
-            prompt_ids,
-            positions: resolved_pos,
-            entries,
-            executes_patched,
-            has_soft_prompt,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            Ok(MultiLogitDiffReport {
+                prompt_ids,
+                positions: resolved_pos,
+                entries,
+                executes_patched,
+                has_soft_prompt,
+                resume_layer,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            })
         })
     }
 
@@ -215,6 +257,7 @@ impl Session {
             .collect::<Result<_, _>>()?;
 
         let start = std::time::Instant::now();
+        with_sim_bf16_residual(self.sim_bf16, || {
         let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
         let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
@@ -365,6 +408,7 @@ impl Session {
             ref_source: ref_state.ref_source,
             resume_layer,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
         })
     }
 }

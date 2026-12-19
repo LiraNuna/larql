@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::BatchTapRequest;
 use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
@@ -15,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::dla_math::{
     dot_diff_f64, dot_f64, format_dla_report, linearize_norm, load_two_rows, mixer_label,
-    resolve_dla_layers, resolve_dla_target, run_dla_traversal, DlaCheckpointOpts,
+    plan_plain_dla_checkpoint_opts, resolve_dla_layers, resolve_dla_target, run_dla_traversal,
+    DlaCheckpointOpts,
 };
 use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::ast::{CaptureLayers, DlaTarget};
@@ -92,6 +94,8 @@ pub struct DlaReport {
     pub top_channels: Vec<DlaChannelRow>,
     pub short_conv_layers_attributed: usize,
     pub executes_patched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_layer: Option<usize>,
     pub elapsed_ms: f64,
 }
 
@@ -114,29 +118,47 @@ impl Session {
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
             self.v3_text_program("DLA")?;
         let start = std::time::Instant::now();
-        let (ops, overrides, cache_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
-        compute_dla_on(
-            runtime,
-            tokenizer,
-            bos_token,
-            prepared_cache,
-            &ops,
-            overrides.as_ref(),
-            cache_key,
-            soft_prompt.as_deref(),
-            prompt,
-            &target_a,
-            &target_b,
-            layers,
-            top_columns,
-            top_heads,
-            top_channels,
-            true,
-            &DlaCheckpointOpts::default(),
-            start,
-        )
+        with_sim_bf16_residual(self.sim_bf16, || {
+            let (ops, overrides, cache_key) =
+                prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+            let soft_prompt = prepared_cache.soft_prompt();
+            let ckpt_opts = if soft_prompt.is_none() && overrides.is_some() {
+                plan_plain_dla_checkpoint_opts(
+                    runtime.plan(),
+                    tokenizer,
+                    bos_token,
+                    prepared_cache,
+                    cache_key.as_ref(),
+                    prompt,
+                    layers,
+                    top_columns,
+                    top_heads,
+                    top_channels,
+                )?
+            } else {
+                DlaCheckpointOpts::default()
+            };
+            compute_dla_on(
+                runtime,
+                tokenizer,
+                bos_token,
+                prepared_cache,
+                &ops,
+                overrides.as_ref(),
+                cache_key,
+                soft_prompt.as_deref(),
+                prompt,
+                &target_a,
+                &target_b,
+                layers,
+                top_columns,
+                top_heads,
+                top_channels,
+                true,
+                &ckpt_opts,
+                start,
+            )
+        })
     }
 }
 
@@ -691,6 +713,7 @@ pub(super) fn compute_dla_on(
         top_channels: channels,
         short_conv_layers_attributed: short_conv_layers.len(),
         executes_patched,
+        resume_layer,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }

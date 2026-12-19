@@ -18,7 +18,7 @@ use larql_vindex::format::vindex3::opplan::exec::{
     BatchTapRequest, Plane, ResumePoint,
 };
 
-use super::{PrefixCacheKey, SoftPromptState, V3Runtime};
+use super::{PrefixCacheKey, PreparedCache, SoftPromptState, V3Runtime};
 use crate::error::LqlError;
 
 /// Minimum shared prefix length (in tokens) before splitting a prefill to snapshot the prefix.
@@ -467,27 +467,89 @@ pub(crate) fn prefill_for_generate_cached(
     Ok((kv, logits))
 }
 
+impl PreparedCache {
+    /// Look up a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot from
+    /// RAM first, falling back to `--base-cache` / `--ref-cache` on disk and warming RAM on hit.
+    pub(crate) fn get_dirty_prefix_kv(
+        &self,
+        plan: &larql_vindex::format::vindex3::opplan::ComponentOpPlan,
+        prefix_fp: &str,
+        layer: usize,
+        sim_bf16: bool,
+        tokens: &[u32],
+    ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+        if let Some(hit) = self
+            .prefix()
+            .get_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens)
+        {
+            return Some(hit);
+        }
+        let geom = plan_continuation_geometry(plan).ok()?;
+        let (kv, rows) = self.disk_cache().lock().ok().and_then(|g| {
+            g.as_ref()?.get_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens, &geom)
+        })?;
+        if rows.len() != tokens.len() {
+            return None;
+        }
+        self.prefix().put_dirty_prefix_kv(
+            prefix_fp,
+            layer,
+            sim_bf16,
+            tokens.to_vec(),
+            kv.clone(),
+            rows.clone(),
+        );
+        Some((kv, rows))
+    }
+
+    /// Persist a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot into
+    /// both session RAM and persistent `--base-cache` / `--ref-cache` on disk.
+    pub(crate) fn put_dirty_prefix_kv(
+        &self,
+        prefix_fp: &str,
+        layer: usize,
+        sim_bf16: bool,
+        tokens: Vec<u32>,
+        kv: CanonicalKvState,
+        layer_input_rows: Vec<Vec<f32>>,
+    ) {
+        if let Ok(guard) = self.disk_cache().lock() {
+            if let Some(dc) = guard.as_ref() {
+                dc.put_dirty_prefix_kv(prefix_fp, layer, sim_bf16, &tokens, &kv, &layer_input_rows);
+            }
+        }
+        self.prefix()
+            .put_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens, kv, layer_input_rows);
+    }
+}
+
 /// Prefill `prompt_ids` into a `CanonicalKvState` while sharing frozen `0..dirty_layer`
-/// continuation state + residual inputs across checkpoints with identical `prefix_fp`.
+/// continuation state + residual inputs across checkpoints with identical `prefix_fp`
+/// (backed by both RAM and persistent `--base-cache` / `--ref-cache` on disk).
 ///
 /// - **Cache hit:** clones the cached `0..dirty_layer` `CanonicalKvState`, calls
 ///   `kv.reset_layers_from(dirty_layer)`, and executes ONLY `dirty_layer..num_layers` via
 ///   [`prefill_prepared_observed_resumed`], returning `(kv, logits, true)`.
 /// - **Cache miss:** runs one full prefill tapping `layer_inputs[dirty_layer]`, stores
-///   `(kv, layer_input_rows)` in `cache` for subsequent checkpoints/ops, and returns
+///   `(kv, layer_input_rows)` in RAM and disk cache for subsequent checkpoints/ops, and returns
 ///   `(kv, logits, false)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prefill_with_dirty_layer_cache(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
-    cache: &PrefixStateCache,
+    prepared_cache: &PreparedCache,
     prefix_fp: &str,
     dirty_layer: usize,
     sim_bf16: bool,
     prompt_ids: &[u32],
 ) -> Result<(CanonicalKvState, Vec<f32>, bool), LqlError> {
-    if let Some((mut kv, rows)) = cache.get_dirty_prefix_kv(prefix_fp, dirty_layer, sim_bf16, prompt_ids)
-    {
+    if let Some((mut kv, rows)) = prepared_cache.get_dirty_prefix_kv(
+        runtime.plan(),
+        prefix_fp,
+        dirty_layer,
+        sim_bf16,
+        prompt_ids,
+    ) {
         kv.reset_layers_from(dirty_layer);
         let out = prefill_prepared_observed_resumed(
             runtime.plan(),
@@ -530,7 +592,7 @@ pub(crate) fn prefill_with_dirty_layer_cache(
         .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
     if let Some(rows) = taps.layer_inputs.remove(&dirty_layer) {
         if rows.len() == prompt_ids.len() {
-            cache.put_dirty_prefix_kv(
+            prepared_cache.put_dirty_prefix_kv(
                 prefix_fp,
                 dirty_layer,
                 sim_bf16,

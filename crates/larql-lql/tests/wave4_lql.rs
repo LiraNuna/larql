@@ -461,10 +461,9 @@ fn first_dirty_layer_prefill_kv_sharing_bit_exact_in_rollout_and_opener_tree() {
     assert_eq!(ro_resumed.prefill_resumed_count, 4);
     assert_eq!(tree_resumed.prefill_resumed_count, 2);
 
-    // Session 2 (fresh process with warm `--ref-cache`!): Ref is loaded from disk (so RAM
-    // `dirty_prefix_kv` starts empty), forcing Cand A to run FULL unresumed prefill
-    // (`prefill_resumed_count == 0`) — verify 100% BIT-EXACT parity with Session 1!
-    let (ro_full, tree_full) = {
+    // Session 2 (fresh process with warm `--ref-cache`!): both Ref and `dirty_prefix_kv` are
+    // loaded directly from disk (`prefill_resumed_count == 4` / `2` even on a fresh process!).
+    let (ro_disk_resumed, tree_disk_resumed) = {
         let mut s2 = open_session(&fx.container, Some(cache_dir));
         s2.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
         s2.apply_external_overlay(&OverlayKind::Safetensors {
@@ -483,6 +482,44 @@ fn first_dirty_layer_prefill_kv_sharing_bit_exact_in_rollout_and_opener_tree() {
             .unwrap();
         let tr = s2
             .diff_opener_tree(&DiffOpenerTreeOptions {
+                prompts: prompts.clone(),
+                depth: 2,
+                branch: 3,
+                workers: 2,
+                flag_prob: 0.01,
+                flag_delta: 0.005,
+                bad_patterns: vec![],
+                sim_bf16: None,
+            })
+            .unwrap();
+        (ro, tr)
+    };
+    assert_eq!(ro_disk_resumed.ref_cached_count, 4);
+    assert_eq!(ro_disk_resumed.prefill_resumed_count, 4);
+    assert_eq!(tree_disk_resumed.ref_cached_count, 2);
+    assert_eq!(tree_disk_resumed.prefill_resumed_count, 2);
+
+    // Session 3 (cold uncached process): verify 100% BIT-EXACT parity across RAM-resumed,
+    // disk-resumed, and fresh unresumed runs!
+    let (ro_full, tree_full) = {
+        let mut s3 = open_session(&fx.container, None);
+        s3.set_ref_overlay(fx.ref_ckpt.to_str().unwrap()).unwrap();
+        s3.apply_external_overlay(&OverlayKind::Safetensors {
+            path: fx.l3_cand_a.to_str().unwrap().to_string(),
+        })
+        .unwrap();
+        let ro = s3
+            .diff_rollout(&DiffRolloutOptions {
+                prompts: prompts.clone(),
+                anchors,
+                max_new_tokens: 5,
+                workers: 2,
+                include_text: true,
+                ..DiffRolloutOptions::default()
+            })
+            .unwrap();
+        let tr = s3
+            .diff_opener_tree(&DiffOpenerTreeOptions {
                 prompts,
                 depth: 2,
                 branch: 3,
@@ -495,20 +532,34 @@ fn first_dirty_layer_prefill_kv_sharing_bit_exact_in_rollout_and_opener_tree() {
             .unwrap();
         (ro, tr)
     };
-    assert_eq!(ro_full.ref_cached_count, 4);
-    assert_eq!(ro_full.prefill_resumed_count, 0);
-    assert_eq!(tree_full.ref_cached_count, 2);
-    assert_eq!(tree_full.prefill_resumed_count, 0);
+    assert_eq!(ro_full.ref_cached_count, 0);
+    assert_eq!(tree_full.ref_cached_count, 0);
 
-    for (a, b) in ro_resumed.items.iter().zip(&ro_full.items) {
+    for ((a, d), b) in ro_resumed
+        .items
+        .iter()
+        .zip(&ro_disk_resumed.items)
+        .zip(&ro_full.items)
+    {
         assert_eq!(a.id, b.id);
         assert_eq!(a.cand_text, b.cand_text);
+        assert_eq!(d.cand_text, b.cand_text);
         assert_eq!(a.first_flip_pos, b.first_flip_pos);
+        assert_eq!(d.first_flip_pos, b.first_flip_pos);
         assert!((a.min_cand_margin - b.min_cand_margin).abs() < 1e-5);
+        assert!((d.min_cand_margin - b.min_cand_margin).abs() < 1e-5);
     }
     assert!((tree_resumed.mean_tv_dist - tree_full.mean_tv_dist).abs() < 1e-6);
-    for (a, b) in tree_resumed.items.iter().zip(&tree_full.items) {
+    assert!((tree_disk_resumed.mean_tv_dist - tree_full.mean_tv_dist).abs() < 1e-6);
+    for ((a, d), b) in tree_resumed
+        .items
+        .iter()
+        .zip(&tree_disk_resumed.items)
+        .zip(&tree_full.items)
+    {
         assert_eq!(a.top1_cand_path, b.top1_cand_path);
+        assert_eq!(d.top1_cand_path, b.top1_cand_path);
         assert!((a.total_variation_dist - b.total_variation_dist).abs() < 1e-6);
+        assert!((d.total_variation_dist - b.total_variation_dist).abs() < 1e-6);
     }
 }
