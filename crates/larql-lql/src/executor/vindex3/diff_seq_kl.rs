@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::diff_seq_kl_math::{
     build_buckets, compute_pos_divergence, decode_competing, resolve_bound, MarginErosionEntry,
-    RawPosStats, DEFAULT_BORDERLINE_MARGIN,
+    RawPosStats, DEFAULT_BF16_ULP_THRESHOLD, DEFAULT_BORDERLINE_MARGIN,
 };
 pub use super::diff_seq_kl_math::{CompetingToken, SeqKlBucket, TopTokenDiff};
 use super::{encode_raw_prompt, prefix_cache, v3_continuation, PreparedCacheKey, V3Runtime};
@@ -87,6 +87,12 @@ pub struct DiffSeqKlReport {
     pub exact_top1_flip_count: usize,
     /// Count of flips occurring on borderline positions (`ref_margin < 0.3` logits).
     pub borderline_flip_count: usize,
+    /// Maximum `max_v |z_cand[v] - z_ref[v]|` across all scored positions.
+    pub max_abs_logit_diff: f32,
+    /// 99th-percentile of per-position `max_v |z_cand[v] - z_ref[v]|` across scored positions.
+    pub p99_abs_logit_diff: f32,
+    /// Count of scored positions with `max_abs_logit_diff > 0.03125` (1 bf16 ULP at `|z| ~ 4`).
+    pub bf16_ulp_exceed_count: usize,
     /// Worst drop in Reference's `top1 - top2` logit margin (`max(ref_margin - cand_margin)`).
     pub max_margin_erosion: f32,
     /// Minimum Candidate signed margin `cand[ref_top1] - max_{j != ref_top1} cand[j]`.
@@ -384,7 +390,10 @@ pub(super) fn diff_seq_kl_with_resolved(
     let mut borderline_flip_count = 0usize;
     let mut max_margin_erosion = f32::NEG_INFINITY;
     let mut min_cand_margin = f32::INFINITY;
+    let mut max_abs_logit_diff = 0.0f32;
+    let mut bf16_ulp_exceed_count = 0usize;
     let mut kls: Vec<f64> = Vec::with_capacity(positions_scored);
+    let mut abs_diffs: Vec<f32> = Vec::with_capacity(positions_scored);
     let mut erosion_rows: Vec<MarginErosionEntry> = Vec::with_capacity(positions_scored);
 
     let all_positions: Vec<SeqKlPosition> = raw_stats
@@ -395,6 +404,13 @@ pub(super) fn diff_seq_kl_with_resolved(
             if st.kl > max_kl {
                 max_kl = st.kl;
             }
+            if st.max_abs_logit_diff > max_abs_logit_diff {
+                max_abs_logit_diff = st.max_abs_logit_diff;
+            }
+            if st.max_abs_logit_diff > DEFAULT_BF16_ULP_THRESHOLD {
+                bf16_ulp_exceed_count += 1;
+            }
+            abs_diffs.push(st.max_abs_logit_diff);
             let flipped = st.ref_top1_id != st.cand_top1_id;
             if flipped {
                 flip_count += 1;
@@ -458,6 +474,9 @@ pub(super) fn diff_seq_kl_with_resolved(
     kls.sort_by(|a, b| a.total_cmp(b));
     let p90_idx = ((positions_scored.saturating_sub(1)) as f64 * 0.90).round() as usize;
     let p90_kl = kls[p90_idx.min(kls.len() - 1)];
+    abs_diffs.sort_by(|a, b| a.total_cmp(b));
+    let p99_idx = ((positions_scored.saturating_sub(1)) as f64 * 0.99).ceil() as usize;
+    let p99_abs_logit_diff = abs_diffs[p99_idx.min(abs_diffs.len() - 1)];
     let mean_kl = kl_sum / positions_scored as f64;
     let mean_jsd = jsd_sum / positions_scored as f64;
     let top1_agreement = agree as f32 / positions_scored as f32;
@@ -549,6 +568,9 @@ pub(super) fn diff_seq_kl_with_resolved(
         top1_agreement,
         exact_top1_flip_count: flip_count,
         borderline_flip_count,
+        max_abs_logit_diff,
+        p99_abs_logit_diff,
+        bf16_ulp_exceed_count,
         max_margin_erosion,
         min_cand_margin,
         buckets: bucket_rows,

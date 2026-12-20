@@ -363,5 +363,18 @@ fn diff_seq_kl_batch_propagates_sim_bf16_to_workers_and_resumes_from_disk_cache(
     );
     for entry in &batch_disk.results {
         assert_eq!(entry.report.resume_layer, Some(2));
+        assert!(entry.report.max_abs_logit_diff >= entry.report.p99_abs_logit_diff);
+        assert!(entry.report.p99_abs_logit_diff >= 0.0);
+        assert!(entry.report.bf16_ulp_exceed_count <= entry.report.positions_scored);
     }
+    assert!(batch_disk.max_abs_logit_diff >= batch_disk.p99_abs_logit_diff);
+    assert!(batch_disk.max_abs_logit_diff > 0.0);
+    assert_eq!(
+        batch_disk.total_bf16_ulp_exceed,
+        batch_disk
+            .results
+            .iter()
+            .map(|e| e.report.bf16_ulp_exceed_count)
+            .sum::<usize>()
+    );
 }

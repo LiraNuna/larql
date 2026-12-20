@@ -50,6 +50,10 @@ pub struct TopTokenDiff {
 /// (butterfly-chaos sensitive to `bf16` ULP nudges).
 pub(crate) const DEFAULT_BORDERLINE_MARGIN: f32 = 0.3;
 
+/// Default `bf16` logit-delta ULP threshold (`1 / 32 = 0.03125`, 1 `bf16` ULP at `|z| ~ 4.0`)
+/// above which per-position logit drift flags `<think>`-body butterfly-divergence risk.
+pub(crate) const DEFAULT_BF16_ULP_THRESHOLD: f32 = 0.03125;
+
 /// Per-position margin-erosion record highlighting where Candidate shrank Reference's greedy
 /// `top1 - top2` margin (e.g. Go function headers, JS closing `}`, or `</think>` closures).
 #[derive(Debug, Clone, Serialize)]

@@ -68,6 +68,9 @@ pub struct DiffSeqKlBatchReport {
     pub top1_agreement: f32,
     pub total_top1_flips: usize,
     pub total_borderline_flips: usize,
+    pub max_abs_logit_diff: f32,
+    pub p99_abs_logit_diff: f32,
+    pub total_bf16_ulp_exceed: usize,
     pub max_margin_erosion: f32,
     pub ref_ram_hits: usize,
     pub ref_disk_hits: usize,
@@ -256,6 +259,9 @@ impl Session {
         let mut max_kl = 0.0f64;
         let mut total_flips = 0usize;
         let mut total_bflips = 0usize;
+        let mut max_abs_ld = 0.0f32;
+        let mut max_p99_ld = 0.0f32;
+        let mut total_ulp_exceed = 0usize;
         let mut max_eros = f32::NEG_INFINITY;
         let mut ram_hits = 0usize;
         let mut disk_hits = 0usize;
@@ -269,6 +275,13 @@ impl Session {
             }
             total_flips += rep.exact_top1_flip_count;
             total_bflips += rep.borderline_flip_count;
+            if rep.max_abs_logit_diff > max_abs_ld {
+                max_abs_ld = rep.max_abs_logit_diff;
+            }
+            if rep.p99_abs_logit_diff > max_p99_ld {
+                max_p99_ld = rep.p99_abs_logit_diff;
+            }
+            total_ulp_exceed += rep.bf16_ulp_exceed_count;
             if rep.max_margin_erosion > max_eros {
                 max_eros = rep.max_margin_erosion;
             }
@@ -306,6 +319,9 @@ impl Session {
             top1_agreement,
             total_top1_flips: total_flips,
             total_borderline_flips: total_bflips,
+            max_abs_logit_diff: max_abs_ld,
+            p99_abs_logit_diff: max_p99_ld,
+            total_bf16_ulp_exceed: total_ulp_exceed,
             max_margin_erosion: max_eros,
             ref_ram_hits: ram_hits,
             ref_disk_hits: disk_hits,
