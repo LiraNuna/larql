@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use larql_vindex::format::vindex3::knowledge::{
-    analyze_overlay_interference, graft_external_overlays, load_safetensors_overlay,
-    project_orthogonal_overlays, slerp_external_overlays, ExternalOverlaySummary,
-    ExternalWeightOverlay, OrthogonalGranularity, OverlayInterferenceReport, SlerpSpec,
+    analyze_overlay_interference, detect_modified_ffn_slots, graft_external_overlays,
+    load_safetensors_overlay, mount_ffn_slots_on_overlay, project_orthogonal_overlays,
+    slerp_external_overlays, ExternalOverlaySummary, ExternalWeightOverlay, FfnSlotPatch,
+    OrthogonalGranularity, OverlayInterferenceReport, SlerpSpec,
 };
 
 use super::overlay_ops::{resolve_target_edits, OverlayTargetSpec};
@@ -186,5 +187,167 @@ impl Session {
         overlay.set_external_overlay(merged);
         prepared_cache.clear_patched();
         Ok(summary)
+    }
+
+    /// Mount sparse dense-FFN slot patches (`[(slot, w1_row, w3_row, w2_col, scale, zero)]`) on
+    /// `layer` (default: final layer) directly in RAM on top of `anchor` (`"active"`, `"resume"`,
+    /// `"ref"`, `"base"`, or a banked checkpoint path) with zero disk writes.
+    pub fn mount_ffn_slots(
+        &mut self,
+        anchor: Option<&str>,
+        layer: Option<usize>,
+        slots: &[FfnSlotPatch],
+        pin_ballast: bool,
+        ballast_abs: f64,
+        ballast_rel: Option<f64>,
+    ) -> Result<ExternalOverlaySummary, LqlError> {
+        let Backend::Vindex3 {
+            path,
+            runtime,
+            overlay,
+            prepared_cache,
+            ..
+        } = &mut self.backend
+        else {
+            return Err(LqlError::Execution(
+                "mount_ffn_slots requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let target_layer = layer.unwrap_or_else(|| runtime.plan().layers.len().saturating_sub(1));
+        let anchor_arc: Option<Arc<ExternalWeightOverlay>> = match anchor {
+            None | Some("active") => overlay.external_overlay().cloned().map(Arc::new),
+            Some("base") => None,
+            Some("resume") | Some("resume_ref") => {
+                let slot = prepared_cache.resume_overlay().ok_or_else(|| {
+                    LqlError::Execution(
+                        "mount_ffn_slots anchor=`resume_ref` requires an active `set_resume_overlay`"
+                            .into(),
+                    )
+                })?;
+                Some(Arc::clone(&slot.overlay))
+            }
+            Some("ref") => {
+                let slot = prepared_cache.ref_overlay().ok_or_else(|| {
+                    LqlError::Execution(
+                        "mount_ffn_slots anchor=`ref` requires an active `set_ref_overlay`".into(),
+                    )
+                })?;
+                Some(Arc::clone(&slot.overlay))
+            }
+            Some(p) => Some(load_banked_overlay(
+                path,
+                runtime.plan(),
+                prepared_cache,
+                p,
+            )?),
+        };
+        let mounted = mount_ffn_slots_on_overlay(
+            path,
+            runtime.plan(),
+            anchor_arc.as_deref(),
+            target_layer,
+            slots,
+            pin_ballast,
+            ballast_abs,
+            ballast_rel,
+        )
+        .map_err(|e| LqlError::exec("mount_ffn_slots failed", e))?;
+        let summary = mounted.summary();
+        overlay.set_external_overlay(mounted);
+        prepared_cache.clear_patched();
+        Ok(summary)
+    }
+
+    /// Detect every dense-FFN slot in `layer` (default: final layer) modified between the active
+    /// overlay and `anchor` (default: `resume_overlay` -> `ref_overlay` -> canonical Base), and
+    /// mount a `zero(RAW)` overlay with ONLY those slots zeroed (ballast rows pinned to Base)
+    /// in RAM for exact `zero(RAW)` vs `add(neuron)` causal decomposition.
+    pub fn zero_modified_ffn_slots(
+        &mut self,
+        anchor: Option<&str>,
+        layer: Option<usize>,
+        pin_ballast: bool,
+    ) -> Result<(Vec<usize>, ExternalOverlaySummary), LqlError> {
+        let Backend::Vindex3 {
+            path,
+            runtime,
+            overlay,
+            prepared_cache,
+            ..
+        } = &mut self.backend
+        else {
+            return Err(LqlError::Execution(
+                "zero_modified_ffn_slots requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let target_layer = layer.unwrap_or_else(|| runtime.plan().layers.len().saturating_sub(1));
+        let cand_ov = overlay.external_overlay().cloned().ok_or_else(|| {
+            LqlError::Execution(
+                "zero_modified_ffn_slots requires an active external weight overlay".into(),
+            )
+        })?;
+        let anchor_arc: Option<Arc<ExternalWeightOverlay>> = match anchor {
+            None => prepared_cache
+                .resume_overlay()
+                .map(|s| Arc::clone(&s.overlay))
+                .or_else(|| prepared_cache.ref_overlay().map(|s| Arc::clone(&s.overlay))),
+            Some("base") => None,
+            Some("resume") | Some("resume_ref") => {
+                let s = prepared_cache.resume_overlay().ok_or_else(|| {
+                    LqlError::Execution(
+                        "zero_modified_ffn_slots anchor=`resume_ref` requires `set_resume_overlay`"
+                            .into(),
+                    )
+                })?;
+                Some(Arc::clone(&s.overlay))
+            }
+            Some("ref") => {
+                let s = prepared_cache.ref_overlay().ok_or_else(|| {
+                    LqlError::Execution(
+                        "zero_modified_ffn_slots anchor=`ref` requires `set_ref_overlay`".into(),
+                    )
+                })?;
+                Some(Arc::clone(&s.overlay))
+            }
+            Some(p) => Some(load_banked_overlay(
+                path,
+                runtime.plan(),
+                prepared_cache,
+                p,
+            )?),
+        };
+        let modified = detect_modified_ffn_slots(
+            path,
+            runtime.plan(),
+            anchor_arc.as_deref(),
+            &cand_ov,
+            target_layer,
+        )
+        .map_err(|e| LqlError::exec("detect_modified_ffn_slots failed", e))?;
+        if modified.is_empty() {
+            return Err(LqlError::Execution(format!(
+                "zero_modified_ffn_slots: active overlay has zero modified FFN slots on layer {target_layer} vs anchor"
+            )));
+        }
+        let patches: Vec<FfnSlotPatch> = modified
+            .iter()
+            .copied()
+            .map(FfnSlotPatch::zero_slot)
+            .collect();
+        let zeroed = mount_ffn_slots_on_overlay(
+            path,
+            runtime.plan(),
+            anchor_arc.as_deref(),
+            target_layer,
+            &patches,
+            pin_ballast,
+            1e-3,
+            Some(0.10),
+        )
+        .map_err(|e| LqlError::exec("zero_modified_ffn_slots mount failed", e))?;
+        let summary = zeroed.summary();
+        overlay.set_external_overlay(zeroed);
+        prepared_cache.clear_patched();
+        Ok((modified, summary))
     }
 }

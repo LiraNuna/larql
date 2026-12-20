@@ -50,6 +50,7 @@ mod journal;
 pub mod live_weights;
 pub mod overlay;
 pub mod overlay_blend;
+pub mod overlay_ffn_slots;
 pub mod overlay_frozen;
 pub mod overlay_interference;
 pub mod overlay_merge;
@@ -70,6 +71,10 @@ pub use external_overlay::{
 pub use live_weights::{ExecutionBinding, LiveTensor, LiveWeightRefusal, LiveWeightView};
 pub use overlay::KnowledgeOverlay;
 pub use overlay_blend::blend_external_overlays;
+pub use overlay_ffn_slots::{
+    detect_modified_ffn_slots, load_ffn_slot_patches_from_safetensors, mount_ffn_slots_on_overlay,
+    FfnSlotPatch,
+};
 pub use overlay_frozen::{
     check_frozen_invariants, AssertFrozenReport, FrozenSpec, FrozenViolation,
 };

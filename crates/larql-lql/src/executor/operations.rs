@@ -42,9 +42,10 @@ pub use crate::ast::{
 };
 pub use larql_vindex::format::vindex3::export_delta::{ApplyDeltaReport, SparseDeltaExportReport};
 pub use larql_vindex::format::vindex3::knowledge::{
-    AssertFrozenReport, AttentionLayerDeltaNorms, FrozenSpec, FrozenViolation, HeadInterference,
-    OrthogonalGranularity, OverlayInterferenceReport, OverlayMutationResult, SlerpComponentFilter,
-    SlerpMode, SlerpRule, SlerpSpec, TensorInterference,
+    load_ffn_slot_patches_from_safetensors, AssertFrozenReport, AttentionLayerDeltaNorms,
+    FfnSlotPatch, FrozenSpec, FrozenViolation, HeadInterference, OrthogonalGranularity,
+    OverlayInterferenceReport, OverlayMutationResult, SlerpComponentFilter, SlerpMode, SlerpRule,
+    SlerpSpec, TensorInterference,
 };
 pub use larql_vindex::format::vindex3::stored_tensor::{BareName, TensorListing};
 pub use larql_vindex::format::vindex3::weight_patch::structured::OperandBits;

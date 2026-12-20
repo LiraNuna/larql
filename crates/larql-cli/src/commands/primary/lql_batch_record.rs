@@ -341,6 +341,14 @@ pub(super) struct ProbeRecord {
     pub(super) freeze_kv_groups: Option<Vec<(usize, usize)>>,
     #[serde(default)]
     pub(super) slerp_spec: Option<Value>,
+    #[serde(default)]
+    pub(super) anchor: Option<String>,
+    #[serde(default, alias = "patches")]
+    pub(super) slot_patches: Option<Value>,
+    #[serde(default)]
+    pub(super) patch_file: Option<String>,
+    #[serde(default)]
+    pub(super) pin_ballast: Option<bool>,
 }
 
 pub(super) fn parse_attn_probe_spec(
