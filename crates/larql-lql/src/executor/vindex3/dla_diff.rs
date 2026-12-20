@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::dla::compute_dla_on;
 use super::dla_math::{dot_f64, resolve_dla_layers, resolve_dla_target, DlaCheckpointOpts};
-use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref, DiffRefState};
 use super::{
     encode_raw_prompt, prepared_operands_for_session, BaseDlaCacheKey, DlaResumeCheckpoint,
 };
@@ -190,9 +190,90 @@ impl super::V3ReadOnlyView<'_> {
         )
     }
 
+    /// Compare Candidate DLA directly against the mounted lightweight `set_resume_overlay`
+    /// ancestor (`Cand - ResumeRef`) with exact `weight_term` / `act_term` decomposition.
+    /// When `layers` is `None`, automatically attributes only the unlocked layers
+    /// `first_dirty_layer(Cand, ResumeRef)..num_layers` so both sides resume at the dirty boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_dla_against_resume_ref(
+        &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        layers: Option<&CaptureLayers>,
+        top_columns: Option<u32>,
+        top_heads: Option<u32>,
+        top_channels: Option<u32>,
+    ) -> Result<DlaDiffReport, LqlError> {
+        let slot = self.prepared_cache.resume_overlay().ok_or_else(|| {
+            LqlError::Execution(
+                "diff_dla_against_resume_ref requires an active `set_resume_overlay` parent".into(),
+            )
+        })?;
+        let ref_state = slot.to_diff_ref_state(self.runtime, self.prepared_cache)?;
+        let auto_layers: Option<CaptureLayers> = if layers.is_none() {
+            let (cand_ops, cand_overrides, cand_key) =
+                prepared_operands_for_session(self.runtime, self.overlay, self.prepared_cache)?;
+            let n_layers = self.runtime.plan().layers.len();
+            let dl = first_dirty_layer_between(
+                self.runtime,
+                &cand_ops,
+                cand_overrides.as_ref(),
+                cand_key.as_ref(),
+                &ref_state,
+            );
+            match dl {
+                Some(l) if l < n_layers => Some(CaptureLayers::Many((l..n_layers).collect())),
+                _ if n_layers > 0 => Some(CaptureLayers::One(n_layers - 1)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let eff_layers = layers.or(auto_layers.as_ref());
+        self.diff_dla_against_ref_state(
+            ref_state,
+            prompt,
+            target_a,
+            target_b,
+            eff_layers,
+            top_columns,
+            top_heads,
+            top_channels,
+            None,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn diff_dla_with_cand_resume(
         &self,
+        prompt: &str,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        layers: Option<&CaptureLayers>,
+        top_columns: Option<u32>,
+        top_heads: Option<u32>,
+        top_channels: Option<u32>,
+        cand_resume_override: Option<(usize, DlaResumeCheckpoint)>,
+    ) -> Result<DlaDiffReport, LqlError> {
+        let ref_state = resolve_diff_ref(self.runtime, self.prepared_cache)?;
+        self.diff_dla_against_ref_state(
+            ref_state,
+            prompt,
+            target_a,
+            target_b,
+            layers,
+            top_columns,
+            top_heads,
+            top_channels,
+            cand_resume_override,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diff_dla_against_ref_state(
+        &self,
+        ref_state: DiffRefState,
         prompt: &str,
         target_a: impl Into<DlaTarget>,
         target_b: impl Into<DlaTarget>,
@@ -233,8 +314,7 @@ impl super::V3ReadOnlyView<'_> {
                 want_channels: top_channels.unwrap_or(0) > 0,
             };
 
-            // Resolve Reference (mounted Ref overlay if set, else untouched Base), then Candidate.
-            let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+            // Resolve Candidate against the supplied `ref_state` (Base, Ref overlay, or Resume parent).
             let (cand_ops, cand_overrides, cand_key) =
                 prepared_operands_for_session(runtime, overlay, prepared_cache)?;
             let soft_prompt = prepared_cache.soft_prompt();

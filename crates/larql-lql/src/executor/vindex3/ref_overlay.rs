@@ -93,6 +93,25 @@ impl ResumeParentSlot {
         let _ = self.operands.set(Arc::clone(&ops));
         Ok(ops)
     }
+
+    pub(crate) fn to_diff_ref_state(
+        &self,
+        runtime: &V3Runtime,
+        prepared_cache: &PreparedCache,
+    ) -> Result<DiffRefState, LqlError> {
+        let ops = self.ensure_operands(runtime, prepared_cache)?;
+        let overrides = self
+            .overlay
+            .clone_overrides()
+            .map_err(|e| LqlError::exec("resume_overlay clone overrides failed", e))?;
+        Ok(DiffRefState {
+            ops,
+            overrides: Some(overrides),
+            key: self.key.clone(),
+            state_fp: self.state_fp.clone(),
+            ref_source: Some(self.source.clone()),
+        })
+    }
 }
 
 /// Resolved reference side for a `diff_*` call (either the mounted `Ref` overlay or untouched Base).

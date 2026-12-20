@@ -4,12 +4,14 @@
 
 use std::path::Path;
 
+use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
     load_ffn_slot_patches_from_safetensors, FfnSlotPatch, SlerpMode, SlerpRule, SlerpSpec,
 };
 use larql_lql::Session;
 use serde_json::{json, Value};
 
+use super::lql_batch_parse::{parse_layers, parse_target};
 use super::lql_batch_record::{parse_frozen_spec, ProbeRecord};
 
 pub(super) fn exec_overlay_op(
@@ -18,14 +20,79 @@ pub(super) fn exec_overlay_op(
     rec: &ProbeRecord,
 ) -> Option<Result<Value, String>> {
     match op {
+        "overlay_safetensors" => Some(exec_overlay_safetensors(session, rec)),
+        "overlay_lora" => Some(exec_overlay_lora(session, rec)),
+        "assert_frozen" => Some(exec_assert_frozen(session, rec)),
         "warm_resume_ref" | "warm_resume_layer" => Some(exec_warm_resume_layer(session, rec)),
         "slerp_overlays" => Some(exec_slerp_overlays(session, rec)),
         "mount_ffn_slots" | "mount_l23_slots" => Some(exec_mount_ffn_slots(session, rec)),
         "zero_modified_ffn_slots" | "zero_modified_l23_slots" => {
             Some(exec_zero_modified_ffn_slots(session, rec))
         }
+        "diff_resume_dla" => Some(exec_diff_resume_dla(session, rec)),
         _ => None,
     }
+}
+
+fn exec_overlay_safetensors(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let path = rec
+        .path
+        .as_deref()
+        .ok_or_else(|| "overlay_safetensors requires `path`".to_string())?;
+    let summary = session
+        .apply_external_overlay(&OverlayKind::Safetensors {
+            path: path.to_string(),
+        })
+        .map_err(|e| e.to_string())?;
+    let val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+    attach_optional_frozen(session, rec, val)
+}
+
+fn exec_overlay_lora(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let path = rec
+        .path
+        .as_deref()
+        .ok_or_else(|| "overlay_lora requires `path`".to_string())?;
+    let summary = session
+        .apply_external_overlay(&OverlayKind::Lora {
+            path: path.to_string(),
+            scale: rec.scale,
+        })
+        .map_err(|e| e.to_string())?;
+    let val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+    attach_optional_frozen(session, rec, val)
+}
+
+fn exec_assert_frozen(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let raw_af = rec
+        .assert_frozen
+        .as_ref()
+        .ok_or_else(|| "`assert_frozen` requires `assert_frozen` spec object".to_string())?;
+    let spec = parse_frozen_spec(raw_af)?;
+    let rep = session.assert_frozen(&spec).map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn exec_diff_resume_dla(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let prompt = rec
+        .prompt
+        .as_deref()
+        .ok_or_else(|| "`diff_resume_dla` requires `prompt`".to_string())?;
+    let ta = parse_target(rec.for_target.as_ref(), "for")?;
+    let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+    let layers = parse_layers(rec.layers.as_ref())?;
+    let rep = session
+        .diff_dla_against_resume_ref(
+            prompt,
+            ta,
+            tb,
+            layers.as_ref(),
+            rec.top_columns,
+            rec.top_heads,
+            rec.top_channels,
+        )
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
 }
 
 fn attach_optional_frozen(

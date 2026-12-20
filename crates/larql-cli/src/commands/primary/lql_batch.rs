@@ -23,8 +23,8 @@ use super::lql_batch_parse::{
 };
 use super::lql_batch_plan::{execute_planned_items, parse_jsonl_items};
 use super::lql_batch_record::{
-    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, parse_frozen_spec,
-    parse_greedy_prompts_and_stops, ProbeRecord,
+    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, parse_greedy_prompts_and_stops,
+    parse_resume_dla_spec, ProbeRecord,
 };
 
 pub fn run_prompts_jsonl(
@@ -116,63 +116,6 @@ pub(super) fn exec_probe(
     default_projector_out: Option<&Path>,
 ) -> Result<Value, String> {
     match op {
-        "overlay_safetensors" => {
-            let path = rec
-                .path
-                .as_deref()
-                .ok_or_else(|| "overlay_safetensors requires `path`".to_string())?;
-            let summary = session
-                .apply_external_overlay(&OverlayKind::Safetensors {
-                    path: path.to_string(),
-                })
-                .map_err(|e| e.to_string())?;
-            let mut val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
-            if let Some(ref raw_af) = rec.assert_frozen {
-                let spec = parse_frozen_spec(raw_af)?;
-                let rep = session.assert_frozen(&spec).map_err(|e| e.to_string())?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("frozen_ok".to_string(), json!(rep.ok));
-                    obj.insert(
-                        "frozen_violations".to_string(),
-                        serde_json::to_value(&rep.violations).map_err(|e| e.to_string())?,
-                    );
-                }
-            }
-            Ok(val)
-        }
-        "overlay_lora" => {
-            let path = rec
-                .path
-                .as_deref()
-                .ok_or_else(|| "overlay_lora requires `path`".to_string())?;
-            let summary = session
-                .apply_external_overlay(&OverlayKind::Lora {
-                    path: path.to_string(),
-                    scale: rec.scale,
-                })
-                .map_err(|e| e.to_string())?;
-            let mut val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
-            if let Some(ref raw_af) = rec.assert_frozen {
-                let spec = parse_frozen_spec(raw_af)?;
-                let rep = session.assert_frozen(&spec).map_err(|e| e.to_string())?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("frozen_ok".to_string(), json!(rep.ok));
-                    obj.insert(
-                        "frozen_violations".to_string(),
-                        serde_json::to_value(&rep.violations).map_err(|e| e.to_string())?,
-                    );
-                }
-            }
-            Ok(val)
-        }
-        "assert_frozen" => {
-            let raw_af = rec.assert_frozen.as_ref().ok_or_else(|| {
-                "`assert_frozen` requires `assert_frozen` spec object".to_string()
-            })?;
-            let spec = parse_frozen_spec(raw_af)?;
-            let rep = session.assert_frozen(&spec).map_err(|e| e.to_string())?;
-            serde_json::to_value(&rep).map_err(|e| e.to_string())
-        }
         "overlay_clear" => {
             session
                 .apply_external_overlay(&OverlayKind::Clear)
@@ -344,20 +287,29 @@ pub(super) fn exec_probe(
                 let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
                 let cond = parse_conditional_dla(rec)?;
                 let attn_probe = parse_attn_probe_spec(rec)?;
+                let resume_dla = parse_resume_dla_spec(rec)?;
                 if op == "diff_logit_diff" {
                     let report = session
-                        .diff_logit_diff_with_options(
+                        .diff_logit_diff_with_resume_dla(
                             prompt,
                             ta,
                             tb,
                             cond.as_ref(),
                             attn_probe.as_ref(),
+                            resume_dla.as_ref(),
                         )
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(&report).map_err(|e| e.to_string())
                 } else {
                     let report = session
-                        .logit_diff_with_options(prompt, ta, tb, cond.as_ref(), attn_probe.as_ref())
+                        .logit_diff_with_resume_dla(
+                            prompt,
+                            ta,
+                            tb,
+                            cond.as_ref(),
+                            attn_probe.as_ref(),
+                            resume_dla.as_ref(),
+                        )
                         .map_err(|e| e.to_string())?;
                     serde_json::to_value(&report).map_err(|e| e.to_string())
                 }

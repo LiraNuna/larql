@@ -21,7 +21,8 @@ use super::lql_batch_parse::{
     format_progress_meta, parse_layers, parse_optional_usize_vec, parse_target,
 };
 use super::lql_batch_record::{
-    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, ProbeRecord,
+    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, parse_resume_dla_spec,
+    ProbeRecord,
 };
 
 pub(super) enum ParsedBatchItem {
@@ -48,6 +49,7 @@ fn is_reorderable_prompt_op(op_name: &str, rec: &ProbeRecord) -> bool {
                 | "diff_logit_diff"
                 | "dla"
                 | "diff_dla"
+                | "diff_resume_dla"
                 | "infer"
                 | "predict"
                 | "generate"
@@ -62,7 +64,7 @@ fn is_parallel_read_only_op(op_name: &str, rec: &ProbeRecord) -> bool {
     rec.prompt.is_some()
         && match op_name {
             "logit_diff" | "diff_logit_diff" => rec.pairs.is_none() && rec.positions.is_none(),
-            "dla" | "diff_dla" | "diff_attn" => true,
+            "dla" | "diff_dla" | "diff_resume_dla" | "diff_attn" => true,
             _ => false,
         }
 }
@@ -428,29 +430,51 @@ fn exec_read_only_probe(
             let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
             let cond = parse_conditional_dla(rec)?;
             let attn_probe = parse_attn_probe_spec(rec)?;
+            let resume_dla = parse_resume_dla_spec(rec)?;
             if op == "diff_logit_diff" {
                 let report = view
-                    .diff_logit_diff_with_options(
+                    .diff_logit_diff_with_resume_dla(
                         prompt,
                         ta,
                         tb,
                         cond.as_ref(),
                         attn_probe.as_ref(),
+                        resume_dla.as_ref(),
                     )
                     .map_err(|e| e.to_string())?;
                 serde_json::to_value(&report).map_err(|e| e.to_string())
             } else {
                 let report = view
-                    .logit_diff_with_options(prompt, ta, tb, cond.as_ref(), attn_probe.as_ref())
+                    .logit_diff_with_resume_dla(
+                        prompt,
+                        ta,
+                        tb,
+                        cond.as_ref(),
+                        attn_probe.as_ref(),
+                        resume_dla.as_ref(),
+                    )
                     .map_err(|e| e.to_string())?;
                 serde_json::to_value(&report).map_err(|e| e.to_string())
             }
         }
-        "dla" | "diff_dla" => {
+        "dla" | "diff_dla" | "diff_resume_dla" => {
             let ta = parse_target(rec.for_target.as_ref(), "for")?;
             let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
             let layers = parse_layers(rec.layers.as_ref())?;
-            if op == "diff_dla" {
+            if op == "diff_resume_dla" {
+                let report = view
+                    .diff_dla_against_resume_ref(
+                        prompt,
+                        ta,
+                        tb,
+                        layers.as_ref(),
+                        rec.top_columns,
+                        rec.top_heads,
+                        rec.top_channels,
+                    )
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(&report).map_err(|e| e.to_string())
+            } else if op == "diff_dla" {
                 let report = view
                     .diff_dla(
                         prompt,

@@ -55,6 +55,10 @@ pub struct LogitDiffReport {
     pub dla: Option<super::DlaReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attn: Option<super::DiffAttnReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_logit_diff: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_dla: Option<super::DlaDiffReport>,
     pub elapsed_ms: f64,
 }
 
@@ -94,6 +98,10 @@ pub struct DiffLogitDiffReport {
     pub dla: Option<super::DlaDiffReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attn: Option<super::DiffAttnReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_logit_diff: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_dla: Option<super::DlaDiffReport>,
     pub elapsed_ms: f64,
 }
 
@@ -346,6 +354,8 @@ impl super::V3ReadOnlyView<'_> {
                 resume_layer,
                 dla,
                 attn,
+                resume_logit_diff: None,
+                resume_dla: None,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             })
         })
@@ -698,6 +708,8 @@ impl super::V3ReadOnlyView<'_> {
                 resume_layer,
                 dla: None,
                 attn,
+                resume_logit_diff: None,
+                resume_dla: None,
                 elapsed_ms: 0.0,
             })
         })?;
