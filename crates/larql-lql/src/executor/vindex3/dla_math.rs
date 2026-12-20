@@ -95,7 +95,7 @@ pub(super) fn run_dla_traversal(
             ..
         } = ckpt
         {
-            let mut kv = kv_at_prefix.clone();
+            let mut kv = kv_at_prefix.as_ref().clone();
             let local_last = last - *prefix_len;
             let resume = ResumePoint {
                 next_layer: rl,

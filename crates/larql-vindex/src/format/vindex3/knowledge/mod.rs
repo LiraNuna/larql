@@ -56,6 +56,7 @@ pub mod overlay_interference;
 pub mod overlay_merge;
 pub mod overlay_ops;
 pub mod overlay_slerp;
+mod overlay_slerp_math;
 pub mod overlay_stats;
 mod overlay_stats_math;
 pub mod postings;

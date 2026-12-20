@@ -221,9 +221,8 @@ fn mount_ffn_slots_matches_materialized_checkpoint_pins_ballast_and_zeroes_modif
     let mut s_anc = ShardBuilder::new();
     let base_l2_w2 = lcg_values(HIDDEN * INTERMEDIATE, 313);
     let mut anc_l2_w2 = lcg_values(HIDDEN * INTERMEDIATE, 5501);
-    for c in 0..INTERMEDIATE {
-        anc_l2_w2[INTERMEDIATE + c] = base_l2_w2[INTERMEDIATE + c];
-    }
+    anc_l2_w2[INTERMEDIATE..(INTERMEDIATE + INTERMEDIATE)]
+        .copy_from_slice(&base_l2_w2[INTERMEDIATE..(INTERMEDIATE + INTERMEDIATE)]);
     push_bf16(
         &mut s_anc,
         "model.layers.2.feed_forward.w2.weight",
@@ -337,7 +336,9 @@ fn mount_ffn_slots_matches_materialized_checkpoint_pins_ballast_and_zeroes_modif
         .unwrap();
     sess.set_resume_overlay(&anchor_dir.display().to_string())
         .unwrap();
-    let w = sess.warm_resume_layer(&[prompt.clone()], Some(3)).unwrap();
+    let w = sess
+        .warm_resume_layer(std::slice::from_ref(&prompt), Some(3))
+        .unwrap();
     assert_eq!(w.warmed, 1);
 
     let summary = sess

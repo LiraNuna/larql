@@ -278,7 +278,9 @@ fn diff_resume_dla_and_drift_trigger_match_explicit_ref_diff_dla_bit_for_bit() {
         .unwrap();
     sess.set_resume_overlay(&parent_dir.display().to_string())
         .unwrap();
-    let w = sess.warm_resume_layer(&[prompt.clone()], Some(3)).unwrap();
+    let w = sess
+        .warm_resume_layer(std::slice::from_ref(&prompt), Some(3))
+        .unwrap();
     assert_eq!(w.warmed, 1);
 
     sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&child_dir))).unwrap())

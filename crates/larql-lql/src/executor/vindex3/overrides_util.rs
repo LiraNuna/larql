@@ -26,7 +26,7 @@ pub(crate) enum DlaResumeCheckpoint {
     SuffixWithKv {
         prefix_len: usize,
         suffix_rows: Vec<Vec<f32>>,
-        kv_at_prefix: larql_kv::CanonicalKvState,
+        kv_at_prefix: Box<larql_kv::CanonicalKvState>,
         emb_last: Option<Vec<f32>>,
         post_attn_last: Vec<Vec<f32>>,
         post_layer_last: Vec<Vec<f32>>,

@@ -689,7 +689,7 @@ fn build_suffix_ephemeral_ckpt(
     Some(DlaResumeCheckpoint::SuffixWithKv {
         prefix_len,
         suffix_rows: suffix_rows.to_vec(),
-        kv_at_prefix: kv,
+        kv_at_prefix: Box::new(kv),
         emb_last: emb_last.cloned(),
         post_attn_last: pa,
         post_layer_last: pl,

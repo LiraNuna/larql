@@ -78,7 +78,19 @@ pub(super) fn resolve_ref_attn_row(
         Some((cl, ckpt)) => (Some((*cl, ckpt.rows.as_slice())), Some(*cl)),
         None => (None, None),
     };
-    let want_cap = capture_layer.filter(|&(cl, _)| used_l.is_none_or(|ul| ul < cl));
+    let fallback_cap = (capture_layer.is_none() && used_l.is_none() && spec.layer > 0).then(|| {
+        let pfp = super::disk_cache::prefix_state_fingerprint(
+            plan,
+            Some(&ref_state.key),
+            None,
+            spec.layer,
+        )
+        .unwrap_or_else(|| ref_state.state_fp.clone());
+        (spec.layer, pfp)
+    });
+    let want_cap = capture_layer
+        .filter(|&(cl, _)| used_l.is_none_or(|ul| ul < cl))
+        .or_else(|| fallback_cap.as_ref().map(|(cl, fp)| (*cl, fp.as_str())));
     let (row, cap_rows) = forward_attn_weights(
         runtime,
         &ref_state.ops,
@@ -99,7 +111,7 @@ pub(super) fn resolve_ref_attn_row(
         spec.query_pos,
         row.clone(),
     );
-    Ok((row, cap_rows, used_l))
+    Ok((row, capture_layer.and(cap_rows), used_l))
 }
 
 /// Finalize a fused [`AttnSpanProbeSpec`] attached to `logit_diff` / `diff_logit_diff`:
