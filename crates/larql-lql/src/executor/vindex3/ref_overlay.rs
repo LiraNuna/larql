@@ -5,20 +5,41 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use larql_inference::vindex3::OperandOverrides;
 use larql_vindex::format::vindex3::knowledge::{
     load_safetensors_overlay, ExternalOverlaySummary, ExternalWeightOverlay,
 };
+use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, PreparedOperands};
 use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, LayerAttention};
+use serde::Serialize;
 
-use super::disk_cache::state_fingerprint;
-use super::{prepared_operands_for_base, PreparedCache, PreparedCacheKey, V3Runtime};
+use super::disk_cache::{prefix_state_fingerprint, state_fingerprint};
+use super::logit_diff_eval::{
+    forward_final_hidden_capturing_with_tap, forward_final_hidden_resumed_upgrading_with_tap,
+};
+use super::prefix_plan::plan_prefix_trie_order;
+use super::{
+    encode_raw_prompt, prepared_operands_for_base, prepared_operands_for_session, PreparedCache,
+    PreparedCacheKey, V3Runtime,
+};
 use crate::error::LqlError;
 use crate::executor::{Backend, Session};
+
+/// Summary returned by [`Session::warm_resume_layer`].
+#[derive(Debug, Clone, Serialize)]
+pub struct WarmResumeReport {
+    pub source: String,
+    pub target_layer: usize,
+    pub prompts_total: usize,
+    pub already_cached: usize,
+    pub warmed: usize,
+    pub resumed_from_layers: Vec<Option<usize>>,
+    pub elapsed_ms: f64,
+}
 
 /// Mounted reference overlay kept alongside Base so `diff_*` ops can compare `Cand` vs `Ref`.
 pub(crate) struct RefOverlaySlot {
@@ -30,13 +51,48 @@ pub(crate) struct RefOverlaySlot {
 }
 
 /// Lightweight frozen-prefix resume ancestor (`set_resume_overlay`): stores ONLY the parent
-/// checkpoint's modified tensor SHA-256 digests (zero Q8 `PreparedOperands` lowering!), allowing
-/// child checkpoints (e.g. Stage-3 Late-27 or L23 surgery) to resume at `L16` / `L23` via
-/// `--ref-cache` while still comparing against untouched `RAW_BASE` (or any mounted `Ref`).
+/// checkpoint's modified tensor SHA-256 digests + `Arc<ExternalWeightOverlay>` (already banked;
+/// zero Q8 `PreparedOperands` lowering unless explicitly requested by `warm_resume_layer` or
+/// `diff_resume_dla`!). Allows child checkpoints (e.g. Stage-3 Late-27 or L23 surgery) to resume
+/// at `L16` / `L23` via `--ref-cache` while still comparing against untouched `RAW_BASE`.
 pub(crate) struct ResumeParentSlot {
-    #[allow(dead_code)]
     pub source: String,
     pub key: PreparedCacheKey,
+    pub state_fp: String,
+    pub overlay: Arc<ExternalWeightOverlay>,
+    operands: OnceLock<Arc<PreparedOperands>>,
+}
+
+impl ResumeParentSlot {
+    /// Lazily lower `PreparedOperands` for this resume parent (reusing untouched Base tensors)
+    /// and cache them inside the slot for any subsequent `warm_resume_layer` or `diff_resume_dla`.
+    pub(crate) fn ensure_operands(
+        &self,
+        runtime: &V3Runtime,
+        prepared_cache: &PreparedCache,
+    ) -> Result<Arc<PreparedOperands>, LqlError> {
+        if let Some(ops) = self.operands.get() {
+            return Ok(Arc::clone(ops));
+        }
+        let (base_ops, _) = prepared_operands_for_base(runtime, prepared_cache)?;
+        let overrides = self
+            .overlay
+            .clone_overrides()
+            .map_err(|e| LqlError::exec("resume_overlay build overrides failed", e))?;
+        let source = OperandSource::overlaid(runtime.store(), &overrides);
+        let ops = Arc::new(
+            PreparedOperands::load_reusing(
+                runtime.plan(),
+                source,
+                runtime.backend(),
+                ExecutionSlice::Full,
+                &base_ops,
+            )
+            .map_err(|e| LqlError::exec("resume_overlay prepare operands failed", e))?,
+        );
+        let _ = self.operands.set(Arc::clone(&ops));
+        Ok(ops)
+    }
 }
 
 /// Resolved reference side for a `diff_*` call (either the mounted `Ref` overlay or untouched Base).
@@ -161,11 +217,144 @@ impl Session {
             .map(|t| (t.tensor.clone(), t.sha256.clone()))
             .collect();
         let key = PreparedCacheKey::from_patched(patched_tensors);
+        let state_fp = state_fingerprint(Some(&key), None).unwrap_or_default();
         prepared_cache.set_resume_overlay(ResumeParentSlot {
             source: parent_path.to_string(),
             key,
+            state_fp,
+            overlay: arc_ov,
+            operands: OnceLock::new(),
         });
         Ok(summary)
+    }
+
+    /// Pre-warm frozen-prefix layer checkpoints (`layer_<pfp>_L<target_layer>.bin`) and final
+    /// hidden states for a list of prompts using the mounted `resume_overlay` (or `ref_overlay`,
+    /// or active session state), resuming from the deepest earlier cached checkpoint (e.g. Base
+    /// `L12`) and sharing internal prefix-trie KV snapshots. Guarantees subsequent child
+    /// checkpoints immediately resume at `target_layer` without cold fallback.
+    pub fn warm_resume_layer(
+        &self,
+        prompts: &[String],
+        target_layer: Option<usize>,
+    ) -> Result<WarmResumeReport, LqlError> {
+        let start = std::time::Instant::now();
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
+            self.v3_text_program("WARM RESUME LAYER")?;
+        let plan = runtime.plan();
+        let num_layers = plan.layers.len();
+        let target_l = target_layer.unwrap_or_else(|| num_layers.saturating_sub(1));
+        if target_l == 0 || target_l > num_layers {
+            return Err(LqlError::Execution(format!(
+                "warm_resume_layer: target layer {target_l} outside 1..={num_layers}"
+            )));
+        }
+        let (source_label, ops, key, state_fp) = if let Some(slot) = prepared_cache.resume_overlay()
+        {
+            let ops = slot.ensure_operands(runtime, prepared_cache)?;
+            (
+                slot.source.clone(),
+                ops,
+                slot.key.clone(),
+                slot.state_fp.clone(),
+            )
+        } else if let Some(slot) = prepared_cache.ref_overlay() {
+            (
+                slot.source.clone(),
+                Arc::clone(&slot.operands),
+                slot.key.clone(),
+                slot.state_fp.clone(),
+            )
+        } else {
+            let (ops, _, key_opt) =
+                prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+            let key = key_opt.ok_or_else(|| {
+                LqlError::Execution(
+                    "warm_resume_layer requires a deterministic weight state".into(),
+                )
+            })?;
+            let fp = state_fingerprint(Some(&key), None).unwrap_or_default();
+            ("active".to_string(), ops, key, fp)
+        };
+        let target_pfp =
+            prefix_state_fingerprint(plan, Some(&key), None, target_l).ok_or_else(|| {
+                LqlError::Execution("warm_resume_layer: failed to fingerprint".into())
+            })?;
+        let mut token_seqs = Vec::with_capacity(prompts.len());
+        for p in prompts {
+            token_seqs.push(encode_raw_prompt(tokenizer, p, bos_token)?);
+        }
+        let trie = plan_prefix_trie_order(&token_seqs);
+        let splits: Vec<Vec<u32>> = trie.shared_prefixes.into_iter().map(|(p, _)| p).collect();
+        if !splits.is_empty() {
+            prepared_cache.prefix().set_planned_splits(splits);
+        }
+        let mut already_cached = 0usize;
+        let mut warmed = 0usize;
+        let mut resumed_from = vec![None; prompts.len()];
+        let run_res = with_sim_bf16_residual(self.sim_bf16, || -> Result<(), LqlError> {
+            for idx in trie.execution_order {
+                let ids = &token_seqs[idx];
+                if ids.is_empty() {
+                    continue;
+                }
+                if prepared_cache
+                    .get_state_layer_exact(&target_pfp, ids, target_l)
+                    .is_some()
+                    && prepared_cache.get_state_hidden(&state_fp, ids).is_some()
+                {
+                    already_cached += 1;
+                    resumed_from[idx] = Some(target_l);
+                    continue;
+                }
+                let resume_max = first_dirty_layer_vs_base(plan, Some(&key))
+                    .map(|bl| bl.min(target_l.saturating_sub(1)))
+                    .filter(|&l| l > 0);
+                let (h, _, _) = if let Some((rl, ckpt)) = resume_max.and_then(|ml| {
+                    prepared_cache.get_prefix_layer_at_most(plan, Some(&key), None, ids, ml)
+                }) {
+                    resumed_from[idx] = Some(rl);
+                    forward_final_hidden_resumed_upgrading_with_tap(
+                        runtime,
+                        &ops,
+                        prepared_cache,
+                        Some(&key),
+                        ids,
+                        rl,
+                        &ckpt,
+                        Some((target_l, target_pfp.as_str())),
+                        None,
+                        None,
+                    )?
+                } else {
+                    forward_final_hidden_capturing_with_tap(
+                        runtime,
+                        &ops,
+                        prepared_cache,
+                        Some(&key),
+                        None,
+                        ids,
+                        Some((target_l, target_pfp.as_str())),
+                        None,
+                        None,
+                    )?
+                };
+                prepared_cache.put_state_hidden(&state_fp, ids.clone(), h);
+                warmed += 1;
+            }
+            Ok(())
+        });
+        prepared_cache.prefix().clear_planned_splits();
+        run_res?;
+        Ok(WarmResumeReport {
+            source: source_label,
+            target_layer: target_l,
+            prompts_total: prompts.len(),
+            already_cached,
+            warmed,
+            resumed_from_layers: resumed_from,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
     /// Clear any active lightweight frozen-prefix resume ancestor.

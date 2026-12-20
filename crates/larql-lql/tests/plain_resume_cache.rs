@@ -670,3 +670,112 @@ fn resume_overlay_skips_parent_layers_while_comparing_against_raw_base_bit_for_b
     assert_eq!(kl_p2.mean_kl.to_bits(), cold_parent_kl.mean_kl.to_bits());
     assert!(s2.clear_resume_overlay().unwrap());
 }
+
+#[test]
+fn warm_resume_layer_and_ref_base_resume_avoid_cold_l3_fallback() {
+    let (dir, container) = build_4layer_hybrid_fixture();
+    let base_cache = dir.path().join("base_cache");
+    let ref_cache = dir.path().join("ref_cache");
+    let p1 = "[1] [2] [3] [4] [5] [6]".to_string();
+    let p2 = "[1] [2] [3] [4] [5] [7] [8]".to_string();
+
+    let ov_parent = write_w2_overlay(dir.path(), "ov_parent_l2", 2, 7001);
+    let ov_child = {
+        let out = dir.path().join("ov_child_l3");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut shard = ShardBuilder::new();
+        push_bf16(
+            &mut shard,
+            "model.layers.2.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            &lcg_values(HIDDEN * INTERMEDIATE, 7001),
+        );
+        push_bf16(
+            &mut shard,
+            "model.layers.3.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            &lcg_values(HIDDEN * INTERMEDIATE, 7002),
+        );
+        shard.write(&out);
+        out
+    };
+
+    // Prime Base@L2 on p1 and p2.
+    let primer_ov = write_w2_overlay(dir.path(), "ov_primer_l2", 2, 7009);
+    let primer = open_session(&container, Some(&base_cache), Some(&primer_ov));
+    let _ = primer.logit_diff(&p1, 5u32, 12u32).unwrap();
+    let _ = primer.logit_diff(&p2, 5u32, 12u32).unwrap();
+
+    // Exact ground truth for child vs parent Ref.
+    let mut cold = open_session(&container, None, Some(&ov_child));
+    cold.set_ref_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let exp_p1 = cold.diff_logit_diff(&p1, 5u32, 12u32).unwrap();
+    let exp_p2 = cold.diff_logit_diff(&p2, 5u32, 12u32).unwrap();
+
+    // 1. warm_resume_layer upgrades Base@L2 -> Parent@L3 cleanly and caches on disk.
+    let mut s_warm = open_session(&container, Some(&base_cache), None);
+    s_warm.set_ref_cache_dir(Some(ref_cache.clone()));
+    s_warm
+        .set_resume_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let w1 = s_warm
+        .warm_resume_layer(&[p1.clone(), p2.clone()], Some(3))
+        .unwrap();
+    assert_eq!(w1.target_layer, 3);
+    assert_eq!(w1.warmed, 2);
+    assert_eq!(w1.already_cached, 0);
+    assert_eq!(w1.resumed_from_layers, vec![Some(2), Some(2)]);
+
+    // Second warm call hits 100% cache!
+    let w2 = s_warm
+        .warm_resume_layer(&[p1.clone(), p2.clone()], Some(3))
+        .unwrap();
+    assert_eq!(w2.warmed, 0);
+    assert_eq!(w2.already_cached, 2);
+
+    // 2. Fresh session running child vs parent Ref IMMEDIATELY hits `base_cached = true` AND
+    //    `resume_layer = Some(3)` (never falls back to L2!) with bit-exact parity.
+    let mut s_cand = open_session(&container, Some(&base_cache), Some(&ov_child));
+    s_cand.set_ref_cache_dir(Some(ref_cache));
+    s_cand
+        .set_ref_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let r1 = s_cand.diff_logit_diff(&p1, 5u32, 12u32).unwrap();
+    let r2 = s_cand.diff_logit_diff(&p2, 5u32, 12u32).unwrap();
+    assert!(r1.base_cached && r2.base_cached);
+    assert_eq!(r1.resume_layer, Some(3));
+    assert_eq!(r2.resume_layer, Some(3));
+    assert_eq!(
+        r1.base_logit_diff.to_bits(),
+        exp_p1.base_logit_diff.to_bits()
+    );
+    assert_eq!(
+        r1.candidate_logit_diff.to_bits(),
+        exp_p1.candidate_logit_diff.to_bits()
+    );
+    assert_eq!(
+        r2.base_logit_diff.to_bits(),
+        exp_p2.base_logit_diff.to_bits()
+    );
+    assert_eq!(
+        r2.candidate_logit_diff.to_bits(),
+        exp_p2.candidate_logit_diff.to_bits()
+    );
+
+    // 3. Fresh ref_cache without warm_resume_layer: diff_logit_diff's Ref pass resumes from
+    //    Base@L2 and upgrades to Parent@L3 so Cand STILL immediately resumes at L3!
+    let ref_cache_cold = dir.path().join("ref_cache_cold");
+    let mut s_ref = open_session(&container, Some(&base_cache), Some(&ov_child));
+    s_ref.set_ref_cache_dir(Some(ref_cache_cold));
+    s_ref
+        .set_ref_overlay(&ov_parent.display().to_string())
+        .unwrap();
+    let rc1 = s_ref.diff_logit_diff(&p1, 5u32, 12u32).unwrap();
+    assert!(!rc1.base_cached);
+    assert_eq!(rc1.resume_layer, Some(3));
+    assert_eq!(
+        rc1.candidate_logit_diff.to_bits(),
+        exp_p1.candidate_logit_diff.to_bits()
+    );
+}

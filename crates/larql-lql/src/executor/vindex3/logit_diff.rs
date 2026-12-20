@@ -29,7 +29,7 @@ pub(super) use super::logit_diff_eval::{
 };
 use super::ref_overlay::{
     best_cand_resume_dirty_layer, best_plain_dirty_layer, first_dirty_layer_between,
-    resolve_diff_ref,
+    first_dirty_layer_vs_base, resolve_diff_ref,
 };
 use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::ast::{ConditionalDlaSpec, DlaTarget};
@@ -468,17 +468,52 @@ impl super::V3ReadOnlyView<'_> {
             {
                 (cached, true)
             } else {
-                let (h, _, ref_attn) = forward_final_hidden_capturing_with_tap(
-                    runtime,
-                    &ref_state.ops,
-                    prepared_cache,
-                    Some(&ref_state.key),
-                    None,
-                    &prompt_ids,
-                    dirty_layer.zip(dirty_pfp.as_deref()),
-                    None,
-                    attn_tap_layer.filter(|_| cached_ref_attn.is_none()),
-                )?;
+                let ref_tap_attn = attn_tap_layer.filter(|_| cached_ref_attn.is_none());
+                let ref_resume_max = ref_state
+                    .overrides
+                    .is_some()
+                    .then(|| first_dirty_layer_vs_base(runtime.plan(), Some(&ref_state.key)))
+                    .flatten()
+                    .map(|l| match ref_tap_attn {
+                        Some(al) => l.min(al),
+                        None => l,
+                    })
+                    .filter(|&l| l > 0);
+                let (h, _, ref_attn) = if let Some((rl, ckpt)) = ref_resume_max.and_then(|max_l| {
+                    prepared_cache.get_prefix_layer_at_most(
+                        runtime.plan(),
+                        Some(&ref_state.key),
+                        None,
+                        &prompt_ids,
+                        max_l,
+                    )
+                }) {
+                    let upgrade = dirty_layer.filter(|&dl| dl > rl).zip(dirty_pfp.as_deref());
+                    forward_final_hidden_resumed_upgrading_with_tap(
+                        runtime,
+                        &ref_state.ops,
+                        prepared_cache,
+                        Some(&ref_state.key),
+                        &prompt_ids,
+                        rl,
+                        &ckpt,
+                        upgrade,
+                        None,
+                        ref_tap_attn,
+                    )?
+                } else {
+                    forward_final_hidden_capturing_with_tap(
+                        runtime,
+                        &ref_state.ops,
+                        prepared_cache,
+                        Some(&ref_state.key),
+                        None,
+                        &prompt_ids,
+                        dirty_layer.zip(dirty_pfp.as_deref()),
+                        None,
+                        ref_tap_attn,
+                    )?
+                };
                 prepared_cache.put_state_hidden(&ref_state.state_fp, prompt_ids.clone(), h.clone());
                 if let (Some(vs), Some(fp), Some(rw)) =
                     (validated_attn.as_ref(), ref_attn_fp.as_deref(), ref_attn)
@@ -704,39 +739,7 @@ impl Session {
             target_b.clone(),
             conditional_dla,
         )?;
-        let mode = if r.executes_patched {
-            "patched"
-        } else {
-            "stored"
-        };
-        let mut out = vec![
-            format!(
-                "Logit Diff ({} prompt tokens, executes: {mode}, soft_prompt: {}):",
-                r.prompt_ids.len(),
-                r.has_soft_prompt
-            ),
-            format!(
-                "  Target A: {:?} [id {}]  logit = {:+.4}",
-                r.target_a, r.token_id_a, r.logit_a
-            ),
-            format!(
-                "  Target B: {:?} [id {}]  logit = {:+.4}",
-                r.target_b, r.token_id_b, r.logit_b
-            ),
-            format!("  Logit diff (A - B): {:+.4}", r.logit_diff),
-        ];
-        if let Some(ref dla) = r.dla {
-            out.push(format!(
-                "  Conditional DLA triggered: {} layers, {} top_columns, {} top_heads, {} top_channels ({:.0}ms)",
-                dla.layers.len(),
-                dla.top_columns.len(),
-                dla.top_heads.len(),
-                dla.top_channels.len(),
-                dla.elapsed_ms
-            ));
-        }
-        out.push(format!("  {:.0}ms", r.elapsed_ms));
-        Ok(out)
+        Ok(super::dla_format::format_logit_diff_report(&r))
     }
 
     pub(crate) fn exec_diff_logit_diff(
@@ -752,33 +755,6 @@ impl Session {
             target_b.clone(),
             conditional_dla,
         )?;
-        let mut out = vec![
-            format!(
-                "DIFF LOGIT DIFF ({} prompt tokens; weights_edited={} soft_prompt={} base_cached={}):",
-                r.prompt_ids.len(),
-                r.candidate_has_weight_edits,
-                r.candidate_has_soft_prompt,
-                r.base_cached
-            ),
-            format!(
-                "  Target A: {:?} [id {}]  vs  Target B: {:?} [id {}]",
-                r.target_a, r.token_id_a, r.target_b, r.token_id_b
-            ),
-            format!(
-                "  Logit diff: base {:+.4} -> cand {:+.4}  (delta {:+.4})",
-                r.base_logit_diff, r.candidate_logit_diff, r.delta_logit_diff
-            ),
-        ];
-        if let Some(ref dla) = r.dla {
-            out.push(format!(
-                "  Conditional DIFF DLA triggered: {} layer_deltas, {} head_deltas, {} column_deltas ({:.0}ms)",
-                dla.layer_deltas.len(),
-                dla.head_deltas.len(),
-                dla.column_deltas.len(),
-                dla.elapsed_ms
-            ));
-        }
-        out.push(format!("  {:.0}ms", r.elapsed_ms));
-        Ok(out)
+        Ok(super::dla_format::format_diff_logit_diff_report(&r))
     }
 }

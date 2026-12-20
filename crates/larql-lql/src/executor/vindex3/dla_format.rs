@@ -129,3 +129,72 @@ pub(super) fn format_dla_report(report: &DlaReport) -> Vec<String> {
     out.push(format!("  {:.0}ms", report.elapsed_ms));
     out
 }
+
+pub(super) fn format_logit_diff_report(r: &super::logit_diff::LogitDiffReport) -> Vec<String> {
+    let mode = if r.executes_patched {
+        "patched"
+    } else {
+        "stored"
+    };
+    let mut out = vec![
+        format!(
+            "Logit Diff ({} prompt tokens, executes: {mode}, soft_prompt: {}):",
+            r.prompt_ids.len(),
+            r.has_soft_prompt
+        ),
+        format!(
+            "  Target A: {:?} [id {}]  logit = {:+.4}",
+            r.target_a, r.token_id_a, r.logit_a
+        ),
+        format!(
+            "  Target B: {:?} [id {}]  logit = {:+.4}",
+            r.target_b, r.token_id_b, r.logit_b
+        ),
+        format!("  Logit diff (A - B): {:+.4}", r.logit_diff),
+    ];
+    if let Some(ref dla) = r.dla {
+        out.push(format!(
+            "  Conditional DLA triggered: {} layers, {} top_columns, {} top_heads, {} top_channels ({:.0}ms)",
+            dla.layers.len(),
+            dla.top_columns.len(),
+            dla.top_heads.len(),
+            dla.top_channels.len(),
+            dla.elapsed_ms
+        ));
+    }
+    out.push(format!("  {:.0}ms", r.elapsed_ms));
+    out
+}
+
+pub(super) fn format_diff_logit_diff_report(
+    r: &super::logit_diff::DiffLogitDiffReport,
+) -> Vec<String> {
+    let mut out = vec![
+        format!(
+            "DIFF LOGIT DIFF ({} prompt tokens; weights_edited={} soft_prompt={} base_cached={}):",
+            r.prompt_ids.len(),
+            r.candidate_has_weight_edits,
+            r.candidate_has_soft_prompt,
+            r.base_cached
+        ),
+        format!(
+            "  Target A: {:?} [id {}]  vs  Target B: {:?} [id {}]",
+            r.target_a, r.token_id_a, r.target_b, r.token_id_b
+        ),
+        format!(
+            "  Logit diff: base {:+.4} -> cand {:+.4}  (delta {:+.4})",
+            r.base_logit_diff, r.candidate_logit_diff, r.delta_logit_diff
+        ),
+    ];
+    if let Some(ref dla) = r.dla {
+        out.push(format!(
+            "  Conditional DIFF DLA triggered: {} layer_deltas, {} head_deltas, {} column_deltas ({:.0}ms)",
+            dla.layer_deltas.len(),
+            dla.head_deltas.len(),
+            dla.column_deltas.len(),
+            dla.elapsed_ms
+        ));
+    }
+    out.push(format!("  {:.0}ms", r.elapsed_ms));
+    out
+}

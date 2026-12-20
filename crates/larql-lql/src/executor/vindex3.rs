@@ -131,6 +131,7 @@ pub(crate) use overrides::*;
 pub use prefix_plan::{plan_prefix_trie_order, PrefixTriePlan};
 pub use project_out::ProjectOutSummary;
 pub use read_only::V3ReadOnlyView;
+pub use ref_overlay::WarmResumeReport;
 pub use scale_overlay::{ScaleOverlayOptions, ScaleOverlayReport};
 pub use scan_ffn_slots::{FfnSlotScanEntry, ScanFfnSlotsOptions, ScanFfnSlotsReport};
 pub(crate) use session::*;

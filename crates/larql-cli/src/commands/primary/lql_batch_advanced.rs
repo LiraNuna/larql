@@ -26,6 +26,7 @@ pub(super) fn exec_advanced_probe(
         "fit_swiglu_neurons" => Some(exec_fit_swiglu_multi(session, rec)),
         "scale_overlay" | "scale_ref_delta" => Some(exec_scale_overlay(session, rec)),
         "diff_seq_kl_batch" => Some(exec_diff_seq_kl_batch(session, rec)),
+        "warm_resume_ref" | "warm_resume_layer" => Some(exec_warm_resume_layer(session, rec)),
         _ => None,
     }
 }
@@ -72,8 +73,14 @@ fn parse_anchor_spec_value(v: &Value) -> Result<RolloutStartSpec, String> {
     }
     if let Some(obj) = v.as_object() {
         return Ok(RolloutStartSpec {
-            start_at: obj.get("start_at").and_then(Value::as_i64).map(|x| x as isize),
-            start_anchor: obj.get("start_anchor").and_then(Value::as_str).map(str::to_string),
+            start_at: obj
+                .get("start_at")
+                .and_then(Value::as_i64)
+                .map(|x| x as isize),
+            start_anchor: obj
+                .get("start_anchor")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             anchor_offset_tokens: obj
                 .get("anchor_offset_tokens")
                 .and_then(Value::as_i64)
@@ -92,7 +99,10 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
             arr.iter()
                 .map(|v| {
                     let obj = v.as_object()?;
-                    let start_at = obj.get("start_at").and_then(Value::as_i64).map(|x| x as isize);
+                    let start_at = obj
+                        .get("start_at")
+                        .and_then(Value::as_i64)
+                        .map(|x| x as isize);
                     let start_anchor = obj
                         .get("start_anchor")
                         .and_then(Value::as_str)
@@ -110,13 +120,12 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
                 .collect()
         })
         .unwrap_or_default();
-    let default_start = (rec.start_at.is_some() || rec.start_anchor.is_some()).then(|| {
-        RolloutStartSpec {
+    let default_start =
+        (rec.start_at.is_some() || rec.start_anchor.is_some()).then(|| RolloutStartSpec {
             start_at: rec.start_at,
             start_anchor: rec.start_anchor.clone(),
             anchor_offset_tokens: rec.anchor_offset_tokens.unwrap_or(0),
-        }
-    });
+        });
     let anchors: Vec<RolloutStartSpec> = match rec.anchors.as_deref() {
         Some(arr) => arr
             .iter()
@@ -162,9 +171,7 @@ fn exec_diff_opener_tree(session: &Session, rec: &ProbeRecord) -> Result<Value, 
         bad_patterns: rec.bad_patterns.clone().unwrap_or_default(),
         sim_bf16: rec.sim_bf16,
     };
-    let rep = session
-        .diff_opener_tree(&opts)
-        .map_err(|e| e.to_string())?;
+    let rep = session.diff_opener_tree(&opts).map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
 }
 
@@ -200,7 +207,10 @@ fn exec_scan_ffn_slots(session: &Session, rec: &ProbeRecord) -> Result<Value, St
     let opts = ScanFfnSlotsOptions {
         layer: rec.layer,
         traces,
-        top_k: rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(32),
+        top_k: rec
+            .top_k
+            .or_else(|| rec.top.map(|t| t as usize))
+            .unwrap_or(32),
         eval_ablation_top_n: rec.eval_ablation_top_n.unwrap_or(64),
         include_slots: rec
             .include_slots
@@ -254,7 +264,9 @@ fn exec_fit_swiglu(session: &mut Session, rec: &ProbeRecord) -> Result<Value, St
         jacobian_samples: rec.jacobian_samples.unwrap_or(defaults.jacobian_samples),
         center_vocab: rec.center_vocab.unwrap_or(defaults.center_vocab),
         zero_ballast: rec.zero_ballast.unwrap_or(defaults.zero_ballast),
-        round_weights_bf16: rec.round_weights_bf16.unwrap_or(defaults.round_weights_bf16),
+        round_weights_bf16: rec
+            .round_weights_bf16
+            .unwrap_or(defaults.round_weights_bf16),
         focal_pass: rec.focal_pass.unwrap_or(defaults.focal_pass),
         focal_top_k: rec.focal_top_k.unwrap_or(defaults.focal_top_k),
         focal_boost: rec.focal_boost.unwrap_or(defaults.focal_boost),
@@ -274,9 +286,10 @@ fn parse_token_deltas(raw: Option<&Value>) -> Result<Vec<FitSwigluTokenDelta>, S
         Value::Object(map) => {
             let mut out = Vec::with_capacity(map.len());
             for (tok, v) in map {
-                let delta = v.as_f64().ok_or_else(|| {
-                    format!("`token_deltas.{tok}` must be a finite number")
-                })? as f32;
+                let delta = v
+                    .as_f64()
+                    .ok_or_else(|| format!("`token_deltas.{tok}` must be a finite number"))?
+                    as f32;
                 let target = if let Ok(id) = tok.parse::<u32>() {
                     DlaTarget::Id(id)
                 } else {
@@ -352,7 +365,9 @@ fn exec_diff_seq_kl_batch(session: &Session, rec: &ProbeRecord) -> Result<Value,
                 .get("prompt")
                 .or_else(|| obj.get("text"))
                 .and_then(Value::as_str)
-                .ok_or_else(|| format!("`diff_seq_kl_batch.traces[{i}]` missing string `prompt`"))?;
+                .ok_or_else(|| {
+                    format!("`diff_seq_kl_batch.traces[{i}]` missing string `prompt`")
+                })?;
             let id = obj
                 .get("id")
                 .and_then(Value::as_str)
@@ -383,7 +398,10 @@ fn exec_diff_seq_kl_batch(session: &Session, rec: &ProbeRecord) -> Result<Value,
     let opts = DiffSeqKlBatchOptions {
         items,
         teacher_side: rec.teacher.unwrap_or(SeqKlTeacher::Reference),
-        top_k: rec.top_k.or_else(|| rec.top.map(|t| t as usize)).unwrap_or(3),
+        top_k: rec
+            .top_k
+            .or_else(|| rec.top.map(|t| t as usize))
+            .unwrap_or(3),
         top_tokens: rec.top_tokens.unwrap_or(3),
         buckets: rec.buckets.unwrap_or(4),
         include_per_token: rec.include_per_token.unwrap_or(false),
@@ -391,6 +409,35 @@ fn exec_diff_seq_kl_batch(session: &Session, rec: &ProbeRecord) -> Result<Value,
     };
     let rep = session
         .diff_seq_kl_batch(&opts)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn exec_warm_resume_layer(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let mut prompts = Vec::new();
+    if let Some(ref arr) = rec.prompts {
+        for (i, v) in arr.iter().enumerate() {
+            if let Some(s) = v.as_str() {
+                prompts.push(s.to_string());
+            } else if let Some(s) = v
+                .as_object()
+                .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
+                .and_then(Value::as_str)
+            {
+                prompts.push(s.to_string());
+            } else {
+                return Err(format!(
+                    "`warm_resume_ref.prompts[{i}]` must be a string or object with `prompt`"
+                ));
+            }
+        }
+    } else if let Some(ref p) = rec.prompt {
+        prompts.push(p.clone());
+    } else {
+        return Err("`warm_resume_ref` requires `prompts` array or `prompt` string".to_string());
+    }
+    let rep = session
+        .warm_resume_layer(&prompts, rec.layer)
         .map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
 }
@@ -444,10 +491,9 @@ fn parse_seq_kl_items(
 }
 
 fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
-    let raw_neurons = rec
-        .neurons_spec
-        .as_deref()
-        .ok_or_else(|| "`fit_swiglu_neurons` requires `neurons_spec` (or `slot_specs`) array".to_string())?;
+    let raw_neurons = rec.neurons_spec.as_deref().ok_or_else(|| {
+        "`fit_swiglu_neurons` requires `neurons_spec` (or `slot_specs`) array".to_string()
+    })?;
     let mut neurons = Vec::with_capacity(raw_neurons.len());
     for (i, v) in raw_neurons.iter().enumerate() {
         let obj = v
@@ -481,7 +527,12 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
         let neg_prompts: Vec<String> = obj
             .get("neg_prompts")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default();
         let token_deltas = parse_token_deltas(obj.get("token_deltas"))?;
         neurons.push(SwigluNeuronSpec {
@@ -495,7 +546,10 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
             l2: obj.get("l2").and_then(Value::as_f64),
             neg_weight: obj.get("neg_weight").and_then(Value::as_f64),
             hard_neg_weight: obj.get("hard_neg_weight").and_then(Value::as_f64),
-            max_iter: obj.get("max_iter").and_then(Value::as_u64).map(|x| x as usize),
+            max_iter: obj
+                .get("max_iter")
+                .and_then(Value::as_u64)
+                .map(|x| x as usize),
             w2_ridge: obj.get("w2_ridge").and_then(Value::as_f64),
             max_w2_norm: obj.get("max_w2_norm").and_then(Value::as_f64),
             jacobian_samples: obj
@@ -507,12 +561,22 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
             exclude_neg_tags: obj
                 .get("exclude_neg_tags")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default(),
             exclude_neg_trace_indices: obj
                 .get("exclude_neg_trace_indices")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_u64).map(|x| x as usize).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|x| x as usize)
+                        .collect()
+                })
                 .unwrap_or_default(),
         });
     }
@@ -561,7 +625,9 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
                             .get("prompt")
                             .or_else(|| po.get("text"))
                             .and_then(Value::as_str)
-                            .ok_or_else(|| format!("`verify_rollout.prompts[{i}]` missing `prompt`"))?;
+                            .ok_or_else(|| {
+                                format!("`verify_rollout.prompts[{i}]` missing `prompt`")
+                            })?;
                         let id = po
                             .get("id")
                             .and_then(Value::as_str)
@@ -572,22 +638,28 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
                             prompt: p.to_string(),
                         })
                     } else {
-                        Err(format!("`verify_rollout.prompts[{i}]` must be string or object"))
+                        Err(format!(
+                            "`verify_rollout.prompts[{i}]` must be string or object"
+                        ))
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let default_start = (obj.get("start_at").is_some() || obj.get("start_anchor").is_some())
-                .then(|| RolloutStartSpec {
-                    start_at: obj.get("start_at").and_then(Value::as_i64).map(|x| x as isize),
-                    start_anchor: obj
-                        .get("start_anchor")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    anchor_offset_tokens: obj
-                        .get("anchor_offset_tokens")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0) as isize,
-                });
+            let default_start = (obj.get("start_at").is_some()
+                || obj.get("start_anchor").is_some())
+            .then(|| RolloutStartSpec {
+                start_at: obj
+                    .get("start_at")
+                    .and_then(Value::as_i64)
+                    .map(|x| x as isize),
+                start_anchor: obj
+                    .get("start_anchor")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                anchor_offset_tokens: obj
+                    .get("anchor_offset_tokens")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as isize,
+            });
             Some(DiffRolloutOptions {
                 prompts,
                 default_start,
@@ -636,12 +708,16 @@ fn exec_fit_swiglu_multi(session: &mut Session, rec: &ProbeRecord) -> Result<Val
         ridge_v_lambda: rec.ridge_v_lambda.unwrap_or(d.ridge_v_lambda),
         check_quant_safety: rec.check_quant_safety.unwrap_or(d.check_quant_safety),
         top_neg_leaks_k: rec.top_neg_leaks_k.unwrap_or(d.top_neg_leaks_k),
-        auto_slot_ablation_top_n: rec.eval_ablation_top_n.unwrap_or(d.auto_slot_ablation_top_n),
+        auto_slot_ablation_top_n: rec
+            .eval_ablation_top_n
+            .unwrap_or(d.auto_slot_ablation_top_n),
         auto_slot_max_ablation_tokens: rec
             .max_ablation_tokens
             .unwrap_or(d.auto_slot_max_ablation_tokens),
         exclude_slots: rec.exclude_slots.clone().unwrap_or_default(),
-        protect_modified_slots: rec.protect_modified_slots.unwrap_or(d.protect_modified_slots),
+        protect_modified_slots: rec
+            .protect_modified_slots
+            .unwrap_or(d.protect_modified_slots),
         capture_workers: rec.workers.unwrap_or(d.capture_workers),
         dry_run: rec.dry_run.unwrap_or(false),
         verify_kl_traces,
