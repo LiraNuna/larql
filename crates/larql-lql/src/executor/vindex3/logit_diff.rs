@@ -284,11 +284,8 @@ impl super::V3ReadOnlyView<'_> {
                     let dla_start = std::time::Instant::now();
                     let req_layers =
                         resolve_dla_layers(spec.layers.as_ref(), runtime.plan().layers.len())?;
-                    let valid_tap = cand_tap.filter(|(rl, ckpt)| {
-                        req_layers.iter().all(|&l| l >= *rl)
-                            || (ckpt.post_attn_last.len() == *rl
-                                && ckpt.post_layer_last.len() == *rl)
-                    });
+                    let valid_tap =
+                        cand_tap.filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers));
                     let ckpt_opts = if let Some(resume_from) = valid_tap {
                         DlaCheckpointOpts {
                             capture_layer: None,

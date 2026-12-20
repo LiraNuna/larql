@@ -4,7 +4,6 @@
 //! per-head, per-column/neuron, and per-channel attribution deltas (`candidate - base`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
@@ -13,7 +12,9 @@ use serde::Serialize;
 use super::dla::compute_dla_on;
 use super::dla_math::{dot_f64, resolve_dla_layers, resolve_dla_target, DlaCheckpointOpts};
 use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
-use super::{encode_raw_prompt, prepared_operands_for_session, BaseDlaCacheKey};
+use super::{
+    encode_raw_prompt, prepared_operands_for_session, BaseDlaCacheKey, DlaResumeCheckpoint,
+};
 use crate::ast::{CaptureLayers, DlaTarget};
 use crate::error::LqlError;
 use crate::executor::Session;
@@ -148,7 +149,7 @@ impl Session {
         top_columns: Option<u32>,
         top_heads: Option<u32>,
         top_channels: Option<u32>,
-        cand_resume_override: Option<(usize, Arc<super::BaseLayerCheckpoint>)>,
+        cand_resume_override: Option<(usize, DlaResumeCheckpoint)>,
     ) -> Result<DlaDiffReport, LqlError> {
         self.v3_read_only_raw("DIFF DLA")?
             .diff_dla_with_cand_resume(
@@ -199,7 +200,7 @@ impl super::V3ReadOnlyView<'_> {
         top_columns: Option<u32>,
         top_heads: Option<u32>,
         top_channels: Option<u32>,
-        cand_resume_override: Option<(usize, Arc<super::BaseLayerCheckpoint>)>,
+        cand_resume_override: Option<(usize, DlaResumeCheckpoint)>,
     ) -> Result<DlaDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
@@ -280,10 +281,33 @@ impl super::V3ReadOnlyView<'_> {
             {
                 (cached, true)
             } else {
+                let target_already_cached = target_resume.is_none_or(|tr| {
+                    prepared_cache
+                        .get_state_layer_exact(&resume_pfp, &prompt_ids_for_key, tr)
+                        .is_some()
+                });
+                let base_resume = target_already_cached
+                    .then(|| {
+                        prepared_cache
+                            .get_prefix_layer_at_most(
+                                plan,
+                                Some(&ref_state.key),
+                                None,
+                                &prompt_ids_for_key,
+                                min_tap_layer,
+                            )
+                            .map(|(rl, c)| (rl, DlaResumeCheckpoint::Full(c)))
+                            .filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers))
+                    })
+                    .flatten();
                 let base_ckpt_opts = DlaCheckpointOpts {
-                    capture_layer: target_resume,
+                    capture_layer: if base_resume.is_some() {
+                        None
+                    } else {
+                        target_resume
+                    },
                     capture_state_fp: resume_pfp.clone(),
-                    resume_from: None,
+                    resume_from: base_resume,
                 };
                 let report = compute_dla_on(
                     runtime,
@@ -325,10 +349,7 @@ impl super::V3ReadOnlyView<'_> {
             } else {
                 let resume_from = cand_resume_override
                     .filter(|(rl, ckpt)| {
-                        *rl <= min_tap_layer
-                            && (req_layers.iter().all(|&l| l >= *rl)
-                                || (ckpt.post_attn_last.len() == *rl
-                                    && ckpt.post_layer_last.len() == *rl))
+                        *rl <= min_tap_layer && ckpt.satisfies_dla_layers(*rl, &req_layers)
                     })
                     .or_else(|| {
                         target_resume
@@ -341,11 +362,8 @@ impl super::V3ReadOnlyView<'_> {
                                     max_l,
                                 )
                             })
-                            .filter(|(rl, ckpt)| {
-                                req_layers.iter().all(|&l| l >= *rl)
-                                    || (ckpt.post_attn_last.len() == *rl
-                                        && ckpt.post_layer_last.len() == *rl)
-                            })
+                            .map(|(rl, c)| (rl, DlaResumeCheckpoint::Full(c)))
+                            .filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers))
                     });
                 let rl = resume_from.as_ref().map(|(rl, _)| *rl);
                 let cand_ckpt_opts = DlaCheckpointOpts {

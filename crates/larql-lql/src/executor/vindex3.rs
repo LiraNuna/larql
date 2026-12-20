@@ -32,6 +32,7 @@ mod diff_seq_kl_math;
 mod disk_cache;
 mod dla;
 mod dla_diff;
+mod dla_format;
 mod dla_math;
 mod export_safetensors;
 mod export_weight;

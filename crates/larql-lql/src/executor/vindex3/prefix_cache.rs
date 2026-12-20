@@ -149,26 +149,44 @@ impl PrefixStateCache {
         tokens: &[u32],
         limit: usize,
     ) -> Option<(usize, CanonicalKvState)> {
-        let mut guard = self
-            .resumed_entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let best_idx = guard
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                e.start_layer == start_layer
-                    && e.key == *key
-                    && !e.tokens.is_empty()
-                    && e.tokens.len() <= limit
-                    && tokens.starts_with(&e.tokens)
+        // Any resumed snapshot with `e.start_layer <= start_layer` (including full-stack
+        // `start_layer == 0` snapshots in `inner.entries`) has bit-exact KV/recurrent state
+        // for every layer `>= start_layer`. Pick the longest matching prefix across both.
+        let resumed_best = {
+            let mut guard = self
+                .resumed_entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let best_idx = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.start_layer <= start_layer
+                        && e.key == *key
+                        && !e.tokens.is_empty()
+                        && e.tokens.len() <= limit
+                        && tokens.starts_with(&e.tokens)
+                })
+                .max_by_key(|(_, e)| e.tokens.len())
+                .map(|(i, _)| i);
+            best_idx.map(|i| {
+                let res = (guard[i].tokens.len(), guard[i].kv.clone());
+                let entry = guard.remove(i);
+                guard.push(entry);
+                res
             })
-            .max_by_key(|(_, e)| e.tokens.len())
-            .map(|(i, _)| i)?;
-        let res = (guard[best_idx].tokens.len(), guard[best_idx].kv.clone());
-        let entry = guard.remove(best_idx);
-        guard.push(entry);
-        Some(res)
+        };
+        let full_best = self.find_longest_prefix(key, tokens, limit);
+        match (resumed_best, full_best) {
+            (Some(r), Some(f)) => {
+                if f.0 > r.0 {
+                    Some(f)
+                } else {
+                    Some(r)
+                }
+            }
+            (r, f) => r.or(f),
+        }
     }
 
     pub(super) fn record_resumed_prefix(

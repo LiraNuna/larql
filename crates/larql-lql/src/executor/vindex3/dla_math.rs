@@ -1,7 +1,6 @@
 //! Exact linear-algebra and token-resolution helpers for Direct Logit Attribution (`DLA`).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use larql_inference::vindex3::PlaneEvent;
 use larql_models::config::NormType;
@@ -16,7 +15,7 @@ use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn, NormOp, Op
 use larql_vindex::VindexError;
 
 use super::{
-    prefix_cache, v3_continuation, BaseLayerCheckpoint, PrefixCacheKey, PreparedCache,
+    prefix_cache, v3_continuation, DlaResumeCheckpoint, PrefixCacheKey, PreparedCache,
     PreparedCacheKey, SoftPromptState, V3Runtime,
 };
 use crate::ast::{CaptureLayers, ConditionalDlaSpec, DlaTarget};
@@ -30,7 +29,7 @@ pub(super) struct DlaCheckpointOpts {
     /// State fingerprint namespace (`""` for Base, or `ref_state.state_fp` for Ref overlay).
     pub capture_state_fp: String,
     /// When running a sparse Candidate whose layers `0..layer` match Ref, resume at `layer`.
-    pub resume_from: Option<(usize, Arc<BaseLayerCheckpoint>)>,
+    pub resume_from: Option<(usize, DlaResumeCheckpoint)>,
 }
 
 /// Captured residual vectors and tap planes from a single DLA traversal.
@@ -73,11 +72,11 @@ pub(super) fn run_dla_traversal(
     let mut post_layer: Vec<Option<Vec<f32>>> = vec![None; plan.layers.len()];
 
     if let Some((rl, ref ckpt)) = ckpt_opts.resume_from {
-        h_emb = ckpt.emb_last.clone();
-        if ckpt.post_attn_last.len() == rl && ckpt.post_layer_last.len() == rl {
+        h_emb = ckpt.emb_last().cloned();
+        if ckpt.post_attn_last().len() == rl && ckpt.post_layer_last().len() == rl {
             for idx in 0..rl {
-                post_attn[idx] = Some(ckpt.post_attn_last[idx].clone());
-                post_layer[idx] = Some(ckpt.post_layer_last[idx].clone());
+                post_attn[idx] = Some(ckpt.post_attn_last()[idx].clone());
+                post_layer[idx] = Some(ckpt.post_layer_last()[idx].clone());
             }
         }
         let mut sink = |event: PlaneEvent| {
@@ -89,10 +88,46 @@ pub(super) fn run_dla_traversal(
             }
             Ok(())
         };
+        if let DlaResumeCheckpoint::SuffixWithKv {
+            prefix_len,
+            suffix_rows,
+            kv_at_prefix,
+            ..
+        } = ckpt
+        {
+            let mut kv = kv_at_prefix.clone();
+            let local_last = last - *prefix_len;
+            let resume = ResumePoint {
+                next_layer: rl,
+                hidden: Plane::Rows(suffix_rows.clone()),
+            };
+            let (observed, tap_out) = execute_prepared_prefill_position_exits_resumed(
+                plan,
+                ops,
+                &prompt_ids[*prefix_len..],
+                runtime.backend(),
+                &mut kv,
+                Some(resume),
+                &[local_last],
+                taps,
+                &mut sink,
+            )
+            .map_err(|e| LqlError::exec("DLA suffix-resumed forward pass failed", e))?;
+            return Ok(DlaTraversalResult {
+                observed,
+                tap_out,
+                h_emb,
+                post_attn,
+                post_layer,
+            });
+        }
+        let DlaResumeCheckpoint::Full(full_ckpt) = ckpt else {
+            unreachable!();
+        };
         if let Some(ref wkey) = cache_key.filter(|_| {
             soft_prompt.is_none()
                 && prefix_cache::plan_supports_prefix_cache(runtime)
-                && ckpt.rows.len() == prompt_ids.len()
+                && full_ckpt.rows.len() == prompt_ids.len()
         }) {
             let pkey = PrefixCacheKey {
                 weights: wkey.clone(),
@@ -105,14 +140,14 @@ pub(super) fn run_dla_traversal(
                 &pkey,
                 rl,
                 prompt_ids,
-                &ckpt.rows,
+                &full_ckpt.rows,
                 last,
                 None,
             )?;
             let local_last = last - prefix_len;
             let resume = ResumePoint {
                 next_layer: rl,
-                hidden: Plane::Rows(ckpt.rows[prefix_len..].to_vec()),
+                hidden: Plane::Rows(full_ckpt.rows[prefix_len..].to_vec()),
             };
             let (observed, tap_out) = execute_prepared_prefill_position_exits_resumed(
                 plan,
@@ -137,7 +172,7 @@ pub(super) fn run_dla_traversal(
         let mut kv = v3_continuation(runtime)?.build();
         let resume = ResumePoint {
             next_layer: rl,
-            hidden: Plane::Rows(ckpt.rows.clone()),
+            hidden: Plane::Rows(full_ckpt.rows.clone()),
         };
         let (observed, tap_out) = execute_prepared_prefill_position_exits_resumed(
             plan,
@@ -549,133 +584,7 @@ fn widen_float_row(dtype: &str, bytes: &[u8]) -> Result<Vec<f32>, VindexError> {
     }
 }
 
-/// Format a [`super::dla::DlaReport`] as human-readable aligned tables.
-pub(super) fn format_dla_report(report: &super::dla::DlaReport) -> Vec<String> {
-    let mode = if report.executes_patched {
-        "patched"
-    } else {
-        "stored"
-    };
-    let mut out = vec![
-        format!(
-            "Direct Logit Attribution ({} prompt tokens, executes: {mode}):",
-            report.prompt_ids.len()
-        ),
-        format!(
-            "  Target A: {:?} [id {}]  logit = {:+.4}",
-            report.target_a, report.token_id_a, report.logit_a
-        ),
-        format!(
-            "  Target B: {:?} [id {}]  logit = {:+.4}",
-            report.target_b, report.token_id_b, report.logit_b
-        ),
-        format!(
-            "  Logit diff (A - B): {:+.4}   (DLA sum: {:+.4}, residual: {:.2e})",
-            report.exact_logit_diff,
-            report.total_dla,
-            (report.total_dla - report.pre_softcap_diff).abs()
-        ),
-    ];
-    if let Some(cap) = report.softcapping {
-        out.push(format!(
-            "  Note: output softcapping = {cap}; DLA decomposes pre-softcap diff ({:+.4}).",
-            report.pre_softcap_diff
-        ));
-    }
-    out.push(String::new());
-    out.push(format!(
-        "  {:<6} {:<12} {:>10} {:>10} {:>10} {:>10}",
-        "Layer", "Mixer", "Op DLA", "FFN DLA", "Layer DLA", "Cum DLA"
-    ));
-    out.push(format!("  {}", "-".repeat(62)));
-    out.push(format!(
-        "  {:<6} {:<12} {:>+10.4} {:>10} {:>+10.4} {:>+10.4}",
-        "emb", "-", report.embedding_dla, "-", report.embedding_dla, report.embedding_dla
-    ));
-    for row in &report.layers {
-        out.push(format!(
-            "  L{:<5} {:<12} {:>+10.4} {:>+10.4} {:>+10.4} {:>+10.4}",
-            row.layer, row.mixer, row.operator_dla, row.ffn_dla, row.layer_dla, row.cumulative_dla
-        ));
-    }
-
-    if !report.top_columns.is_empty() {
-        out.push(String::new());
-        out.push(format!(
-            "Top {} FFN columns/neurons (across {} dense FFN layer(s)):",
-            report.top_columns.len(),
-            report.dense_ffn_layers_attributed
-        ));
-        out.push(format!(
-            "  {:>4}  {:<6} {:>6} {:>10} {:>12} {:>10}",
-            "Rank", "Layer", "Col", "Act", "Proj (u·w)", "Col DLA"
-        ));
-        out.push(format!("  {}", "-".repeat(54)));
-        for (i, col) in report.top_columns.iter().enumerate() {
-            out.push(format!(
-                "  {:>4}  L{:<5} {:>6} {:>+10.4} {:>+12.4} {:>+10.4}",
-                i + 1,
-                col.layer,
-                col.column,
-                col.activation,
-                col.projection,
-                col.contribution
-            ));
-        }
-    }
-
-    if !report.top_heads.is_empty() {
-        out.push(String::new());
-        out.push(format!(
-            "Top {} attention heads (across {} softmax layer(s)):",
-            report.top_heads.len(),
-            report.softmax_layers_attributed
-        ));
-        out.push(format!(
-            "  {:>4}  {:<6} {:<6} {:>10} {:>10}",
-            "Rank", "Layer", "Head", "||h_out||", "Head DLA"
-        ));
-        out.push(format!("  {}", "-".repeat(42)));
-        for (i, h) in report.top_heads.iter().enumerate() {
-            out.push(format!(
-                "  {:>4}  L{:<5} H{:02}    {:>10.4} {:>+10.4}",
-                i + 1,
-                h.layer,
-                h.head,
-                h.head_norm,
-                h.contribution
-            ));
-        }
-    }
-
-    if !report.top_channels.is_empty() {
-        out.push(String::new());
-        out.push(format!(
-            "Top {} ShortConv channels (across {} ShortConv layer(s)):",
-            report.top_channels.len(),
-            report.short_conv_layers_attributed
-        ));
-        out.push(format!(
-            "  {:>4}  {:<6} {:>6} {:>10} {:>12} {:>10}",
-            "Rank", "Layer", "Chan", "GatedY", "Proj (u·w)", "Chan DLA"
-        ));
-        out.push(format!("  {}", "-".repeat(54)));
-        for (i, ch) in report.top_channels.iter().enumerate() {
-            out.push(format!(
-                "  {:>4}  L{:<5} {:>6} {:>+10.4} {:>+12.4} {:>+10.4}",
-                i + 1,
-                ch.layer,
-                ch.channel,
-                ch.activation,
-                ch.projection,
-                ch.contribution
-            ));
-        }
-    }
-
-    out.push(format!("  {:.0}ms", report.elapsed_ms));
-    out
-}
+pub(super) use super::dla_format::format_dla_report;
 
 /// Resolve frozen-prefix `layer_L` resume or capture options for plain `Session::dla`.
 #[allow(clippy::too_many_arguments)]
@@ -725,8 +634,8 @@ pub(super) fn plan_plain_dla_checkpoint_opts(
             req_layers.iter().all(|&l| l >= *rl)
                 || (ckpt.post_attn_last.len() == *rl && ckpt.post_layer_last.len() == *rl)
         });
-    if resume_from.is_some() {
-        ckpt_opts.resume_from = resume_from;
+    if let Some((rl, ckpt)) = resume_from {
+        ckpt_opts.resume_from = Some((rl, DlaResumeCheckpoint::Full(ckpt)));
     } else if let Some(pfp) =
         super::disk_cache::prefix_state_fingerprint(plan, cache_key, None, max_l)
     {

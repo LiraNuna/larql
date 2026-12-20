@@ -524,3 +524,155 @@ fn conditional_dla_stacks_with_prefix_trie_resumed_kv_bit_for_bit() {
     assert_eq!(db.top_columns, exp_b.top_columns);
     assert_eq!(db.top_heads, exp_b.top_heads);
 }
+
+#[test]
+fn prefix_trie_child_preserves_deeper_ephemeral_tap_and_exact_dla() {
+    let (_tmp, vindex) = build_4layer_hybrid_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let base_cache = dir.path().join("base_cache");
+
+    // Overlay editing L1+L3 so `resume_layer = 1`, while conditional DLA targets only `L3`.
+    // Prompt A has NO conditional DLA (like `TOOL_PATH_ROOT_GUARD`), snapshotting the shared
+    // prefix KV at `start_layer = 1`. Prompt B shares the prefix (`prefix_len > 0`) and MUST
+    // capture the `L3` suffix ephemeral tap (`SuffixWithKv`) so triggered DLA resumes at `L3`
+    // (NOT `L1`) with bit-exact parity!
+    let mut ov1_shard = ShardBuilder::new();
+    push_bf16(
+        &mut ov1_shard,
+        "model.layers.1.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &lcg_values(HIDDEN * INTERMEDIATE, 8111),
+    );
+    push_bf16(
+        &mut ov1_shard,
+        "model.layers.3.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &lcg_values(HIDDEN * INTERMEDIATE, 8222),
+    );
+    let ov_l1 = dir.path().join("ov_l1");
+    std::fs::create_dir_all(&ov_l1).unwrap();
+    ov1_shard.write(&ov_l1);
+    let ov_prime = write_w2_overlay(dir.path(), "ov_prime", 1, 8333);
+
+    let p_a = "t1 t2 t3 t4 t5 t6 t7 t8 t9".to_string();
+    let p_b = "t1 t2 t3 t4 t5 t6 t7 t8 t10 t11".to_string();
+
+    // Standalone exact ground truth for p_b on L3 (plain DLA and DIFF DLA).
+    let mut ref_sess = Session::new();
+    ref_sess
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    ref_sess
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1))).unwrap())
+        .unwrap();
+    let exp_plain = ref_sess
+        .dla(
+            &p_b,
+            "t14",
+            "t15",
+            Some(&CaptureLayers::One(3)),
+            Some(6),
+            Some(4),
+            None,
+        )
+        .unwrap();
+    let exp_diff = ref_sess
+        .diff_dla(
+            &p_b,
+            "t14",
+            "t15",
+            Some(&CaptureLayers::One(3)),
+            Some(6),
+            Some(4),
+            None,
+        )
+        .unwrap();
+
+    // Prime L1 base disk cache.
+    let mut primer = Session::new();
+    primer.set_base_cache_dir(Some(base_cache.clone()));
+    primer
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    primer
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_prime))).unwrap())
+        .unwrap();
+    let _ = primer.logit_diff(&p_a, "t14", "t15").unwrap();
+    let _ = primer.logit_diff(&p_b, "t14", "t15").unwrap();
+
+    let trig_l3 = ConditionalDlaSpec {
+        op: ThresholdOp::Gt,
+        threshold: -1e6,
+        band_tol: None,
+        layers: Some(CaptureLayers::One(3)),
+        top_columns: Some(6),
+        top_heads: Some(4),
+        top_channels: None,
+    };
+
+    // 1. Plain `logit_diff` with warm L1 resume + prefix_len > 0 child hitting L3 ephemeral tap.
+    let mut s_plain = Session::new();
+    s_plain.set_base_cache_dir(Some(base_cache.clone()));
+    s_plain
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s_plain
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1))).unwrap())
+        .unwrap();
+    let plan = s_plain.plan_batch_prefix_trie(&[&p_a, &p_b]).unwrap();
+    s_plain.set_planned_prefixes(plan.shared_prefixes.into_iter().map(|(p, _)| p).collect());
+    let _ = s_plain.logit_diff(&p_a, "t14", "t15").unwrap();
+    let rb = s_plain
+        .logit_diff_with_conditional_dla(&p_b, "t14", "t15", Some(&trig_l3))
+        .unwrap();
+    assert_eq!(rb.resume_layer, Some(1));
+    let db = rb.dla.as_ref().expect("L3 conditional DLA must trigger");
+    assert_eq!(
+        db.resume_layer,
+        Some(3),
+        "prefix_len > 0 child must resume DLA at tapped L3, not fall back to L1"
+    );
+    assert_eq!(
+        db.exact_logit_diff.to_bits(),
+        exp_plain.exact_logit_diff.to_bits()
+    );
+    assert_eq!(db.layers, exp_plain.layers);
+    assert_eq!(db.top_columns, exp_plain.top_columns);
+    assert_eq!(db.top_heads, exp_plain.top_heads);
+
+    // 2. `diff_logit_diff` on a fresh ref_cache (so `ov_l1` isn't already `candidate_cached`
+    //    from Part 1) sharing the warm L1 `base_cache` + prefix_len > 0 child hitting L3 tap.
+    let ref_cache_diff = dir.path().join("ref_cache_diff");
+    let mut s_diff = Session::new();
+    s_diff.set_base_cache_dir(Some(base_cache));
+    s_diff.set_ref_cache_dir(Some(ref_cache_diff));
+    s_diff
+        .execute(&parse(&format!(r#"USE "{}";"#, q(&vindex))).unwrap())
+        .unwrap();
+    s_diff
+        .execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ov_l1))).unwrap())
+        .unwrap();
+    let plan = s_diff.plan_batch_prefix_trie(&[&p_a, &p_b]).unwrap();
+    s_diff.set_planned_prefixes(plan.shared_prefixes.into_iter().map(|(p, _)| p).collect());
+    let _ = s_diff.diff_logit_diff(&p_a, "t14", "t15").unwrap();
+    let rdb = s_diff
+        .diff_logit_diff_with_conditional_dla(&p_b, "t14", "t15", Some(&trig_l3))
+        .unwrap();
+    assert_eq!(rdb.resume_layer, Some(1));
+    let ddb = rdb
+        .dla
+        .as_ref()
+        .expect("L3 conditional DIFF DLA must trigger");
+    assert_eq!(
+        ddb.resume_layer,
+        Some(3),
+        "prefix_len > 0 child in DIFF LOGIT DIFF must resume Cand DLA at tapped L3"
+    );
+    assert_eq!(
+        ddb.candidate_logit_diff.to_bits(),
+        exp_diff.candidate_logit_diff.to_bits()
+    );
+    assert_eq!(ddb.layer_deltas, exp_diff.layer_deltas);
+    assert_eq!(ddb.head_deltas, exp_diff.head_deltas);
+    assert_eq!(ddb.column_deltas, exp_diff.column_deltas);
+}

@@ -305,7 +305,7 @@ pub(super) fn compute_dla_on(
     let resume_last = ckpt_opts
         .resume_from
         .as_ref()
-        .and_then(|(_, ckpt)| ckpt.rows.last());
+        .and_then(|(_, ckpt)| ckpt.last_row());
     let pre_final = if plan.layers.is_empty() {
         trav.h_emb
             .clone()

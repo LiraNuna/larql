@@ -9,7 +9,7 @@ use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, Prep
 
 pub(crate) use super::overrides_util::{
     capture_layer_residual, compose_overrides, confirm_patched_weights_ran, encode_raw_prompt,
-    execution_overrides, top_k_probs, v3_continuation,
+    execution_overrides, top_k_probs, v3_continuation, DlaResumeCheckpoint,
 };
 use super::V3Runtime;
 

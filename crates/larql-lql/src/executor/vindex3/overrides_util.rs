@@ -11,8 +11,64 @@ use larql_vindex::format::vindex3::opplan::exec::continuation_registry::{
 };
 use larql_vindex::tokenizers::Tokenizer;
 
-use super::V3Runtime;
+use super::{BaseLayerCheckpoint, V3Runtime};
 use crate::error::LqlError;
+
+/// Resumption payload for a DLA traversal entering at `next_layer = rl`:
+/// - `Full`: full `[seq_len][hidden]` residual rows at layer `rl` (may still reuse a cached
+///   prefix KV snapshot in `PrefixStateCache`).
+/// - `SuffixWithKv`: only the `prompt_ids[prefix_len..]` residual rows at layer `rl`, paired
+///   with the exact `CanonicalKvState` at `seq_len == prefix_len` already populated through
+///   layers `>= rl` (captured directly during Stage-1 prefix-trie execution).
+#[derive(Clone)]
+pub(crate) enum DlaResumeCheckpoint {
+    Full(std::sync::Arc<BaseLayerCheckpoint>),
+    SuffixWithKv {
+        prefix_len: usize,
+        suffix_rows: Vec<Vec<f32>>,
+        kv_at_prefix: larql_kv::CanonicalKvState,
+        emb_last: Option<Vec<f32>>,
+        post_attn_last: Vec<Vec<f32>>,
+        post_layer_last: Vec<Vec<f32>>,
+    },
+}
+
+impl DlaResumeCheckpoint {
+    pub(crate) fn last_row(&self) -> Option<&Vec<f32>> {
+        match self {
+            Self::Full(c) => c.rows.last(),
+            Self::SuffixWithKv { suffix_rows, .. } => suffix_rows.last(),
+        }
+    }
+
+    pub(crate) fn emb_last(&self) -> Option<&Vec<f32>> {
+        match self {
+            Self::Full(c) => c.emb_last.as_ref(),
+            Self::SuffixWithKv { emb_last, .. } => emb_last.as_ref(),
+        }
+    }
+
+    pub(crate) fn post_attn_last(&self) -> &[Vec<f32>] {
+        match self {
+            Self::Full(c) => &c.post_attn_last,
+            Self::SuffixWithKv { post_attn_last, .. } => post_attn_last,
+        }
+    }
+
+    pub(crate) fn post_layer_last(&self) -> &[Vec<f32>] {
+        match self {
+            Self::Full(c) => &c.post_layer_last,
+            Self::SuffixWithKv {
+                post_layer_last, ..
+            } => post_layer_last,
+        }
+    }
+
+    pub(crate) fn satisfies_dla_layers(&self, rl: usize, req_layers: &[usize]) -> bool {
+        req_layers.iter().all(|&l| l >= rl)
+            || (self.post_attn_last().len() == rl && self.post_layer_last().len() == rl)
+    }
+}
 
 /// Insert into a bounded RAM cache, evicting at most one existing entry instead of clearing
 /// the entire map (which would drop concurrent workers' in-flight prefix entries).
