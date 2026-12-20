@@ -260,7 +260,7 @@ impl Session {
         let mut total_flips = 0usize;
         let mut total_bflips = 0usize;
         let mut max_abs_ld = 0.0f32;
-        let mut max_p99_ld = 0.0f32;
+        let mut pooled_abs_diffs: Vec<f32> = Vec::new();
         let mut total_ulp_exceed = 0usize;
         let mut max_eros = f32::NEG_INFINITY;
         let mut ram_hits = 0usize;
@@ -278,9 +278,7 @@ impl Session {
             if rep.max_abs_logit_diff > max_abs_ld {
                 max_abs_ld = rep.max_abs_logit_diff;
             }
-            if rep.p99_abs_logit_diff > max_p99_ld {
-                max_p99_ld = rep.p99_abs_logit_diff;
-            }
+            pooled_abs_diffs.extend_from_slice(&rep.pos_max_abs_logit_diffs);
             total_ulp_exceed += rep.bf16_ulp_exceed_count;
             if rep.max_margin_erosion > max_eros {
                 max_eros = rep.max_margin_erosion;
@@ -310,6 +308,14 @@ impl Session {
             max_eros = 0.0;
         }
 
+        let pooled_p99_ld = if pooled_abs_diffs.is_empty() {
+            0.0
+        } else {
+            pooled_abs_diffs.sort_by(|a, b| a.total_cmp(b));
+            let idx = ((pooled_abs_diffs.len().saturating_sub(1)) as f64 * 0.99).round() as usize;
+            pooled_abs_diffs[idx.min(pooled_abs_diffs.len() - 1)]
+        };
+
         Ok(DiffSeqKlBatchReport {
             items_scored: n,
             workers_used: workers,
@@ -320,7 +326,7 @@ impl Session {
             total_top1_flips: total_flips,
             total_borderline_flips: total_bflips,
             max_abs_logit_diff: max_abs_ld,
-            p99_abs_logit_diff: max_p99_ld,
+            p99_abs_logit_diff: pooled_p99_ld,
             total_bf16_ulp_exceed: total_ulp_exceed,
             max_margin_erosion: max_eros,
             ref_ram_hits: ram_hits,

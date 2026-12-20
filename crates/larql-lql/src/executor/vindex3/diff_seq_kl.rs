@@ -105,6 +105,8 @@ pub struct DiffSeqKlReport {
     pub top_divergences: Vec<SeqKlPosition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_token: Vec<SeqKlPosition>,
+    #[serde(skip)]
+    pub(super) pos_max_abs_logit_diffs: Vec<f32>,
     pub elapsed_ms: f64,
 }
 
@@ -475,7 +477,7 @@ pub(super) fn diff_seq_kl_with_resolved(
     let p90_idx = ((positions_scored.saturating_sub(1)) as f64 * 0.90).round() as usize;
     let p90_kl = kls[p90_idx.min(kls.len() - 1)];
     abs_diffs.sort_by(|a, b| a.total_cmp(b));
-    let p99_idx = ((positions_scored.saturating_sub(1)) as f64 * 0.99).ceil() as usize;
+    let p99_idx = ((positions_scored.saturating_sub(1)) as f64 * 0.99).round() as usize;
     let p99_abs_logit_diff = abs_diffs[p99_idx.min(abs_diffs.len() - 1)];
     let mean_kl = kl_sum / positions_scored as f64;
     let mean_jsd = jsd_sum / positions_scored as f64;
@@ -578,6 +580,7 @@ pub(super) fn diff_seq_kl_with_resolved(
         worst_margin_erosions: erosion_rows,
         top_divergences,
         per_token,
+        pos_max_abs_logit_diffs: abs_diffs,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }

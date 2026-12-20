@@ -66,7 +66,9 @@ impl DlaResumeCheckpoint {
 
     pub(crate) fn satisfies_dla_layers(&self, rl: usize, req_layers: &[usize]) -> bool {
         req_layers.iter().all(|&l| l >= rl)
-            || (self.post_attn_last().len() == rl && self.post_layer_last().len() == rl)
+            || (self.emb_last().is_some()
+                && self.post_attn_last().len() == rl
+                && self.post_layer_last().len() == rl)
     }
 }
 

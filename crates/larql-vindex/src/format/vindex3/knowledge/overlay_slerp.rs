@@ -393,23 +393,21 @@ pub fn slerp_external_overlays(
     let mut tensors = Vec::new();
     let mut operand_refs = BTreeMap::new();
     let mut overrides = OperandOverrides::new();
-    let mut unchanged_skipped = 0usize;
     for res in built {
-        match res? {
-            None => unchanged_skipped += 1,
-            Some((key, refs, live)) => {
-                for operand in &refs {
-                    overrides.replace_bf16_overlay(operand, Arc::clone(&live.bytes))?;
-                }
-                operand_refs.insert(key, refs);
-                tensors.push(live);
+        if let Some((key, refs, live)) = res? {
+            for operand in &refs {
+                overrides.replace_bf16_overlay(operand, Arc::clone(&live.bytes))?;
             }
+            operand_refs.insert(key, refs);
+            tensors.push(live);
         }
     }
 
     let total_scanned = primary_ov
         .total_scanned
-        .max(donor_ov.map_or(0, |d| d.total_scanned));
+        .max(donor_ov.map_or(0, |d| d.total_scanned))
+        .max(catalog.locations.len());
+    let unchanged_skipped = total_scanned.saturating_sub(tensors.len());
     let integrity = compute_overlay_integrity_stats(plan, &catalog, &seg_mmaps, &tensors);
     let original_tensors = tensors.clone();
     let label = match donor_ov {
@@ -492,6 +490,20 @@ fn build_tensor_roles(plan: &ComponentOpPlan) -> BTreeMap<TensorKey, (Option<usi
         let mut insert = |op: &OperandRef, role: TensorRole| {
             map.insert((op.object.clone(), op.tensor.clone()), (Some(l), role));
         };
+        for norm in [
+            &lp.pre_attention_norm,
+            &lp.post_attention_norm,
+            &lp.pre_ffn_norm,
+            &lp.post_ffn_norm,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            insert(&norm.weight, TensorRole::Other);
+        }
+        if let Some(ref ls) = lp.layer_scale {
+            insert(ls, TensorRole::Other);
+        }
         match &lp.attention {
             LayerAttention::Softmax(a) => {
                 let role = if a.window.is_some() {

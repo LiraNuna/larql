@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use larql_inference::vindex3::OperandOverrides;
 use larql_vindex::format::vindex3::knowledge::{
@@ -60,18 +60,19 @@ pub(crate) struct ResumeParentSlot {
     pub key: PreparedCacheKey,
     pub state_fp: String,
     pub overlay: Arc<ExternalWeightOverlay>,
-    operands: OnceLock<Arc<PreparedOperands>>,
+    operands: Mutex<Option<Arc<PreparedOperands>>>,
 }
 
 impl ResumeParentSlot {
     /// Lazily lower `PreparedOperands` for this resume parent (reusing untouched Base tensors)
-    /// and cache them inside the slot for any subsequent `warm_resume_layer` or `diff_resume_dla`.
+    /// under a single mutex so concurrent `--batch-workers` never lower duplicate copies.
     pub(crate) fn ensure_operands(
         &self,
         runtime: &V3Runtime,
         prepared_cache: &PreparedCache,
     ) -> Result<Arc<PreparedOperands>, LqlError> {
-        if let Some(ops) = self.operands.get() {
+        let mut guard = self.operands.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ops) = guard.as_ref() {
             return Ok(Arc::clone(ops));
         }
         let (base_ops, _) = prepared_operands_for_base(runtime, prepared_cache)?;
@@ -90,7 +91,7 @@ impl ResumeParentSlot {
             )
             .map_err(|e| LqlError::exec("resume_overlay prepare operands failed", e))?,
         );
-        let _ = self.operands.set(Arc::clone(&ops));
+        *guard = Some(Arc::clone(&ops));
         Ok(ops)
     }
 
@@ -242,7 +243,7 @@ impl Session {
             key,
             state_fp,
             overlay: arc_ov,
-            operands: OnceLock::new(),
+            operands: Mutex::new(None),
         });
         Ok(summary)
     }

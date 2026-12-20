@@ -110,22 +110,38 @@ pub(super) fn push_head_freeze_slices(
         .ok_or_else(|| VindexError::Parse(format!("layer {layer} is not softmax attention")))?;
     let hd = attn.head_dim;
     let range: Vec<usize> = (head * hd..(head + 1) * hd).collect();
+    let fused_q_gate = attn
+        .output_gate
+        .as_ref()
+        .is_some_and(|g| g.spec.source == larql_models::config::GateSource::FusedQueryProjection);
+    let q_range: Vec<usize> = if fused_q_gate {
+        (head * 2 * hd..(head + 1) * 2 * hd).collect()
+    } else {
+        range.clone()
+    };
     out.entry((attn.q.object.clone(), attn.q.tensor.clone()))
         .or_default()
-        .push(SliceAxis::Rows(range.clone()));
+        .push(SliceAxis::Rows(q_range.clone()));
+    if let Some(ref qb) = attn.q_bias {
+        out.entry((qb.object.clone(), qb.tensor.clone()))
+            .or_default()
+            .push(SliceAxis::Rows(q_range));
+    }
     out.entry((attn.o.object.clone(), attn.o.tensor.clone()))
         .or_default()
         .push(SliceAxis::Columns(range.clone()));
     if let Some(ref gate) = attn.output_gate {
-        let gp = &gate.projection;
-        let rows = if gp.shape.first().copied() == Some(attn.num_q_heads) {
-            vec![head]
-        } else {
-            range
-        };
-        out.entry((gp.object.clone(), gp.tensor.clone()))
-            .or_default()
-            .push(SliceAxis::Rows(rows));
+        if !fused_q_gate {
+            let gp = &gate.projection;
+            let rows = if gp.shape.first().copied() == Some(attn.num_q_heads) {
+                vec![head]
+            } else {
+                range
+            };
+            out.entry((gp.object.clone(), gp.tensor.clone()))
+                .or_default()
+                .push(SliceAxis::Rows(rows));
+        }
     }
     Ok(())
 }
@@ -145,10 +161,20 @@ pub(super) fn push_kv_freeze_slices(
     out.entry((attn.k.object.clone(), attn.k.tensor.clone()))
         .or_default()
         .push(SliceAxis::Rows(range.clone()));
+    if let Some(ref kb) = attn.k_bias {
+        out.entry((kb.object.clone(), kb.tensor.clone()))
+            .or_default()
+            .push(SliceAxis::Rows(range.clone()));
+    }
     if !attn.v_from_k {
         out.entry((attn.v.object.clone(), attn.v.tensor.clone()))
             .or_default()
-            .push(SliceAxis::Rows(range));
+            .push(SliceAxis::Rows(range.clone()));
+        if let Some(ref vb) = attn.v_bias {
+            out.entry((vb.object.clone(), vb.tensor.clone()))
+                .or_default()
+                .push(SliceAxis::Rows(range));
+        }
     }
     Ok(())
 }
@@ -238,8 +264,12 @@ pub(super) fn compute_merged_bf16(
                         om.to_degrees()
                     )));
                 }
-                let so = om.sin();
-                (((1.0 - t) * om).sin() / so, (t * om).sin() / so)
+                if om > std::f64::consts::PI - 1e-4 {
+                    (1.0 - t, t)
+                } else {
+                    let so = om.sin();
+                    (((1.0 - t) * om).sin() / so, (t * om).sin() / so)
+                }
             } else if om > std::f64::consts::PI - 1e-4 {
                 (1.0 - t, t)
             } else {
@@ -294,9 +324,23 @@ pub(super) fn pin_slices_to_base(
         match slice {
             SliceAxis::All => out_bytes.copy_from_slice(base_bf16),
             SliceAxis::Rows(rows_idx) => {
+                if shape.len() == 1 {
+                    let dim = shape[0];
+                    for &r in rows_idx {
+                        if r >= dim {
+                            return Err(VindexError::Parse(format!(
+                                "slerp_overlays index {r} out of range for 1-D `{tensor_name}` {shape:?}"
+                            )));
+                        }
+                        let off = r * 2;
+                        out_bytes[off] = base_bf16[off];
+                        out_bytes[off + 1] = base_bf16[off + 1];
+                    }
+                    continue;
+                }
                 if shape.len() != 2 {
                     return Err(VindexError::Parse(format!(
-                        "slerp_overlays row freeze requires 2-D tensor, got `{tensor_name}` {shape:?}"
+                        "slerp_overlays row freeze requires 1-D or 2-D tensor, got `{tensor_name}` {shape:?}"
                     )));
                 }
                 let (rows, cols) = (shape[0], shape[1]);

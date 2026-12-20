@@ -212,20 +212,28 @@ impl super::V3ReadOnlyView<'_> {
         })?;
         let ref_state = slot.to_diff_ref_state(self.runtime, self.prepared_cache)?;
         let auto_layers: Option<CaptureLayers> = if layers.is_none() {
+            let soft_prompt = self.prepared_cache.soft_prompt();
             let (cand_ops, cand_overrides, cand_key) =
                 prepared_operands_for_session(self.runtime, self.overlay, self.prepared_cache)?;
             let n_layers = self.runtime.plan().layers.len();
-            let dl = first_dirty_layer_between(
-                self.runtime,
-                &cand_ops,
-                cand_overrides.as_ref(),
-                cand_key.as_ref(),
-                &ref_state,
-            );
-            match dl {
-                Some(l) if l < n_layers => Some(CaptureLayers::Many((l..n_layers).collect())),
-                _ if n_layers > 0 => Some(CaptureLayers::One(n_layers - 1)),
-                _ => None,
+            if soft_prompt.is_some() || cand_key.is_none() {
+                None
+            } else if cand_key.as_ref() == Some(&ref_state.key) {
+                (n_layers > 0).then(|| CaptureLayers::One(n_layers - 1))
+            } else {
+                match first_dirty_layer_between(
+                    self.runtime,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    &ref_state,
+                ) {
+                    Some(l) if l < n_layers => Some(CaptureLayers::Many((l..n_layers).collect())),
+                    Some(_) if n_layers > 0 => Some(CaptureLayers::One(n_layers - 1)),
+                    // Differing keys with `None` means L00 / embed_tokens / unmapped tensor changed:
+                    // attribute all layers rather than dropping 0..n_layers-1.
+                    _ => None,
+                }
             }
         } else {
             None

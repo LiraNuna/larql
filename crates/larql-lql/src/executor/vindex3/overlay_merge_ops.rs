@@ -325,19 +325,19 @@ impl Session {
         )
         .map_err(|e| LqlError::exec("detect_modified_ffn_slots failed", e))?;
         if modified.is_empty() {
-            return Err(LqlError::Execution(format!(
-                "zero_modified_ffn_slots: active overlay has zero modified FFN slots on layer {target_layer} vs anchor"
-            )));
+            return Ok((Vec::new(), cand_ov.summary()));
         }
         let patches: Vec<FfnSlotPatch> = modified
             .iter()
             .copied()
             .map(FfnSlotPatch::zero_slot)
             .collect();
+        // Mount zero-slot patches on `&cand_ov` (not `anchor_arc`) so non-`target_layer`
+        // weights on the active candidate are preserved intact.
         let zeroed = mount_ffn_slots_on_overlay(
             path,
             runtime.plan(),
-            anchor_arc.as_deref(),
+            Some(&cand_ov),
             target_layer,
             &patches,
             pin_ballast,

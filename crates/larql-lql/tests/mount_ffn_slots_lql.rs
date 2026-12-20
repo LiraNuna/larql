@@ -424,4 +424,25 @@ fn mount_ffn_slots_matches_materialized_checkpoint_pins_ballast_and_zeroes_modif
         .zero_modified_ffn_slots(Some("resume_ref"), Some(3), true)
         .unwrap();
     assert_eq!(detected_one, vec![3]);
+
+    // Regression: zeroing L3 slots vs `base` preserves L2 weights on `cand_ov` (never wipes L2!).
+    let (detected_vs_base, zsum_base) = sess
+        .zero_modified_ffn_slots(Some("base"), Some(3), true)
+        .unwrap();
+    assert_eq!(detected_vs_base, vec![3]);
+    assert!(
+        zsum_base.per_layer_ffn_frob.get(&2).copied().unwrap_or(0.0) > 1e-3,
+        "zero_modified_ffn_slots must preserve candidate L2 FFN weights, got {:?}",
+        zsum_base.per_layer_ffn_frob
+    );
+
+    // Regression: non-finite bf16_u16 (NaN / Inf) is rejected cleanly.
+    let mut bad_patch = FfnSlotPatch::zero_slot(5);
+    bad_patch.zero = false;
+    bad_patch.w2_bf16_u16 = Some(vec![0x7f80u16; HIDDEN]); // +Inf in BF16
+    assert!(
+        sess.mount_ffn_slots(Some("resume_ref"), Some(3), &[bad_patch], true, 0.0, None,)
+            .is_err(),
+        "expected non-finite bf16_u16 to be rejected"
+    );
 }

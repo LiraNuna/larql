@@ -265,9 +265,9 @@ pub(super) fn exec_probe(
                 .as_deref()
                 .ok_or_else(|| format!("`{op}` requires `prompt`"))?;
             if rec.pairs.is_some() || rec.positions.is_some() {
-                if rec.dla_if.is_some() || rec.attn_spans.is_some() {
+                if rec.dla_if.is_some() || rec.attn_spans.is_some() || rec.resume_dla_if.is_some() {
                     return Err(format!(
-                        "`{op}` does not support `dla_if`/`attn_spans` together with multi-pair `pairs`/`positions`"
+                        "`{op}` does not support `dla_if`/`attn_spans`/`resume_dla_if` together with multi-pair `pairs`/`positions`"
                     ));
                 }
                 let pairs = parse_pairs(rec)?;

@@ -21,7 +21,8 @@ pub(crate) struct PreparedCacheKey {
 }
 
 impl PreparedCacheKey {
-    pub(crate) fn from_patched(patched_tensors: Vec<(String, String)>) -> Self {
+    pub(crate) fn from_patched(mut patched_tensors: Vec<(String, String)>) -> Self {
+        patched_tensors.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         Self { patched_tensors }
     }
 

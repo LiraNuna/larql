@@ -18,9 +18,7 @@ use super::live_weights::{LiveTensor, LiveWeightView};
 use super::overlay_interference::{bf16_to_f64, load_base_f32, map_segments, TensorKey};
 use super::overlay_slerp::f32_to_bf16_rne;
 use super::overlay_stats::compute_overlay_integrity_stats;
-use super::overlay_stats_math::{
-    find_ballast_rows_with, BALLAST_NORM_EPS, REL_BALLAST_MEDIAN_FRAC,
-};
+use super::overlay_stats_math::find_ballast_rows_with;
 use crate::error::VindexError;
 use crate::format::vindex3::opplan::exec::operands::OperandOverrides;
 use crate::format::vindex3::opplan::{ComponentOpPlan, FfnOp, LayerFfn, OperandRef};
@@ -326,6 +324,32 @@ pub fn mount_ffn_slots_on_overlay(
             ffn.down.shape
         ))
     })?;
+    if ffn.up.shape != [inter, hidden] {
+        return Err(VindexError::Parse(format!(
+            "mount_ffn_slots: layer {layer} FFN up shape {:?} != [{inter}, {hidden}]",
+            ffn.up.shape
+        )));
+    }
+    if let Some(ref g) = ffn.gate {
+        if g.shape != [inter, hidden] {
+            return Err(VindexError::Parse(format!(
+                "mount_ffn_slots: layer {layer} FFN gate shape {:?} != [{inter}, {hidden}]",
+                g.shape
+            )));
+        }
+    }
+    if !ballast_abs.is_finite() || ballast_abs < 0.0 {
+        return Err(VindexError::Parse(format!(
+            "mount_ffn_slots: ballast_abs must be finite and >= 0, got {ballast_abs}"
+        )));
+    }
+    if let Some(rel) = ballast_rel {
+        if !rel.is_finite() || rel < 0.0 {
+            return Err(VindexError::Parse(format!(
+                "mount_ffn_slots: ballast_rel must be finite and >= 0, got {rel}"
+            )));
+        }
+    }
 
     let mut seen = BTreeSet::new();
     for p in slots {
@@ -402,14 +426,11 @@ pub fn mount_ffn_slots_on_overlay(
     };
 
     // Determine ballast rows for `down` (`w2`) from `post_ffn_norm`.
-    let ballast_rows: BTreeSet<usize> = if pin_ballast {
+    let want_ballast = pin_ballast && (ballast_rel.is_some() || ballast_abs > 0.0);
+    let ballast_rows: BTreeSet<usize> = if want_ballast {
         if let Some(ref post_ffn) = plan.layers[layer].post_ffn_norm {
-            let abs_t = if ballast_abs > 0.0 {
-                ballast_abs as f32
-            } else {
-                BALLAST_NORM_EPS
-            };
-            let rel_f = ballast_rel.unwrap_or(REL_BALLAST_MEDIAN_FRAC as f64) as f32;
+            let abs_t = ballast_abs as f32;
+            let rel_f = ballast_rel.unwrap_or(0.0) as f32;
             let (abs_r, rel_r) =
                 find_ballast_rows_with(post_ffn, &catalog, &seg_mmaps, abs_t, rel_f);
             if ballast_rel.is_some() {
@@ -445,6 +466,19 @@ pub fn mount_ffn_slots_on_overlay(
         .map(|(k, b)| init_buf(k, b));
     let mut up_buf = init_buf(&up_key, &up_base);
     let mut down_buf = init_buf(&down_key, &down_base);
+    let expected_bytes = inter
+        .checked_mul(hidden)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| VindexError::Parse("mount_ffn_slots: tensor byte size overflow".into()))?;
+    if up_buf.len() != expected_bytes
+        || down_buf.len() != expected_bytes
+        || down_base.len() != expected_bytes
+        || gate_buf.as_ref().is_some_and(|b| b.len() != expected_bytes)
+    {
+        return Err(VindexError::Parse(format!(
+            "mount_ffn_slots: layer {layer} FFN buffer byte length mismatch (expected {expected_bytes})"
+        )));
+    }
 
     for p in slots {
         let s = p.slot;
@@ -603,14 +637,23 @@ fn resolve_slot_vec_bf16(
             )));
         }
         let mut out = Vec::with_capacity(hidden * 2);
-        if (scale - 1.0).abs() == 0.0 {
-            for &bits in u16s {
-                out.extend_from_slice(&bits.to_le_bytes());
+        for &bits in u16s {
+            let le = bits.to_le_bytes();
+            let raw = bf16_to_f64(le[0], le[1]);
+            if !raw.is_finite() {
+                return Err(VindexError::Parse(format!(
+                    "mount_ffn_slots: non-finite bf16_u16 value in slot {slot} `{field}`"
+                )));
             }
-        } else {
-            for &bits in u16s {
-                let le = bits.to_le_bytes();
-                let v = (bf16_to_f64(le[0], le[1]) * scale) as f32;
+            if (scale - 1.0).abs() == 0.0 {
+                out.extend_from_slice(&le);
+            } else {
+                let v = (raw * scale) as f32;
+                if !v.is_finite() {
+                    return Err(VindexError::Parse(format!(
+                        "mount_ffn_slots: scaled value overflow in slot {slot} `{field}`"
+                    )));
+                }
                 out.extend_from_slice(&f32_to_bf16_rne(v).to_le_bytes());
             }
         }
@@ -631,6 +674,11 @@ fn resolve_slot_vec_bf16(
                 )));
             }
             let scaled = (v as f64 * scale) as f32;
+            if !scaled.is_finite() {
+                return Err(VindexError::Parse(format!(
+                    "mount_ffn_slots: scaled value overflow in slot {slot} `{field}`"
+                )));
+            }
             out.extend_from_slice(&f32_to_bf16_rne(scaled).to_le_bytes());
         }
         return Ok(Some(out));

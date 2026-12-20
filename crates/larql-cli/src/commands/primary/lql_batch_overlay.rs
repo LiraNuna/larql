@@ -6,7 +6,8 @@ use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
-    load_ffn_slot_patches_from_safetensors, FfnSlotPatch, SlerpMode, SlerpRule, SlerpSpec,
+    load_ffn_slot_patches_from_safetensors, FfnSlotPatch, ResumeDlaSpec, SlerpMode, SlerpRule,
+    SlerpSpec,
 };
 use larql_lql::Session;
 use serde_json::{json, Value};
@@ -25,10 +26,8 @@ pub(super) fn exec_overlay_op(
         "assert_frozen" => Some(exec_assert_frozen(session, rec)),
         "warm_resume_ref" | "warm_resume_layer" => Some(exec_warm_resume_layer(session, rec)),
         "slerp_overlays" => Some(exec_slerp_overlays(session, rec)),
-        "mount_ffn_slots" | "mount_l23_slots" => Some(exec_mount_ffn_slots(session, rec)),
-        "zero_modified_ffn_slots" | "zero_modified_l23_slots" => {
-            Some(exec_zero_modified_ffn_slots(session, rec))
-        }
+        "mount_ffn_slots" => Some(exec_mount_ffn_slots(session, rec)),
+        "zero_modified_ffn_slots" => Some(exec_zero_modified_ffn_slots(session, rec)),
         "diff_resume_dla" => Some(exec_diff_resume_dla(session, rec)),
         _ => None,
     }
@@ -248,4 +247,143 @@ fn exec_zero_modified_ffn_slots(session: &mut Session, rec: &ProbeRecord) -> Res
         obj.insert("zeroed_slots".to_string(), json!(zeroed_slots));
     }
     attach_optional_frozen(session, rec, val)
+}
+
+pub(super) fn parse_resume_dla_spec(rec: &ProbeRecord) -> Result<Option<ResumeDlaSpec>, String> {
+    let Some(ref raw) = rec.resume_dla_if else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    if let Some(b) = raw.as_bool() {
+        if !b {
+            return Ok(None);
+        }
+        return Ok(Some(ResumeDlaSpec {
+            on_breach: true,
+            max_drift: Some(0.05),
+            drop_dir: None,
+            layers: None,
+            top_columns: Some(16),
+            top_heads: Some(16),
+            top_channels: Some(8),
+        }));
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "`resume_dla_if` must be a boolean or JSON object".to_string())?;
+    let on_breach = match obj.get("on_breach") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("`resume_dla_if.on_breach` must be a boolean".to_string()),
+    };
+    let max_drift = match obj.get("max_drift").or_else(|| obj.get("drop_threshold")) {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| "`resume_dla_if.max_drift` must be a finite number".to_string())?;
+            if !f.is_finite() || f < 0.0 {
+                return Err("`resume_dla_if.max_drift` must be finite and >= 0".to_string());
+            }
+            Some(f)
+        }
+    };
+    let drop_dir = match obj.get("drop_dir").or_else(|| obj.get("direction")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
+            "drop" | "down" | "le" | "lt" | "neg" => Some(-1),
+            "rise" | "up" | "ge" | "gt" | "pos" => Some(1),
+            "both" | "abs" | "any" => None,
+            other => {
+                return Err(format!(
+                    "invalid `resume_dla_if.drop_dir` `{other}` (expected drop, rise, or both)"
+                ));
+            }
+        },
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(-1) => Some(-1),
+            Some(1) => Some(1),
+            Some(0) => None,
+            _ => {
+                return Err(
+                    "invalid numeric `resume_dla_if.drop_dir` (expected -1, 0, or 1)".to_string(),
+                )
+            }
+        },
+        Some(_) => {
+            return Err("`resume_dla_if.drop_dir` must be a string or integer (-1/0/1)".to_string())
+        }
+    };
+    let parse_pos_u32 =
+        |v: Option<&Value>, field: &str, default: Option<u32>| -> Result<Option<u32>, String> {
+            match v {
+                None | Some(Value::Null) => Ok(default),
+                Some(val) => {
+                    let n = val.as_u64().ok_or_else(|| {
+                        format!("`resume_dla_if.{field}` must be a positive integer")
+                    })?;
+                    if n == 0 || n > u32::MAX as u64 {
+                        return Err(format!("`resume_dla_if.{field}` must be >= 1"));
+                    }
+                    Ok(Some(n as u32))
+                }
+            }
+        };
+    let layers = parse_layers(obj.get("layers"))?;
+    let top_columns = parse_pos_u32(
+        obj.get("top_columns").or_else(|| obj.get("top_neurons")),
+        "top_columns",
+        Some(16),
+    )?;
+    let top_heads = parse_pos_u32(obj.get("top_heads"), "top_heads", Some(16))?;
+    let top_channels = parse_pos_u32(obj.get("top_channels"), "top_channels", None)?;
+    Ok(Some(ResumeDlaSpec {
+        on_breach,
+        max_drift,
+        drop_dir,
+        layers,
+        top_columns,
+        top_heads,
+        top_channels,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ballast_rel_explicit_null_is_preserved_as_some_null() {
+        let omitted: ProbeRecord =
+            serde_json::from_str(r#"{"op":"slerp_overlays","primary":"a"}"#).unwrap();
+        assert!(omitted.ballast_rel.is_none());
+
+        let explicit_null: ProbeRecord =
+            serde_json::from_str(r#"{"op":"slerp_overlays","primary":"a","ballast_rel":null}"#)
+                .unwrap();
+        assert_eq!(explicit_null.ballast_rel, Some(Value::Null));
+
+        let num: ProbeRecord =
+            serde_json::from_str(r#"{"op":"mount_ffn_slots","ballast_rel":0.05}"#).unwrap();
+        assert_eq!(num.ballast_rel, Some(json!(0.05)));
+    }
+
+    #[test]
+    fn parse_resume_dla_spec_rejects_invalid_types_and_zero_top_k() {
+        let bad_dir: ProbeRecord =
+            serde_json::from_str(r#"{"op":"logit_diff","resume_dla_if":{"drop_dir":true}}"#)
+                .unwrap();
+        assert!(parse_resume_dla_spec(&bad_dir).is_err());
+
+        let zero_heads: ProbeRecord =
+            serde_json::from_str(r#"{"op":"logit_diff","resume_dla_if":{"top_heads":0}}"#).unwrap();
+        assert!(parse_resume_dla_spec(&zero_heads).is_err());
+
+        let bad_cols: ProbeRecord =
+            serde_json::from_str(r#"{"op":"logit_diff","resume_dla_if":{"top_columns":"abc"}}"#)
+                .unwrap();
+        assert!(parse_resume_dla_spec(&bad_cols).is_err());
+    }
 }

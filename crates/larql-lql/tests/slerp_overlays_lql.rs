@@ -518,4 +518,33 @@ fn tiered_slerp_pins_ballast_freezes_hubs_resets_layer_and_matches_endpoints() {
         err.to_string().contains("obtuse"),
         "expected obtuse rejection, got: {err}"
     );
+
+    // 7. Regression: antipodal vectors under `slerp_raw` + `allow_obtuse = true` fall back
+    // cleanly to LERP instead of dividing by `sin(PI)` and overflowing to ±Inf.
+    let anti_sum = sess
+        .slerp_overlays(
+            &dir_a.display().to_string(),
+            Some(&dir_opp.display().to_string()),
+            &SlerpSpec {
+                default_mode: SlerpMode::Lerp,
+                default_t: 0.5,
+                rules: vec![SlerpRule {
+                    layers: Some(vec![2]),
+                    layer_min: None,
+                    layer_max: None,
+                    components: vec![SlerpComponentFilter::FfnDown],
+                    mode: SlerpMode::SlerpRaw,
+                    t: 0.5,
+                    ignore_other: false,
+                    allow_obtuse: true,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        anti_sum.delta_frobenius_norm.is_finite(),
+        "antipodal slerp_raw with allow_obtuse must stay finite, got {}",
+        anti_sum.delta_frobenius_norm
+    );
 }

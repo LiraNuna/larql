@@ -403,6 +403,7 @@ pub(super) fn compute_dla_on(
     } else {
         trav.h_emb
             .as_deref()
+            .or(h_emb_fallback.as_deref())
             .ok_or_else(|| LqlError::Execution("DLA: embedding state was not captured".into()))?
     };
     let mut cum = if start_l > 0 {

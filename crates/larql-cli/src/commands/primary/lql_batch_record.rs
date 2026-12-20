@@ -2,12 +2,22 @@
 
 use larql_lql::operations::{
     AttnKeySpan, AttnSpanProbeSpec, BlendComponent, ConditionalDlaSpec, FrozenSpec,
-    GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, ResumeDlaSpec, SeqKlTeacher, ThresholdOp,
+    GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+pub(super) use super::lql_batch_overlay::parse_resume_dla_spec;
 use super::lql_batch_parse::{parse_layers, parse_optional_layer_vec};
+
+/// Deserialize a field that may be omitted (`None`) OR explicitly present as JSON `null`
+/// (`Some(Value::Null)`), unlike standard `Option<Value>` which collapses `null` into `None`.
+fn deserialize_present_value<'de, D>(de: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(de).map(Some)
+}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ProbeRecord {
@@ -329,7 +339,7 @@ pub(super) struct ProbeRecord {
     pub(super) default_t: Option<f64>,
     #[serde(default)]
     pub(super) rules: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_value")]
     pub(super) ballast_rel: Option<Value>,
     #[serde(default)]
     pub(super) ballast_abs: Option<f64>,
@@ -406,87 +416,6 @@ pub(super) fn parse_attn_probe_spec(
         heads,
         top_k,
         spans,
-    }))
-}
-
-pub(super) fn parse_resume_dla_spec(rec: &ProbeRecord) -> Result<Option<ResumeDlaSpec>, String> {
-    let Some(ref raw) = rec.resume_dla_if else {
-        return Ok(None);
-    };
-    if raw.is_null() {
-        return Ok(None);
-    }
-    if let Some(b) = raw.as_bool() {
-        if !b {
-            return Ok(None);
-        }
-        return Ok(Some(ResumeDlaSpec {
-            on_breach: true,
-            max_drift: Some(0.05),
-            drop_dir: None,
-            layers: None,
-            top_columns: Some(16),
-            top_heads: Some(16),
-            top_channels: Some(8),
-        }));
-    }
-    let obj = raw
-        .as_object()
-        .ok_or_else(|| "`resume_dla_if` must be a boolean or JSON object".to_string())?;
-    let on_breach = obj
-        .get("on_breach")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let max_drift = match obj.get("max_drift").or_else(|| obj.get("drop_threshold")) {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let f = v
-                .as_f64()
-                .ok_or_else(|| "`resume_dla_if.max_drift` must be a finite number".to_string())?;
-            if !f.is_finite() || f < 0.0 {
-                return Err("`resume_dla_if.max_drift` must be finite and >= 0".to_string());
-            }
-            Some(f)
-        }
-    };
-    let drop_dir = match obj.get("drop_dir").or_else(|| obj.get("direction")) {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => match s.to_ascii_lowercase().as_str() {
-            "drop" | "down" | "le" | "lt" | "neg" => Some(-1),
-            "rise" | "up" | "ge" | "gt" | "pos" => Some(1),
-            "both" | "abs" | "any" => None,
-            other => {
-                return Err(format!(
-                    "invalid `resume_dla_if.drop_dir` `{other}` (expected drop, rise, or both)"
-                ));
-            }
-        },
-        Some(v) => v.as_i64().map(|n| n.clamp(-1, 1) as i8),
-    };
-    let layers = parse_layers(obj.get("layers"))?;
-    let top_columns = obj
-        .get("top_columns")
-        .or_else(|| obj.get("top_neurons"))
-        .and_then(Value::as_u64)
-        .map(|n| n as u32)
-        .or(Some(16));
-    let top_heads = obj
-        .get("top_heads")
-        .and_then(Value::as_u64)
-        .map(|n| n as u32)
-        .or(Some(16));
-    let top_channels = obj
-        .get("top_channels")
-        .and_then(Value::as_u64)
-        .map(|n| n as u32);
-    Ok(Some(ResumeDlaSpec {
-        on_breach,
-        max_drift,
-        drop_dir,
-        layers,
-        top_columns,
-        top_heads,
-        top_channels,
     }))
 }
 
