@@ -19,7 +19,13 @@ pub(super) struct ProbeRecord {
     pub(super) prompt: Option<String>,
     #[serde(default)]
     pub(super) path: Option<String>,
-    #[serde(default, alias = "overlay_a", alias = "base", alias = "candidate")]
+    #[serde(
+        default,
+        alias = "overlay_a",
+        alias = "base",
+        alias = "candidate",
+        alias = "primary"
+    )]
     pub(super) path_a: Option<String>,
     #[serde(
         default,
@@ -317,6 +323,24 @@ pub(super) struct ProbeRecord {
     pub(super) spans: Option<Vec<Value>>,
     #[serde(default, alias = "attn_probe")]
     pub(super) attn_spans: Option<Value>,
+    #[serde(default)]
+    pub(super) default_mode: Option<Value>,
+    #[serde(default)]
+    pub(super) default_t: Option<f64>,
+    #[serde(default)]
+    pub(super) rules: Option<Value>,
+    #[serde(default)]
+    pub(super) ballast_rel: Option<Value>,
+    #[serde(default)]
+    pub(super) ballast_abs: Option<f64>,
+    #[serde(default)]
+    pub(super) freeze_slices: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) freeze_heads: Option<Vec<(usize, usize)>>,
+    #[serde(default)]
+    pub(super) freeze_kv_groups: Option<Vec<(usize, usize)>>,
+    #[serde(default)]
+    pub(super) slerp_spec: Option<Value>,
 }
 
 pub(super) fn parse_attn_probe_spec(

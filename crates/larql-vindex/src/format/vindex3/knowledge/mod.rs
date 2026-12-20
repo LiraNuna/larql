@@ -54,6 +54,7 @@ pub mod overlay_frozen;
 pub mod overlay_interference;
 pub mod overlay_merge;
 pub mod overlay_ops;
+pub mod overlay_slerp;
 pub mod overlay_stats;
 mod overlay_stats_math;
 pub mod postings;
@@ -81,6 +82,9 @@ pub use overlay_merge::{
     OrthogonalGranularity,
 };
 pub use overlay_ops::{OverlayMutationResult, SliceAxis, TensorSliceEdit};
+pub use overlay_slerp::{
+    slerp_external_overlays, SlerpComponentFilter, SlerpMode, SlerpRule, SlerpSpec,
+};
 pub use overlay_stats::{AttentionLayerDeltaNorms, OverlayIntegrityStats};
 pub use postings::{FeatureAddress, PostingIndex, PostingLookup};
 pub use reconcile::{

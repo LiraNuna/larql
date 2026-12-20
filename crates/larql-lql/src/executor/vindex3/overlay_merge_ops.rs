@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use larql_vindex::format::vindex3::knowledge::{
     analyze_overlay_interference, graft_external_overlays, load_safetensors_overlay,
-    project_orthogonal_overlays, ExternalOverlaySummary, ExternalWeightOverlay,
-    OrthogonalGranularity, OverlayInterferenceReport,
+    project_orthogonal_overlays, slerp_external_overlays, ExternalOverlaySummary,
+    ExternalWeightOverlay, OrthogonalGranularity, OverlayInterferenceReport, SlerpSpec,
 };
 
 use super::overlay_ops::{resolve_target_edits, OverlayTargetSpec};
@@ -144,6 +144,46 @@ impl Session {
                 .map_err(|e| LqlError::exec("graft_overlay failed", e))?;
         let summary = grafted.summary();
         overlay.set_external_overlay(grafted);
+        prepared_cache.clear_patched();
+        Ok(summary)
+    }
+
+    /// Perform in-RAM tiered SLERP / LERP / delta-scaling / layer-grafting over one or two
+    /// already-banked safetensors overlays, pinning sandwich post-norm ballast rows and any
+    /// frozen attention head / KV-group slices to exact canonical Base with zero disk writes.
+    pub fn slerp_overlays(
+        &mut self,
+        primary_path: &str,
+        donor_path: Option<&str>,
+        spec: &SlerpSpec,
+    ) -> Result<ExternalOverlaySummary, LqlError> {
+        let Backend::Vindex3 {
+            path,
+            runtime,
+            overlay,
+            prepared_cache,
+            ..
+        } = &mut self.backend
+        else {
+            return Err(LqlError::Execution(
+                "slerp_overlays requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let primary_ov = load_banked_overlay(path, runtime.plan(), prepared_cache, primary_path)?;
+        let donor_ov = match donor_path {
+            Some(dp) => Some(load_banked_overlay(
+                path,
+                runtime.plan(),
+                prepared_cache,
+                dp,
+            )?),
+            None => None,
+        };
+        let merged =
+            slerp_external_overlays(path, runtime.plan(), &primary_ov, donor_ov.as_deref(), spec)
+                .map_err(|e| LqlError::exec("slerp_overlays failed", e))?;
+        let summary = merged.summary();
+        overlay.set_external_overlay(merged);
         prepared_cache.clear_patched();
         Ok(summary)
     }

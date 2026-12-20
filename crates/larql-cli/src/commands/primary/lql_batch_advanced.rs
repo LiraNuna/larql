@@ -4,13 +4,13 @@ use larql_lql::operations::{
     DiffOpenerTreeOptions, DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget,
     FitSwigluNeuronOptions, FitSwigluNeuronsOptions, FitSwigluTokenDelta, GreedyPromptSpec,
     LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem,
-    SeqKlTeacher, SwigluNeuronSpec,
+    SeqKlTeacher, SlerpMode, SlerpRule, SlerpSpec, SwigluNeuronSpec,
 };
 use larql_lql::Session;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::lql_batch_parse::{parse_nullspace_traces, parse_optional_layer_vec, parse_target};
-use super::lql_batch_record::{parse_greedy_prompts_and_stops, ProbeRecord};
+use super::lql_batch_record::{parse_frozen_spec, parse_greedy_prompts_and_stops, ProbeRecord};
 
 pub(super) fn exec_advanced_probe(
     session: &mut Session,
@@ -27,6 +27,7 @@ pub(super) fn exec_advanced_probe(
         "scale_overlay" | "scale_ref_delta" => Some(exec_scale_overlay(session, rec)),
         "diff_seq_kl_batch" => Some(exec_diff_seq_kl_batch(session, rec)),
         "warm_resume_ref" | "warm_resume_layer" => Some(exec_warm_resume_layer(session, rec)),
+        "slerp_overlays" => Some(exec_slerp_overlays(session, rec)),
         _ => None,
     }
 }
@@ -440,6 +441,71 @@ fn exec_warm_resume_layer(session: &Session, rec: &ProbeRecord) -> Result<Value,
         .warm_resume_layer(&prompts, rec.layer)
         .map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn exec_slerp_overlays(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let primary = rec
+        .path_a
+        .as_deref()
+        .or(rec.path.as_deref())
+        .ok_or_else(|| "`slerp_overlays` requires `primary` (or `path_a`/`path`)".to_string())?;
+    let donor = rec.path_b.as_deref();
+    let mut spec: SlerpSpec = if let Some(ref raw) = rec.slerp_spec {
+        serde_json::from_value(raw.clone())
+            .map_err(|e| format!("invalid `slerp_spec` for `slerp_overlays`: {e}"))?
+    } else {
+        SlerpSpec::default()
+    };
+    if let Some(ref dm) = rec.default_mode {
+        spec.default_mode = serde_json::from_value::<SlerpMode>(dm.clone())
+            .map_err(|e| format!("invalid `default_mode` in `slerp_overlays`: {e}"))?;
+    }
+    if let Some(dt) = rec.default_t.or(rec.weight) {
+        spec.default_t = dt;
+    }
+    if let Some(ref raw_rules) = rec.rules {
+        spec.rules = serde_json::from_value::<Vec<SlerpRule>>(raw_rules.clone())
+            .map_err(|e| format!("invalid `rules` in `slerp_overlays`: {e}"))?;
+    }
+    if let Some(ref br) = rec.ballast_rel {
+        spec.ballast_rel = if br.is_null() || br == &Value::Bool(false) {
+            None
+        } else if let Some(v) = br.as_f64() {
+            Some(v)
+        } else {
+            return Err(
+                "`slerp_overlays.ballast_rel` must be a number, false, or null".to_string(),
+            );
+        };
+    }
+    if let Some(ba) = rec.ballast_abs {
+        spec.ballast_abs = ba;
+    }
+    if let Some(ref fs) = rec.freeze_slices {
+        spec.freeze_slices.extend(fs.iter().cloned());
+    }
+    if let Some(ref fh) = rec.freeze_heads {
+        spec.freeze_heads.extend(fh.iter().copied());
+    }
+    if let Some(ref fk) = rec.freeze_kv_groups {
+        spec.freeze_kv_groups.extend(fk.iter().copied());
+    }
+    let summary = session
+        .slerp_overlays(primary, donor, &spec)
+        .map_err(|e| e.to_string())?;
+    let mut val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+    if let Some(ref raw_af) = rec.assert_frozen {
+        let fspec = parse_frozen_spec(raw_af)?;
+        let rep = session.assert_frozen(&fspec).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("frozen_ok".to_string(), json!(rep.ok));
+            obj.insert(
+                "frozen_violations".to_string(),
+                serde_json::to_value(&rep.violations).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    Ok(val)
 }
 
 fn parse_seq_kl_items(

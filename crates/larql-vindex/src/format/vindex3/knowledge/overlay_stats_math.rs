@@ -290,11 +290,29 @@ pub(super) fn compute_f32_attn_slices(
     }
 }
 
-/// Returns `(abs_ballast_rows, rel_ballast_rows)` for a sandwich post-norm vector.
+/// Returns `(abs_ballast_rows, rel_ballast_rows)` for a sandwich post-norm vector using default
+/// Atlas thresholds (`abs < 1e-3`, `rel < max(1e-3, 0.10 * median(|w|))`).
 pub(super) fn find_ballast_rows(
     norm: &NormOp,
     catalog: &PlanTensorCatalog,
     seg_mmaps: &BTreeMap<PathBuf, memmap2::Mmap>,
+) -> (Vec<usize>, Vec<usize>) {
+    find_ballast_rows_with(
+        norm,
+        catalog,
+        seg_mmaps,
+        BALLAST_NORM_EPS,
+        REL_BALLAST_MEDIAN_FRAC,
+    )
+}
+
+/// Parameterized variant of [`find_ballast_rows`] for configurable `(abs_thresh, rel_median_frac)`.
+pub(super) fn find_ballast_rows_with(
+    norm: &NormOp,
+    catalog: &PlanTensorCatalog,
+    seg_mmaps: &BTreeMap<PathBuf, memmap2::Mmap>,
+    abs_thresh: f32,
+    rel_median_frac: f32,
 ) -> (Vec<usize>, Vec<usize>) {
     let key = (norm.weight.object.clone(), norm.weight.tensor.clone());
     let Some(loc) = catalog.locations.get(&key) else {
@@ -322,12 +340,12 @@ pub(super) fn find_ballast_rows(
     sorted.sort_by(f32::total_cmp);
     // Lower median matching PyTorch's `tensor.median()`.
     let median = sorted[(sorted.len() - 1) / 2];
-    let rel_thresh = (REL_BALLAST_MEDIAN_FRAC * median).max(BALLAST_NORM_EPS);
+    let rel_thresh = (rel_median_frac * median).max(abs_thresh);
 
     let mut abs_rows = Vec::new();
     let mut rel_rows = Vec::new();
     for (i, &a) in abs_vals.iter().enumerate() {
-        if a < BALLAST_NORM_EPS {
+        if a < abs_thresh {
             abs_rows.push(i);
         }
         if a < rel_thresh {
