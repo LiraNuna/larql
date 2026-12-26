@@ -5,12 +5,29 @@
 //! directly from [`ComponentOpPlan`] and [`OverlayIntegrityStats`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::external_overlay::ExternalWeightOverlay;
+use super::overlay_stats::{compute_relative_overlay_integrity_stats, OverlayIntegrityStats};
 use crate::error::VindexError;
 use crate::format::vindex3::opplan::{ComponentOpPlan, LayerAttention, LayerFfn};
+
+/// Baseline against which `ASSERT FROZEN` checks parameter immutability.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrozenCompareAgainst {
+    /// Untouched canonical Base container (default).
+    #[default]
+    Base,
+    /// Mounted lightweight `set_resume_overlay` parent checkpoint (catches incremental drift
+    /// on Gen-4 / L06..L11-unlocked parents without false-triggering on pre-existing deltas).
+    #[serde(alias = "resume")]
+    ResumeRef,
+    /// Mounted `set_ref_overlay` reference checkpoint.
+    Ref,
+}
 
 /// Declarative freeze specification verified against the active external weight overlay.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -48,6 +65,9 @@ pub struct FrozenSpec {
     /// Maximum allowed delta norm / elementwise ballast drift (default `0.0`: exact bit-identity).
     #[serde(default)]
     pub tol: f64,
+    /// Baseline to compare against (`"base"` default, `"resume_ref"`, or `"ref"`).
+    #[serde(default)]
+    pub against: FrozenCompareAgainst,
 }
 
 /// One detected violation of a [`FrozenSpec`] rule.
@@ -64,19 +84,59 @@ pub struct FrozenViolation {
 pub struct AssertFrozenReport {
     pub ok: bool,
     pub tol: f64,
+    #[serde(default)]
+    pub against: FrozenCompareAgainst,
     pub violations: Vec<FrozenViolation>,
     pub checked_tensors: usize,
     pub max_rel_ballast_drift: f64,
     pub rel_ballast_rows_checked: usize,
 }
 
-/// Verify `spec` against `overlay` (when `None`, Base has zero modifications so every valid
-/// spec passes after validating layer/head/KV bounds against `plan`).
+/// Verify `spec` against `overlay` relative to canonical Base (when `None`, Base has zero
+/// modifications so every valid spec passes after validating layer/head/KV bounds against `plan`).
 pub fn check_frozen_invariants(
     plan: &ComponentOpPlan,
     overlay: Option<&ExternalWeightOverlay>,
     spec: &FrozenSpec,
 ) -> Result<AssertFrozenReport, VindexError> {
+    let Some(ov) = overlay else {
+        validate_frozen_spec(plan, spec)?;
+        return Ok(AssertFrozenReport {
+            ok: true,
+            tol: spec.tol,
+            against: spec.against,
+            violations: Vec::new(),
+            checked_tensors: 0,
+            max_rel_ballast_drift: 0.0,
+            rel_ballast_rows_checked: 0,
+        });
+    };
+    let keys: Vec<(String, String)> = ov
+        .tensors()
+        .iter()
+        .map(|t| (t.object.clone(), t.tensor.clone()))
+        .collect();
+    check_frozen_invariants_from_stats(plan, &ov.integrity, &keys, spec)
+}
+
+/// Verify `spec` on `cand` relative to an explicit `baseline` overlay (or canonical Base when
+/// `baseline == None`), returning both the [`AssertFrozenReport`] and the computed relative
+/// [`OverlayIntegrityStats`] so mount telemetry can reuse the incremental norms with zero extra I/O.
+pub fn check_frozen_invariants_against(
+    container: &Path,
+    plan: &ComponentOpPlan,
+    cand: Option<&ExternalWeightOverlay>,
+    baseline: Option<&ExternalWeightOverlay>,
+    spec: &FrozenSpec,
+) -> Result<(AssertFrozenReport, OverlayIntegrityStats), VindexError> {
+    validate_frozen_spec(plan, spec)?;
+    let (stats, diff_keys) =
+        compute_relative_overlay_integrity_stats(container, plan, cand, baseline)?;
+    let report = check_frozen_invariants_from_stats(plan, &stats, &diff_keys, spec)?;
+    Ok((report, stats))
+}
+
+fn validate_frozen_spec(plan: &ComponentOpPlan, spec: &FrozenSpec) -> Result<(), VindexError> {
     if !spec.tol.is_finite() || spec.tol < 0.0 {
         return Err(VindexError::Parse(format!(
             "ASSERT FROZEN: tol must be a finite non-negative number, got {}",
@@ -132,17 +192,28 @@ pub fn check_frozen_invariants(
             )));
         }
     }
+    Ok(())
+}
 
-    let Some(ov) = overlay else {
+/// Verify `spec` against precomputed [`OverlayIntegrityStats`] and modified `(object, tensor)` keys.
+pub fn check_frozen_invariants_from_stats(
+    plan: &ComponentOpPlan,
+    stats: &OverlayIntegrityStats,
+    modified_keys: &[(String, String)],
+    spec: &FrozenSpec,
+) -> Result<AssertFrozenReport, VindexError> {
+    validate_frozen_spec(plan, spec)?;
+    if modified_keys.is_empty() {
         return Ok(AssertFrozenReport {
             ok: true,
             tol: spec.tol,
+            against: spec.against,
             violations: Vec::new(),
             checked_tensors: 0,
-            max_rel_ballast_drift: 0.0,
-            rel_ballast_rows_checked: 0,
+            max_rel_ballast_drift: stats.max_rel_ballast_drift,
+            rel_ballast_rows_checked: stats.rel_ballast_rows_checked,
         });
-    };
+    }
 
     // Build structural role tables strictly from `ComponentOpPlan`.
     let mut embedding_keys: BTreeSet<(String, String)> = BTreeSet::new();
@@ -294,12 +365,11 @@ pub fn check_frozen_invariants(
         }
     };
 
-    for t in ov.tensors() {
-        let key = (t.object.clone(), t.tensor.clone());
-        let norm = ov
-            .integrity
+    for (obj, tensor) in modified_keys {
+        let key = (obj.clone(), tensor.clone());
+        let norm = stats
             .per_tensor_norms
-            .get(&t.tensor)
+            .get(tensor)
             .copied()
             .unwrap_or(f64::INFINITY);
         if norm.is_finite() && norm <= tol {
@@ -307,33 +377,33 @@ pub fn check_frozen_invariants(
         }
         if let Some(&l) = tensor_layer.get(&key) {
             if frozen_layers.contains(&l) {
-                push_violation("layer", format!("L{l:02}:{}", t.tensor), norm);
+                push_violation("layer", format!("L{l:02}:{tensor}"), norm);
             }
             if frozen_attn.contains(&l) && attn_keys.get(&l).is_some_and(|s| s.contains(&key)) {
-                push_violation("attn", format!("L{l:02}:{}", t.tensor), norm);
+                push_violation("attn", format!("L{l:02}:{tensor}"), norm);
             }
             if frozen_ffn.contains(&l) && ffn_keys.get(&l).is_some_and(|s| s.contains(&key)) {
-                push_violation("ffn", format!("L{l:02}:{}", t.tensor), norm);
+                push_violation("ffn", format!("L{l:02}:{tensor}"), norm);
             }
         }
         if spec.embeddings && embedding_keys.contains(&key) {
-            push_violation("embedding", t.tensor.clone(), norm);
+            push_violation("embedding", tensor.clone(), norm);
         }
         if spec.norms && norm_keys.contains(&key) {
-            push_violation("norm", t.tensor.clone(), norm);
+            push_violation("norm", tensor.clone(), norm);
         }
         if spec.short_conv && short_conv_keys.contains(&key) {
-            push_violation("short_conv", t.tensor.clone(), norm);
+            push_violation("short_conv", tensor.clone(), norm);
         }
         for pat in &spec.tensors {
-            if t.tensor == *pat || t.tensor.ends_with(pat.as_str()) {
-                push_violation("tensor", t.tensor.clone(), norm);
+            if tensor == pat || tensor.ends_with(pat.as_str()) {
+                push_violation("tensor", tensor.clone(), norm);
             }
         }
     }
 
     for &(l, h) in &spec.heads {
-        if let Some(an) = ov.integrity.per_layer_attn_norms.get(&l) {
+        if let Some(an) = stats.per_layer_attn_norms.get(&l) {
             let d = an.head_total.get(h).copied().unwrap_or(f64::INFINITY);
             if !(d.is_finite() && d <= tol) {
                 push_violation("head", format!("L{l:02}.H{h:02}"), d);
@@ -341,18 +411,18 @@ pub fn check_frozen_invariants(
         }
     }
     for &(l, kv) in &spec.kv_groups {
-        if let Some(an) = ov.integrity.per_layer_attn_norms.get(&l) {
+        if let Some(an) = stats.per_layer_attn_norms.get(&l) {
             let d = an.kv_total.get(kv).copied().unwrap_or(f64::INFINITY);
             if !(d.is_finite() && d <= tol) {
                 push_violation("kv_group", format!("L{l:02}.KV{kv}"), d);
             }
         }
     }
-    let ballast_drift = ov.integrity.max_rel_ballast_drift;
+    let ballast_drift = stats.max_rel_ballast_drift;
     if spec.ballast && !(ballast_drift.is_finite() && ballast_drift <= tol) {
         push_violation(
             "ballast",
-            format!("rel_ballast({}r)", ov.integrity.rel_ballast_rows_checked),
+            format!("rel_ballast({}r)", stats.rel_ballast_rows_checked),
             ballast_drift,
         );
     }
@@ -360,9 +430,10 @@ pub fn check_frozen_invariants(
     Ok(AssertFrozenReport {
         ok: violations.is_empty(),
         tol,
+        against: spec.against,
         violations,
-        checked_tensors: ov.tensors().len(),
-        max_rel_ballast_drift: ov.integrity.max_rel_ballast_drift,
-        rel_ballast_rows_checked: ov.integrity.rel_ballast_rows_checked,
+        checked_tensors: modified_keys.len(),
+        max_rel_ballast_drift: stats.max_rel_ballast_drift,
+        rel_ballast_rows_checked: stats.rel_ballast_rows_checked,
     })
 }

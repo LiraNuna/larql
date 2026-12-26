@@ -3,8 +3,10 @@
 use std::path::Path;
 
 use larql_vindex::format::vindex3::knowledge::{
-    check_frozen_invariants, load_lora_overlay, load_safetensors_overlay, AssertFrozenReport,
-    ExternalOverlaySummary, FrozenSpec,
+    check_frozen_invariants, check_frozen_invariants_against,
+    compute_relative_overlay_integrity_stats, load_lora_overlay, load_safetensors_overlay,
+    AssertFrozenReport, ExternalOverlaySummary, FrozenCompareAgainst, FrozenSpec,
+    OverlayIntegrityStats,
 };
 
 use crate::ast::OverlayKind;
@@ -99,12 +101,28 @@ impl Session {
     }
 
     /// Verify structural freeze and relative-ballast invariants on the currently mounted
-    /// external weight overlay against the bound VINDEX3 container's `ComponentOpPlan`.
+    /// external weight overlay against the bound VINDEX3 container's `ComponentOpPlan`
+    /// (comparing against canonical `Base`, mounted `resume_ref`, or mounted `ref` per `spec.against`).
     pub fn assert_frozen(&self, spec: &FrozenSpec) -> Result<AssertFrozenReport, LqlError> {
-        let (runtime, overlay) = match &self.backend {
+        let (rep, _) = self.assert_frozen_with_relative_stats(spec)?;
+        Ok(rep)
+    }
+
+    /// Same as [`Session::assert_frozen`], also returning the computed relative
+    /// [`OverlayIntegrityStats`] when `spec.against == ResumeRef` so mount telemetry can emit
+    /// `||Δinit||` norms without recomputing them.
+    pub fn assert_frozen_with_relative_stats(
+        &self,
+        spec: &FrozenSpec,
+    ) -> Result<(AssertFrozenReport, Option<(String, OverlayIntegrityStats)>), LqlError> {
+        let (path, runtime, overlay, prepared_cache) = match &self.backend {
             Backend::Vindex3 {
-                runtime, overlay, ..
-            } => (runtime, overlay),
+                path,
+                runtime,
+                overlay,
+                prepared_cache,
+                ..
+            } => (path, runtime, overlay, prepared_cache),
             Backend::None => return Err(LqlError::NoBackend),
             _ => {
                 return Err(LqlError::Execution(
@@ -117,8 +135,77 @@ impl Session {
                 "ASSERT FROZEN refused: staged session weight ops (PATCH / PROJECT OUT / UPDATE WEIGHTS) are active; discard weight edits before asserting overlay freeze invariants".into(),
             ));
         }
-        check_frozen_invariants(runtime.plan(), overlay.external_overlay(), spec)
-            .map_err(|e| LqlError::exec("ASSERT FROZEN failed", e))
+        match spec.against {
+            FrozenCompareAgainst::Base => {
+                let rep = check_frozen_invariants(runtime.plan(), overlay.external_overlay(), spec)
+                    .map_err(|e| LqlError::exec("ASSERT FROZEN failed", e))?;
+                Ok((rep, None))
+            }
+            FrozenCompareAgainst::ResumeRef => {
+                let slot = prepared_cache.resume_overlay().ok_or_else(|| {
+                    LqlError::Execution(
+                        "ASSERT FROZEN against=`resume_ref` requires an active `set_resume_overlay` parent"
+                            .into(),
+                    )
+                })?;
+                let (rep, stats) = check_frozen_invariants_against(
+                    path,
+                    runtime.plan(),
+                    overlay.external_overlay(),
+                    Some(&slot.overlay),
+                    spec,
+                )
+                .map_err(|e| LqlError::exec("ASSERT FROZEN (vs resume_ref) failed", e))?;
+                Ok((rep, Some((slot.source.clone(), stats))))
+            }
+            FrozenCompareAgainst::Ref => {
+                let slot = prepared_cache.ref_overlay().ok_or_else(|| {
+                    LqlError::Execution(
+                        "ASSERT FROZEN against=`ref` requires an active `set_ref_overlay` baseline"
+                            .into(),
+                    )
+                })?;
+                let (rep, _) = check_frozen_invariants_against(
+                    path,
+                    runtime.plan(),
+                    overlay.external_overlay(),
+                    Some(&slot.overlay),
+                    spec,
+                )
+                .map_err(|e| LqlError::exec("ASSERT FROZEN (vs ref) failed", e))?;
+                Ok((rep, None))
+            }
+        }
+    }
+
+    /// Compute incremental integrity norms (`||Δinit||` per-layer attn/FFN Frobenius norms,
+    /// per-head norms, and relative ballast drift) of the active external overlay relative to
+    /// the mounted `set_resume_overlay` parent. Returns `Ok(None)` when no `resume_overlay`
+    /// is mounted.
+    pub fn relative_resume_overlay_stats(
+        &self,
+    ) -> Result<Option<(String, OverlayIntegrityStats)>, LqlError> {
+        let Backend::Vindex3 {
+            path,
+            runtime,
+            overlay,
+            prepared_cache,
+            ..
+        } = &self.backend
+        else {
+            return Ok(None);
+        };
+        let Some(slot) = prepared_cache.resume_overlay() else {
+            return Ok(None);
+        };
+        let (stats, _) = compute_relative_overlay_integrity_stats(
+            path,
+            runtime.plan(),
+            overlay.external_overlay(),
+            Some(&slot.overlay),
+        )
+        .map_err(|e| LqlError::exec("compute delta vs resume_ref failed", e))?;
+        Ok(Some((slot.source.clone(), stats)))
     }
 
     pub(crate) fn exec_assert_frozen(&self, spec: &FrozenSpec) -> Result<Vec<String>, LqlError> {

@@ -1,8 +1,8 @@
 //! JSONL probe record schema for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    AttnKeySpan, AttnSpanProbeSpec, BlendComponent, ConditionalDlaSpec, FrozenSpec,
-    GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
+    AttnKeySpan, AttnSpanProbeSpec, BlendComponent, ConditionalDlaSpec, FrozenCompareAgainst,
+    FrozenSpec, GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -361,6 +361,8 @@ pub(super) struct ProbeRecord {
     pub(super) pin_ballast: Option<bool>,
     #[serde(default)]
     pub(super) resume_dla_if: Option<Value>,
+    #[serde(default)]
+    pub(super) emit_delta_vs_resume: Option<bool>,
 }
 
 pub(super) fn parse_attn_probe_spec(
@@ -553,6 +555,24 @@ pub(super) fn parse_frozen_spec(raw: &Value) -> Result<FrozenSpec, String> {
             })
             .collect::<Result<Vec<_>, _>>()?,
     };
+    let against = match obj.get("against").or_else(|| obj.get("compare_against")) {
+        None | Some(Value::Null) => FrozenCompareAgainst::Base,
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                "`assert_frozen.against` must be a string (base, resume_ref, or ref)".to_string()
+            })?;
+            match s.trim().to_ascii_lowercase().as_str() {
+                "base" | "raw_base" => FrozenCompareAgainst::Base,
+                "resume_ref" | "resume" => FrozenCompareAgainst::ResumeRef,
+                "ref" | "reference" => FrozenCompareAgainst::Ref,
+                other => {
+                    return Err(format!(
+                        "invalid `assert_frozen.against` `{other}` (expected base, resume_ref, or ref)"
+                    ));
+                }
+            }
+        }
+    };
     Ok(FrozenSpec {
         layers,
         embeddings,
@@ -565,6 +585,7 @@ pub(super) fn parse_frozen_spec(raw: &Value) -> Result<FrozenSpec, String> {
         tensors,
         ballast,
         tol,
+        against,
     })
 }
 

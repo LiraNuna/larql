@@ -401,6 +401,7 @@ fn overlay_emits_exact_per_head_kv_and_relative_ballast_and_assert_frozen_enforc
         tensors: vec![],
         ballast: true,
         tol: 0.0,
+        ..Default::default()
     };
     let rep_ok = sess.assert_frozen(&pass_spec).unwrap();
     assert!(rep_ok.ok, "unexpected violations: {:?}", rep_ok.violations);

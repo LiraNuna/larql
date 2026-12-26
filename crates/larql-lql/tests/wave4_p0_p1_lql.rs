@@ -1,10 +1,13 @@
 //! End-to-end integration tests for LARQL Wave 4 P0 + P1 upgrades:
 //! 1. Parallel `warm_resume_layer_with_workers` + `set_resume_overlay_from_snapshot` zero-disk 2-stage sweep
+//! 2. Relative `ASSERT FROZEN` (`against: ResumeRef | Ref | Base`) + `relative_resume_overlay_stats`
 
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
-use larql_lql::operations::{DlaTarget, FfnSlotPatch, SlerpMode, SlerpSpec};
+use larql_lql::operations::{
+    DlaTarget, FfnSlotPatch, FrozenCompareAgainst, FrozenSpec, SlerpMode, SlerpSpec,
+};
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
 use larql_vindex::format::vindex3::fixtures::{lcg_values, norm_values, ShardBuilder};
@@ -339,6 +342,140 @@ fn parallel_warm_resume_and_snapshot_resume_enable_zero_disk_two_stage_sweep() {
         ld.resume_layer,
         Some(3),
         "Stage-2 L3 slot sweep on in-RAM snapshot resume parent must resume directly at L3"
+    );
+}
+
+#[test]
+fn relative_assert_frozen_against_resume_ref_closes_gen4_head_blindspot() {
+    let (dir, vindex) = build_fixture();
+    let parent_dir = dir.path().join("gen4_parent");
+    let child_ok_dir = dir.path().join("child_ok");
+    let child_leak_dir = dir.path().join("child_leak");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::create_dir_all(&child_ok_dir).unwrap();
+    std::fs::create_dir_all(&child_leak_dir).unwrap();
+
+    // Gen-4 parent modifies L0.w2 AND has a 1-ULP pre-existing delta on L1.H02 (o_proj cols 8..12).
+    let base_l0_w2 = lcg_values(HIDDEN * INTERMEDIATE, 113);
+    let base_l1_o = lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, 208);
+    let base_l3_w2 = fixture_l3_w2();
+
+    let mut parent_l0_w2 = base_l0_w2.clone();
+    parent_l0_w2[3 * INTERMEDIATE + 1] += 0.25;
+
+    let mut parent_l1_o = base_l1_o.clone();
+    // Touch head 2 (columns 8..12) on non-ballast row 2
+    parent_l1_o[2 * (Q_HEADS * HEAD_DIM) + 8] += 0.05;
+
+    let mut sp = ShardBuilder::new();
+    push_bf16(
+        &mut sp,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &parent_l0_w2,
+    );
+    push_bf16(
+        &mut sp,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &parent_l1_o,
+    );
+    sp.write(&parent_dir);
+
+    // Child OK keeps L0 and L1.H02 bit-identical to parent, modifies only L3.w2 (non-ballast row 2)!
+    let mut child_ok_l3_w2 = base_l3_w2.clone();
+    child_ok_l3_w2[2 * INTERMEDIATE + 4] += 0.30;
+    let mut sc_ok = ShardBuilder::new();
+    push_bf16(
+        &mut sc_ok,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &parent_l0_w2,
+    );
+    push_bf16(
+        &mut sc_ok,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &parent_l1_o,
+    );
+    push_bf16(
+        &mut sc_ok,
+        "model.layers.3.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &child_ok_l3_w2,
+    );
+    sc_ok.write(&child_ok_dir);
+
+    // Child LEAK additionally perturbs L1.H02 by 0.02!
+    let mut leak_l1_o = parent_l1_o.clone();
+    leak_l1_o[2 * (Q_HEADS * HEAD_DIM) + 9] += 0.02;
+    let mut sc_leak = ShardBuilder::new();
+    push_bf16(
+        &mut sc_leak,
+        "model.layers.0.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &parent_l0_w2,
+    );
+    push_bf16(
+        &mut sc_leak,
+        "model.layers.1.self_attn.o_proj.weight",
+        &[HIDDEN, Q_HEADS * HEAD_DIM],
+        &leak_l1_o,
+    );
+    push_bf16(
+        &mut sc_leak,
+        "model.layers.3.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &child_ok_l3_w2,
+    );
+    sc_leak.write(&child_leak_dir);
+
+    let mut s = open_session(&vindex, None);
+    s.set_resume_overlay(parent_dir.to_str().unwrap()).unwrap();
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: child_ok_dir.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+
+    // Against Base: fails on L0 and L1.H02 (the Gen-4 noise problem!).
+    let base_spec = FrozenSpec {
+        layers: vec![0],
+        heads: vec![(1, 2)],
+        ballast: true,
+        against: FrozenCompareAgainst::Base,
+        ..Default::default()
+    };
+    let base_rep = s.assert_frozen(&base_spec).unwrap();
+    assert!(!base_rep.ok);
+
+    // Against ResumeRef: PASSES with 0 violations on L0 and L1.H02!
+    let rel_spec = FrozenSpec {
+        layers: vec![0],
+        heads: vec![(1, 2)],
+        ballast: true,
+        against: FrozenCompareAgainst::ResumeRef,
+        ..Default::default()
+    };
+    let (rel_rep, rel_stats_opt) = s.assert_frozen_with_relative_stats(&rel_spec).unwrap();
+    assert!(rel_rep.ok, "unexpected violations: {:?}", rel_rep.violations);
+    let (_, rel_stats) = rel_stats_opt.expect("relative stats returned");
+    assert!(rel_stats.per_layer_ffn_frob.contains_key(&3));
+    assert!(!rel_stats.per_layer_ffn_frob.contains_key(&0));
+
+    // Mount Child LEAK: `against: ResumeRef` catches L1.H02 leak immediately!
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: child_leak_dir.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    let leak_rep = s.assert_frozen(&rel_spec).unwrap();
+    assert!(!leak_rep.ok);
+    assert!(
+        leak_rep
+            .violations
+            .iter()
+            .any(|v| v.category == "head" && v.target == "L01.H02"),
+        "expected L01.H02 violation, got {:?}",
+        leak_rep.violations
     );
 }
 

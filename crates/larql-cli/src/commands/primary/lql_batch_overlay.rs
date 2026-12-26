@@ -118,14 +118,45 @@ fn attach_optional_frozen(
     rec: &ProbeRecord,
     mut val: Value,
 ) -> Result<Value, String> {
+    let mut resume_stats_opt = None;
     if let Some(ref raw_af) = rec.assert_frozen {
         let fspec = parse_frozen_spec(raw_af)?;
-        let rep = session.assert_frozen(&fspec).map_err(|e| e.to_string())?;
+        let (rep, rel_stats) = session
+            .assert_frozen_with_relative_stats(&fspec)
+            .map_err(|e| e.to_string())?;
+        resume_stats_opt = rel_stats;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("frozen_ok".to_string(), json!(rep.ok));
             obj.insert(
+                "frozen_against".to_string(),
+                serde_json::to_value(rep.against).map_err(|e| e.to_string())?,
+            );
+            obj.insert(
                 "frozen_violations".to_string(),
                 serde_json::to_value(&rep.violations).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    if rec.emit_delta_vs_resume.unwrap_or(true) {
+        let rel = match resume_stats_opt {
+            Some(pair) => Some(pair),
+            None => session
+                .relative_resume_overlay_stats()
+                .map_err(|e| e.to_string())?,
+        };
+        if let (Some((src, stats)), Some(obj)) = (rel, val.as_object_mut()) {
+            obj.insert(
+                "delta_vs_resume_ref".to_string(),
+                json!({
+                    "source": src,
+                    "delta_frobenius_norm": stats.delta_frobenius_norm,
+                    "per_layer_norms": stats.per_layer_norms,
+                    "per_layer_attn_frob": stats.per_layer_attn_frob,
+                    "per_layer_ffn_frob": stats.per_layer_ffn_frob,
+                    "per_layer_attn_norms": stats.per_layer_attn_norms,
+                    "max_rel_ballast_drift": stats.max_rel_ballast_drift,
+                    "rel_ballast_rows_checked": stats.rel_ballast_rows_checked,
+                }),
             );
         }
     }

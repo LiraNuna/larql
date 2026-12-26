@@ -77,7 +77,8 @@ pub use overlay_ffn_slots::{
     FfnSlotPatch,
 };
 pub use overlay_frozen::{
-    check_frozen_invariants, AssertFrozenReport, FrozenSpec, FrozenViolation,
+    check_frozen_invariants, check_frozen_invariants_against, check_frozen_invariants_from_stats,
+    AssertFrozenReport, FrozenCompareAgainst, FrozenSpec, FrozenViolation,
 };
 pub use overlay_interference::{
     analyze_overlay_interference, compute_relative_weight_cosine, HeadInterference,
@@ -91,7 +92,9 @@ pub use overlay_ops::{OverlayMutationResult, SliceAxis, TensorSliceEdit};
 pub use overlay_slerp::{
     slerp_external_overlays, SlerpComponentFilter, SlerpMode, SlerpRule, SlerpSpec,
 };
-pub use overlay_stats::{AttentionLayerDeltaNorms, OverlayIntegrityStats};
+pub use overlay_stats::{
+    compute_relative_overlay_integrity_stats, AttentionLayerDeltaNorms, OverlayIntegrityStats,
+};
 pub use postings::{FeatureAddress, PostingIndex, PostingLookup};
 pub use reconcile::{
     DenseFfnAttribution, DenseFfnLayerView, FeatureContribution, ReconstructionProof,
