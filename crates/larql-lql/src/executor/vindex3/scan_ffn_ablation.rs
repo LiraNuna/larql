@@ -16,6 +16,7 @@ use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::{LayerPlan, NormOp};
 use rayon::prelude::*;
 
+use super::diff_seq_kl_math::DEFAULT_BF16_ULP_THRESHOLD;
 use super::layer_chaos::kl_and_top1_match;
 use super::V3Runtime;
 use crate::error::LqlError;
@@ -24,7 +25,7 @@ const ZERO_ACT_EPS: f32 = 1e-8;
 const ABLATION_LM_CHUNK: usize = 32;
 const JACOBIAN_TOKEN_CHUNK: usize = 64;
 const LINEAR_EXACT_KL_THRESHOLD: f64 = 1e-4;
-const LINEAR_SKIP_DZ_BOUND: f64 = 1e-5;
+const LINEAR_SKIP_DZ_BOUND: f64 = 1e-7;
 const LINEAR_REL_Y_EXACT_THRESHOLD: f64 = 0.03;
 
 pub(super) struct SampledAblationToken {
@@ -79,8 +80,19 @@ impl<'a> LoadedNorm<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SlotAblationStats {
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    pub top1_agree: f32,
+    pub top1_flips: usize,
+    pub max_abs_dz: f64,
+    pub rms_dz: f64,
+    pub bf16_ulp_count: usize,
+}
+
 pub(super) struct AblationOutcome {
-    pub stats: BTreeMap<usize, (f64, f64, f32, usize)>,
+    pub stats: BTreeMap<usize, SlotAblationStats>,
     pub mode: &'static str,
     pub exact_fallbacks: usize,
 }
@@ -254,7 +266,11 @@ fn run_jacobian_ablation(
     let mut kl_sums = vec![0.0f64; n_slots];
     let mut kl_maxs = vec![0.0f64; n_slots];
     let mut flip_counts = vec![0usize; n_slots];
+    let mut max_abs_dzs = vec![0.0f64; n_slots];
+    let mut sum_sq_dzs = vec![0.0f64; n_slots];
+    let mut ulp_counts = vec![0usize; n_slots];
     let mut exact_fallbacks = 0usize;
+    let ulp_thr = DEFAULT_BF16_ULP_THRESHOLD as f64;
 
     let eps_p = post_ffn_norm.map_or(0.0, |n| n.op.eps);
     let eps_f = final_norm.map_or(0.0, |n| n.op.eps);
@@ -404,7 +420,8 @@ fn run_jacobian_ablation(
         };
 
         // 3. Evaluate all `n_slots` over this chunk in parallel, collecting rare exact fallbacks.
-        let slot_chunk_res: Vec<(f64, f64, Vec<usize>)> = (0..n_slots)
+        type SlotChunkAccum = (f64, f64, f64, f64, usize, Vec<usize>);
+        let slot_chunk_res: Vec<SlotChunkAccum> = (0..n_slots)
             .into_par_iter()
             .map(|si| {
                 let c = slot_list[si];
@@ -415,6 +432,9 @@ fn run_jacobian_ablation(
                 let w_norm = col_w2_norms[si];
                 let mut sum_kl = 0.0f64;
                 let mut max_kl = 0.0f64;
+                let mut max_dz = 0.0f64;
+                let mut sum_sq_dz = 0.0f64;
+                let mut ulp_cnt = 0usize;
                 let mut need_exact = Vec::new();
 
                 for (ti, tok) in chunk_toks.iter().enumerate() {
@@ -454,6 +474,10 @@ fn run_jacobian_ablation(
                     let dz_bound =
                         c_w.abs() * zw_max + c_d.abs() * tp.z_d_max_abs + c_h.abs() * tp.z0_max_abs;
                     if dz_bound < LINEAR_SKIP_DZ_BOUND && rel_y < LINEAR_REL_Y_EXACT_THRESHOLD {
+                        if dz_bound > max_dz {
+                            max_dz = dz_bound;
+                        }
+                        sum_sq_dz += dz_bound * dz_bound;
                         continue;
                     }
                     if rel_y >= LINEAR_REL_Y_EXACT_THRESHOLD {
@@ -475,19 +499,31 @@ fn run_jacobian_ablation(
                         if lin_kl > max_kl {
                             max_kl = lin_kl;
                         }
+                        if max_abs_dz > max_dz {
+                            max_dz = max_abs_dz;
+                        }
+                        sum_sq_dz += max_abs_dz * max_abs_dz;
+                        if max_abs_dz > ulp_thr {
+                            ulp_cnt += 1;
+                        }
                     }
                 }
-                (sum_kl, max_kl, need_exact)
+                (sum_kl, max_kl, max_dz, sum_sq_dz, ulp_cnt, need_exact)
             })
             .collect();
 
         // 4. Batch exact nonlinear `lm_head` ONLY for the rare flagged `(si, ti)` pairs!
         let mut exact_pairs: Vec<(usize, usize)> = Vec::new();
-        for (si, (skl, mkl, need_ex)) in slot_chunk_res.into_iter().enumerate() {
+        for (si, (skl, mkl, mdz, sqdz, uc, need_ex)) in slot_chunk_res.into_iter().enumerate() {
             kl_sums[si] += skl;
             if mkl > kl_maxs[si] {
                 kl_maxs[si] = mkl;
             }
+            if mdz > max_abs_dzs[si] {
+                max_abs_dzs[si] = mdz;
+            }
+            sum_sq_dzs[si] += sqdz;
+            ulp_counts[si] += uc;
             for ti in need_ex {
                 exact_pairs.push((si, ti));
             }
@@ -527,20 +563,29 @@ fn run_jacobian_ablation(
                 })
                 .collect();
             let pert_logits = batch_project_head(runtime, ops, &pert_normed)?;
-            let exact_res: Vec<(f64, bool)> = (0..exact_pairs.len())
+            let exact_res: Vec<(f64, bool, f64)> = (0..exact_pairs.len())
                 .into_par_iter()
                 .map(|i| {
                     let (_, ti) = exact_pairs[i];
-                    kl_and_top1_match(&z0_chunk[ti], &pert_logits[i])
+                    let (kl, eq) = kl_and_top1_match(&z0_chunk[ti], &pert_logits[i]);
+                    let mad = max_abs_logit_diff_f64(&z0_chunk[ti], &pert_logits[i]);
+                    (kl, eq, mad)
                 })
                 .collect();
-            for ((si, _), (kl, eq)) in exact_pairs.into_iter().zip(exact_res) {
+            for ((si, _), (kl, eq, mad)) in exact_pairs.into_iter().zip(exact_res) {
                 kl_sums[si] += kl;
                 if kl > kl_maxs[si] {
                     kl_maxs[si] = kl;
                 }
                 if !eq {
                     flip_counts[si] += 1;
+                }
+                if mad > max_abs_dzs[si] {
+                    max_abs_dzs[si] = mad;
+                }
+                sum_sq_dzs[si] += mad * mad;
+                if mad > ulp_thr {
+                    ulp_counts[si] += 1;
                 }
             }
         }
@@ -550,7 +595,19 @@ fn run_jacobian_ablation(
     for (si, &c) in slot_list.iter().enumerate() {
         let mean_kl = kl_sums[si] / t_abl.max(1) as f64;
         let agree = (t_abl - flip_counts[si]) as f32 / t_abl.max(1) as f32;
-        stats.insert(c, (mean_kl, kl_maxs[si], agree, flip_counts[si]));
+        let rms_dz = (sum_sq_dzs[si] / t_abl.max(1) as f64).sqrt();
+        stats.insert(
+            c,
+            SlotAblationStats {
+                mean_kl,
+                max_kl: kl_maxs[si],
+                top1_agree: agree,
+                top1_flips: flip_counts[si],
+                max_abs_dz: max_abs_dzs[si],
+                rms_dz,
+                bf16_ulp_count: ulp_counts[si],
+            },
+        );
     }
     let mode = if layer == last_layer {
         "exact_last_layer_jacobian"
@@ -646,6 +703,13 @@ fn eval_linearized_kl_and_flip(
     }
 }
 
+fn max_abs_logit_diff_f64(z0: &[f32], z1: &[f32]) -> f64 {
+    z0.iter()
+        .zip(z1)
+        .map(|(&a, &b)| ((b as f64) - (a as f64)).abs())
+        .fold(0.0f64, f64::max)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_exact_nonlinear_ablation(
     runtime: &V3Runtime,
@@ -689,7 +753,8 @@ fn run_exact_nonlinear_ablation(
     };
 
     let t_abl = abl_tokens.len();
-    let mut stats: BTreeMap<usize, (f64, f64, f32, usize)> = BTreeMap::new();
+    let ulp_thr = DEFAULT_BF16_ULP_THRESHOLD as f64;
+    let mut stats: BTreeMap<usize, SlotAblationStats> = BTreeMap::new();
     let mut exact_fallbacks = 0usize;
     for &c in eval_slots {
         let col_w2: Vec<f32> = (0..hidden)
@@ -699,7 +764,18 @@ fn run_exact_nonlinear_ablation(
             .filter(|&t| abl_tokens[t].down_in[c].abs() >= ZERO_ACT_EPS)
             .collect();
         if active_pos.is_empty() {
-            stats.insert(c, (0.0, 0.0, 1.0, 0));
+            stats.insert(
+                c,
+                SlotAblationStats {
+                    mean_kl: 0.0,
+                    max_kl: 0.0,
+                    top1_agree: 1.0,
+                    top1_flips: 0,
+                    max_abs_dz: 0.0,
+                    rms_dz: 0.0,
+                    bf16_ulp_count: 0,
+                },
+            );
             continue;
         }
         exact_fallbacks += active_pos.len();
@@ -734,14 +810,21 @@ fn run_exact_nonlinear_ablation(
             })
             .collect();
         let pert_logits = batch_project_head(runtime, ops, &pert_normed)?;
-        let res: Vec<(f64, bool)> = (0..active_pos.len())
+        let res: Vec<(f64, bool, f64)> = (0..active_pos.len())
             .into_par_iter()
-            .map(|i| kl_and_top1_match(&base_logits[active_pos[i]], &pert_logits[i]))
+            .map(|i| {
+                let (kl, eq) = kl_and_top1_match(&base_logits[active_pos[i]], &pert_logits[i]);
+                let mad = max_abs_logit_diff_f64(&base_logits[active_pos[i]], &pert_logits[i]);
+                (kl, eq, mad)
+            })
             .collect();
         let mut kl_sum = 0.0f64;
         let mut kl_max = 0.0f64;
         let mut flips = 0usize;
-        for (kl, eq) in res {
+        let mut max_dz = 0.0f64;
+        let mut sum_sq_dz = 0.0f64;
+        let mut ulp_cnt = 0usize;
+        for (kl, eq, mad) in res {
             kl_sum += kl;
             if kl > kl_max {
                 kl_max = kl;
@@ -749,10 +832,29 @@ fn run_exact_nonlinear_ablation(
             if !eq {
                 flips += 1;
             }
+            if mad > max_dz {
+                max_dz = mad;
+            }
+            sum_sq_dz += mad * mad;
+            if mad > ulp_thr {
+                ulp_cnt += 1;
+            }
         }
         let mean_kl = kl_sum / t_abl.max(1) as f64;
         let agree = (t_abl - flips) as f32 / t_abl.max(1) as f32;
-        stats.insert(c, (mean_kl, kl_max, agree, flips));
+        let rms_dz = (sum_sq_dz / t_abl.max(1) as f64).sqrt();
+        stats.insert(
+            c,
+            SlotAblationStats {
+                mean_kl,
+                max_kl: kl_max,
+                top1_agree: agree,
+                top1_flips: flips,
+                max_abs_dz: max_dz,
+                rms_dz,
+                bf16_ulp_count: ulp_cnt,
+            },
+        );
     }
     let mode = if layer == last_layer {
         "exact_last_layer"

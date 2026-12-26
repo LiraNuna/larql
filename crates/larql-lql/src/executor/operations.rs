@@ -28,7 +28,7 @@ pub use super::vindex3::{
     NullspaceTokenWeightRule, NullspaceTraceSpec, OpenerFlagSummary, OpenerPathDelta,
     OpenerTreePromptReport, OperandValues, OverlayTargetSpec, Prediction, Predictions,
     PrefixTriePlan, ProfileNullspaceSnrOptions, ProfileNullspaceSnrReport, ProjectOutSummary,
-    ResumeDlaSpec, RolloutStartSpec, ScaleOverlayOptions, ScaleOverlayReport,
+    ResumeDlaSpec, RolloutStartSpec, ScaleOverlayOptions, ScaleOverlayReport, ScanFfnRankBy,
     ScanFfnSlotsOptions, ScanFfnSlotsReport, SeqKlBatchItem, SeqKlBucket, SeqKlFlipDla,
     SeqKlPosition, SeqKlTeacher, SnrGroupResult, SoftPromptSummary, SolveHeadDeltaOptions,
     SolveHeadDeltaReport, SolveProtectedConstraint, SolveTargetConstraint, SolvedColumnDeltaStat,

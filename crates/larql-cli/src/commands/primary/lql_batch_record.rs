@@ -367,6 +367,8 @@ pub(super) struct ProbeRecord {
     #[serde(default, alias = "parent", alias = "parent_overlay")]
     pub(super) base_overlay: Option<String>,
     #[serde(default)]
+    pub(super) rank_by: Option<String>,
+    #[serde(default)]
     pub(super) dla_at_first_divergence: Option<bool>,
     #[serde(default)]
     pub(super) dla_top_k_flips: Option<usize>,

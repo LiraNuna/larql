@@ -15,7 +15,7 @@ use larql_vindex::format::vindex3::opplan::exec::{
 };
 use larql_vindex::format::vindex3::opplan::LayerFfn;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::disk_cache::prefix_state_fingerprint;
 use super::nullspace_math::NullspaceTraceSpec;
@@ -30,6 +30,24 @@ const DEFAULT_EVAL_ABLATION_TOP_N: usize = 64;
 const DEFAULT_MAX_ABLATION_TOKENS: usize = 256;
 const ACTIVE_ACT_EPS: f32 = 1e-3;
 
+/// Ranking objective for [`Session::scan_ffn_slots`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanFfnRankBy {
+    /// Legacy default: lowest `ablation_mean_kl` (tie-break `rms_impact`).
+    #[default]
+    AblationMeanKl,
+    /// Gen-4 `quiet6` ranking: jointly minimizes worst-case spike `max|Δz|` and `rms|Δz|`
+    /// (zero-flip and zero-bf16-ULP-exceed slots strictly first; pre-selects ablation
+    /// candidates from both lowest `max_impact` and lowest `rms_impact`).
+    #[serde(alias = "quiet6")]
+    MaxAbsThenRms,
+    /// Rank purely by lowest peak activation impact `max(|act|) * ||w2_eff||`.
+    MaxImpact,
+    /// Rank purely by lowest RMS activation impact `rms(|act|) * ||w2_eff||`.
+    RmsImpact,
+}
+
 /// Options controlling [`Session::scan_ffn_slots`].
 #[derive(Debug, Clone)]
 pub struct ScanFfnSlotsOptions {
@@ -39,7 +57,7 @@ pub struct ScanFfnSlotsOptions {
     pub traces: Vec<NullspaceTraceSpec>,
     /// Number of quietest slots to return in `top_slots`.
     pub top_k: usize,
-    /// Number of lowest-`rms_impact` slots to score with exact single-column ablation KL.
+    /// Number of candidate slots to score with exact single-column ablation KL.
     pub eval_ablation_top_n: usize,
     /// Explicit slot indices to always score & return in `requested_slots`.
     pub include_slots: Vec<usize>,
@@ -51,6 +69,8 @@ pub struct ScanFfnSlotsOptions {
     pub zero_ballast: bool,
     /// Cap on tokens evaluated during exact single-column ablation KL (`0` = all tokens).
     pub max_ablation_tokens: usize,
+    /// Slot ranking criterion (`ablation_mean_kl` default, or `max_abs_then_rms` / `quiet6`).
+    pub rank_by: ScanFfnRankBy,
 }
 
 impl Default for ScanFfnSlotsOptions {
@@ -65,6 +85,7 @@ impl Default for ScanFfnSlotsOptions {
             protect_modified_slots: true,
             zero_ballast: true,
             max_ablation_tokens: DEFAULT_MAX_ABLATION_TOKENS,
+            rank_by: ScanFfnRankBy::AblationMeanKl,
         }
     }
 }
@@ -91,12 +112,22 @@ pub struct FfnSlotScanEntry {
     pub ablation_top1_agree: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ablation_top1_flips: Option<usize>,
+    /// Worst-case per-token peak logit shift `max_{t,v} |Δz(t,v)|` when ablating this slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_abs_dz: Option<f64>,
+    /// RMS across evaluated tokens of per-token peak logit shift `rms_t(max_v |Δz(t,v)|)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rms_dz: Option<f64>,
+    /// Count of evaluated tokens where `max_v |Δz(t,v)| > 0.03125` (1 bf16 ULP at `|z|~4`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bf16_ulp_count: Option<usize>,
 }
 
 /// Structured output of [`Session::scan_ffn_slots`].
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanFfnSlotsReport {
     pub layer: usize,
+    pub rank_by: ScanFfnRankBy,
     pub total_slots: usize,
     pub traces_scanned: usize,
     pub tokens_scanned: usize,
@@ -416,23 +447,70 @@ impl Session {
                     ablation_max_kl: None,
                     ablation_top1_agree: None,
                     ablation_top1_flips: None,
+                    max_abs_dz: None,
+                    rms_dz: None,
+                    bf16_ulp_count: None,
                 }
             })
             .collect();
 
-        // Select quietest `eval_ablation_top_n` non-excluded slots by `rms_impact` + explicit `include_slots`.
-        let mut order: Vec<usize> = (0..d_ff).filter(|s| !skip_slots.contains(s)).collect();
-        order.sort_by(|&a, &b| {
-            all_entries[a]
-                .rms_impact
-                .total_cmp(&all_entries[b].rms_impact)
-                .then_with(|| a.cmp(&b))
-        });
-        let mut eval_slots: BTreeSet<usize> = order
-            .iter()
-            .copied()
-            .take(opts.eval_ablation_top_n.min(order.len()))
-            .collect();
+        // Pre-select quietest `eval_ablation_top_n` non-excluded slots + explicit `include_slots`.
+        // Under `MaxAbsThenRms` (`quiet6`), union lowest-`max_impact` and lowest-`rms_impact`
+        // candidates so zero-spike slots are never crowded out before exact ablation scoring.
+        let candidates: Vec<usize> = (0..d_ff).filter(|s| !skip_slots.contains(s)).collect();
+        let target_n = opts.eval_ablation_top_n.min(candidates.len());
+        let mut eval_slots: BTreeSet<usize> = BTreeSet::new();
+        match opts.rank_by {
+            ScanFfnRankBy::MaxAbsThenRms => {
+                let mut by_max = candidates.clone();
+                by_max.sort_by(|&a, &b| {
+                    all_entries[a]
+                        .max_impact
+                        .total_cmp(&all_entries[b].max_impact)
+                        .then_with(|| all_entries[a].rms_impact.total_cmp(&all_entries[b].rms_impact))
+                        .then_with(|| a.cmp(&b))
+                });
+                let mut by_rms = candidates;
+                by_rms.sort_by(|&a, &b| {
+                    all_entries[a]
+                        .rms_impact
+                        .total_cmp(&all_entries[b].rms_impact)
+                        .then_with(|| all_entries[a].max_impact.total_cmp(&all_entries[b].max_impact))
+                        .then_with(|| a.cmp(&b))
+                });
+                let n_max = (target_n * 2).div_ceil(3);
+                for &s in by_max.iter().take(n_max) {
+                    eval_slots.insert(s);
+                }
+                for &s in &by_rms {
+                    if eval_slots.len() >= target_n {
+                        break;
+                    }
+                    eval_slots.insert(s);
+                }
+            }
+            ScanFfnRankBy::MaxImpact => {
+                let mut by_max = candidates;
+                by_max.sort_by(|&a, &b| {
+                    all_entries[a]
+                        .max_impact
+                        .total_cmp(&all_entries[b].max_impact)
+                        .then_with(|| all_entries[a].rms_impact.total_cmp(&all_entries[b].rms_impact))
+                        .then_with(|| a.cmp(&b))
+                });
+                eval_slots.extend(by_max.into_iter().take(target_n));
+            }
+            ScanFfnRankBy::AblationMeanKl | ScanFfnRankBy::RmsImpact => {
+                let mut by_rms = candidates;
+                by_rms.sort_by(|&a, &b| {
+                    all_entries[a]
+                        .rms_impact
+                        .total_cmp(&all_entries[b].rms_impact)
+                        .then_with(|| a.cmp(&b))
+                });
+                eval_slots.extend(by_rms.into_iter().take(target_n));
+            }
+        }
         for &s in &opts.include_slots {
             eval_slots.insert(s);
         }
@@ -474,12 +552,15 @@ impl Session {
             )?;
             ablation_mode = outcome.mode;
             ablation_exact_fallbacks = outcome.exact_fallbacks;
-            for (c, (mkl, mxkl, ag, fl)) in outcome.stats {
+            for (c, st) in outcome.stats {
                 let e = &mut all_entries[c];
-                e.ablation_mean_kl = Some(mkl);
-                e.ablation_max_kl = Some(mxkl);
-                e.ablation_top1_agree = Some(ag);
-                e.ablation_top1_flips = Some(fl);
+                e.ablation_mean_kl = Some(st.mean_kl);
+                e.ablation_max_kl = Some(st.max_kl);
+                e.ablation_top1_agree = Some(st.top1_agree);
+                e.ablation_top1_flips = Some(st.top1_flips);
+                e.max_abs_dz = Some(st.max_abs_dz);
+                e.rms_dz = Some(st.rms_dz);
+                e.bf16_ulp_count = Some(st.bf16_ulp_count);
             }
         }
 
@@ -489,24 +570,67 @@ impl Session {
             .map(|&s| all_entries[s].clone())
             .collect();
 
-        // Rank `top_slots` (excluding protected/modified & user-excluded slots): slots with exact
-        // ablation KL first (lowest `ablation_mean_kl`), then by lowest `rms_impact`.
+        // Rank `top_slots` (excluding protected/modified & user-excluded slots) according to `rank_by`.
         let mut ranked: Vec<FfnSlotScanEntry> = all_entries
             .into_iter()
             .filter(|e| !skip_slots.contains(&e.slot))
             .collect();
-        ranked.sort_by(|a, b| match (a.ablation_mean_kl, b.ablation_mean_kl) {
-            (Some(ka), Some(kb)) => ka
-                .total_cmp(&kb)
-                .then_with(|| a.rms_impact.total_cmp(&b.rms_impact)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.rms_impact.total_cmp(&b.rms_impact),
+        ranked.sort_by(|a, b| match opts.rank_by {
+            ScanFfnRankBy::MaxAbsThenRms => match (a.max_abs_dz, b.max_abs_dz) {
+                (Some(da), Some(db)) => a
+                    .ablation_top1_flips
+                    .unwrap_or(usize::MAX)
+                    .cmp(&b.ablation_top1_flips.unwrap_or(usize::MAX))
+                    .then_with(|| {
+                        a.bf16_ulp_count
+                            .unwrap_or(usize::MAX)
+                            .cmp(&b.bf16_ulp_count.unwrap_or(usize::MAX))
+                    })
+                    .then_with(|| da.total_cmp(&db))
+                    .then_with(|| {
+                        a.rms_dz
+                            .unwrap_or(f64::INFINITY)
+                            .total_cmp(&b.rms_dz.unwrap_or(f64::INFINITY))
+                    })
+                    .then_with(|| a.max_impact.total_cmp(&b.max_impact))
+                    .then_with(|| a.rms_impact.total_cmp(&b.rms_impact))
+                    .then_with(|| a.slot.cmp(&b.slot)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a
+                    .max_impact
+                    .total_cmp(&b.max_impact)
+                    .then_with(|| a.rms_impact.total_cmp(&b.rms_impact))
+                    .then_with(|| a.slot.cmp(&b.slot)),
+            },
+            ScanFfnRankBy::MaxImpact => a
+                .max_impact
+                .total_cmp(&b.max_impact)
+                .then_with(|| a.rms_impact.total_cmp(&b.rms_impact))
+                .then_with(|| a.slot.cmp(&b.slot)),
+            ScanFfnRankBy::RmsImpact => a
+                .rms_impact
+                .total_cmp(&b.rms_impact)
+                .then_with(|| a.max_impact.total_cmp(&b.max_impact))
+                .then_with(|| a.slot.cmp(&b.slot)),
+            ScanFfnRankBy::AblationMeanKl => match (a.ablation_mean_kl, b.ablation_mean_kl) {
+                (Some(ka), Some(kb)) => ka
+                    .total_cmp(&kb)
+                    .then_with(|| a.rms_impact.total_cmp(&b.rms_impact))
+                    .then_with(|| a.slot.cmp(&b.slot)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a
+                    .rms_impact
+                    .total_cmp(&b.rms_impact)
+                    .then_with(|| a.slot.cmp(&b.slot)),
+            },
         });
         ranked.truncate(opts.top_k.max(1).min(d_ff));
 
         Ok(ScanFfnSlotsReport {
             layer,
+            rank_by: opts.rank_by,
             total_slots: d_ff,
             traces_scanned: opts.traces.len(),
             tokens_scanned: total_tokens,

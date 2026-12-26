@@ -442,6 +442,7 @@ fn scan_ffn_slots_finds_dormant_slot_with_exact_ballast_masked_ablation_kl() {
         protect_modified_slots: true,
         zero_ballast: true,
         max_ablation_tokens: 0,
+        ..Default::default()
     };
 
     // First scan warms L3 layer checkpoint; second scan resumes directly from L3!

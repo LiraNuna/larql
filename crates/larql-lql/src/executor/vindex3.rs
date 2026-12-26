@@ -139,7 +139,9 @@ pub use project_out::ProjectOutSummary;
 pub use read_only::{ResumeDlaSpec, V3ReadOnlyView};
 pub use ref_overlay::{CompareBaseline, WarmResumeReport};
 pub use scale_overlay::{ScaleOverlayOptions, ScaleOverlayReport};
-pub use scan_ffn_slots::{FfnSlotScanEntry, ScanFfnSlotsOptions, ScanFfnSlotsReport};
+pub use scan_ffn_slots::{
+    FfnSlotScanEntry, ScanFfnRankBy, ScanFfnSlotsOptions, ScanFfnSlotsReport,
+};
 pub(crate) use session::*;
 pub use soft_prompt::{SoftPromptState, SoftPromptSummary};
 pub use solve_head_delta::{

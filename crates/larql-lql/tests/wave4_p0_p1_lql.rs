@@ -4,14 +4,16 @@
 //! 3. Parallel prefix-trie `diff_seq_kl_batch` + `compare_against: ResumeRef | Base` + `V3ReadOnlyView` parallel `diff_seq_kl` & `logit_diff_multi`
 //! 4. Automated `P->F` first-divergence `diff_trace_divergence` + `diff_rollout` (`dla_at_first_divergence`) + `diff_seq_kl` (`dla_top_k_flips`)
 //! 5. Parent-relative `overlay_interference_with_base` + `gate_proj` + 6-iter spectral norm / effective rank
+//! 6. Gen-4 `quiet6`-aware `scan_ffn_slots` (`rank_by: MaxAbsThenRms` + `max_abs_dz`, `rms_dz`, `bf16_ulp_count`)
 
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
     CompareBaseline, DiffRolloutOptions, DiffSeqKlBatchOptions, DiffTraceDivergenceOptions,
-    DlaTarget, FfnSlotPatch, FrozenCompareAgainst, FrozenSpec, GreedyPromptSpec, SeqKlBatchItem,
-    SeqKlTeacher, SlerpMode, SlerpSpec, TraceDivergenceItem,
+    DlaTarget, FfnSlotPatch, FrozenCompareAgainst, FrozenSpec, GreedyPromptSpec,
+    NullspaceTraceSpec, ScanFfnRankBy, ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher,
+    SlerpMode, SlerpSpec, TraceDivergenceItem,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -846,6 +848,47 @@ fn parent_relative_overlay_interference_covers_gate_proj_and_spectral_norm() {
     );
     assert!(rel_rep.per_layer_summary.contains_key(&3));
     assert!(rel_rep.per_layer_summary[&3].slerp_omega_deg.unwrap() > 80.0);
+}
+
+#[test]
+fn quiet6_scan_ffn_slots_ranks_by_max_abs_then_rms_and_emits_dz_telemetry() {
+    let (_dir, vindex) = build_fixture();
+    let s = open_session(&vindex, None);
+    let traces = vec![
+        NullspaceTraceSpec {
+            text: "t1 t2 t3 t4 t5 t6 t7 t8".into(),
+            weight: 1.0,
+        },
+        NullspaceTraceSpec {
+            text: "t9 t10 t11 t12 t13 t14 t15".into(),
+            weight: 1.0,
+        },
+    ];
+    let rep = s
+        .scan_ffn_slots(&ScanFfnSlotsOptions {
+            layer: Some(3),
+            traces,
+            top_k: 6,
+            eval_ablation_top_n: 8,
+            include_slots: vec![5, 6, 0],
+            rank_by: ScanFfnRankBy::MaxAbsThenRms,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rep.rank_by, ScanFfnRankBy::MaxAbsThenRms);
+    assert_eq!(rep.top_slots[0].slot, 5);
+    assert_eq!(rep.top_slots[1].slot, 6);
+    for e in &rep.requested_slots {
+        assert!(e.max_abs_dz.is_some());
+        assert!(e.rms_dz.is_some());
+        assert!(e.bf16_ulp_count.is_some());
+    }
+    let s5 = &rep.requested_slots[0];
+    let s6 = &rep.requested_slots[1];
+    let s0 = &rep.requested_slots[2];
+    assert_eq!(s5.max_abs_dz.unwrap(), 0.0);
+    assert_eq!(s5.bf16_ulp_count.unwrap(), 0);
+    assert!(s6.max_abs_dz.unwrap() < s0.max_abs_dz.unwrap());
 }
 
 #[test]

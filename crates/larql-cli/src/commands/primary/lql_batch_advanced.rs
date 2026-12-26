@@ -3,7 +3,7 @@
 use larql_lql::operations::{
     DiffOpenerTreeOptions, DiffRolloutOptions, DiffSeqKlBatchOptions, DiffTraceDivergenceOptions,
     DlaTarget, FitSwigluNeuronOptions, FitSwigluNeuronsOptions, FitSwigluTokenDelta,
-    GreedyPromptSpec, LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions,
+    GreedyPromptSpec, LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions, ScanFfnRankBy,
     ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher, SwigluNeuronSpec, TraceDivergenceItem,
 };
 use larql_lql::Session;
@@ -296,6 +296,20 @@ fn exec_scan_ffn_slots(session: &Session, rec: &ProbeRecord) -> Result<Value, St
         .or(rec.nullspace_traces.as_deref())
         .or(rec.prompts.as_deref());
     let traces = parse_nullspace_traces(raw_traces, "traces")?;
+    let rank_by = match rec.rank_by.as_deref().map(str::trim) {
+        None | Some("") => ScanFfnRankBy::AblationMeanKl,
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "ablation_mean_kl" | "mean_kl" | "kl" => ScanFfnRankBy::AblationMeanKl,
+            "max_abs_then_rms" | "quiet6" | "max_abs_dz" => ScanFfnRankBy::MaxAbsThenRms,
+            "max_impact" => ScanFfnRankBy::MaxImpact,
+            "rms_impact" => ScanFfnRankBy::RmsImpact,
+            other => {
+                return Err(format!(
+                    "invalid `scan_ffn_slots.rank_by` `{other}` (expected ablation_mean_kl, max_abs_then_rms, quiet6, max_impact, or rms_impact)"
+                ));
+            }
+        },
+    };
     let opts = ScanFfnSlotsOptions {
         layer: rec.layer,
         traces,
@@ -313,6 +327,7 @@ fn exec_scan_ffn_slots(session: &Session, rec: &ProbeRecord) -> Result<Value, St
         protect_modified_slots: rec.protect_modified_slots.unwrap_or(true),
         zero_ballast: rec.zero_ballast.unwrap_or(true),
         max_ablation_tokens: rec.max_ablation_tokens.unwrap_or(256),
+        rank_by,
     };
     let rep = session.scan_ffn_slots(&opts).map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())

@@ -241,6 +241,7 @@ fn prefix_layer_cache_shared_across_l3_edits_across_sessions() {
                 protect_modified_slots: true,
                 zero_ballast: true,
                 max_ablation_tokens: 16,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(r1.resumed_traces, 0);
@@ -265,6 +266,7 @@ fn prefix_layer_cache_shared_across_l3_edits_across_sessions() {
                 protect_modified_slots: true,
                 zero_ballast: true,
                 max_ablation_tokens: 16,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(r2.resumed_traces, 1);

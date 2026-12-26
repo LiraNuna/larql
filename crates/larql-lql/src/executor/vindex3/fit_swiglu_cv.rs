@@ -519,6 +519,7 @@ pub(super) fn resolve_neuron_slots(
         protect_modified_slots: opts.protect_modified_slots,
         zero_ballast: opts.zero_ballast,
         max_ablation_tokens: opts.auto_slot_max_ablation_tokens,
+        ..Default::default()
     })?;
     let mut cands = scan.top_slots;
     cands.sort_by(|a, b| {
