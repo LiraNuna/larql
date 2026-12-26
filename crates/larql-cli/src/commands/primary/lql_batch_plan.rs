@@ -12,17 +12,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use larql_lql::operations::V3ReadOnlyView;
+use larql_lql::operations::{SeqKlTeacher, V3ReadOnlyView};
 use larql_lql::Session;
 use serde_json::{json, Value};
 
 use super::lql_batch::exec_probe;
 use super::lql_batch_parse::{
-    format_progress_meta, parse_layers, parse_optional_usize_vec, parse_target,
+    format_progress_meta, parse_layers, parse_optional_usize_vec, parse_pairs, parse_target,
 };
 use super::lql_batch_record::{
-    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, parse_resume_dla_spec,
-    ProbeRecord,
+    parse_attn_probe_spec, parse_attn_spans, parse_compare_baseline, parse_conditional_dla,
+    parse_resume_dla_spec, ProbeRecord,
 };
 
 pub(super) enum ParsedBatchItem {
@@ -62,11 +62,16 @@ fn is_reorderable_prompt_op(op_name: &str, rec: &ProbeRecord) -> bool {
 /// independent-subtree execution (`--batch-workers > 1`).
 fn is_parallel_read_only_op(op_name: &str, rec: &ProbeRecord) -> bool {
     rec.prompt.is_some()
-        && match op_name {
-            "logit_diff" | "diff_logit_diff" => rec.pairs.is_none() && rec.positions.is_none(),
-            "dla" | "diff_dla" | "diff_resume_dla" | "diff_attn" => true,
-            _ => false,
-        }
+        && matches!(
+            op_name,
+            "logit_diff"
+                | "diff_logit_diff"
+                | "dla"
+                | "diff_dla"
+                | "diff_resume_dla"
+                | "diff_attn"
+                | "diff_seq_kl"
+        )
 }
 
 /// Resolve the default operation name for a parsed [`ProbeRecord`].
@@ -236,7 +241,9 @@ pub(super) fn execute_planned_items(
             matches!(
                 it,
                 ParsedBatchItem::Valid { op_name, rec, .. }
-                    if op_name.starts_with("diff_") || rec.attn_spans.is_some()
+                    if op_name.starts_with("diff_")
+                        || rec.attn_spans.is_some()
+                        || rec.resume_dla_if.is_some()
             )
         });
         let parallel_view = if can_parallel {
@@ -428,36 +435,81 @@ fn exec_read_only_probe(
         .ok_or_else(|| format!("`{op}` requires `prompt`"))?;
     match op {
         "logit_diff" | "diff_logit_diff" => {
-            let ta = parse_target(rec.for_target.as_ref(), "for")?;
-            let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
-            let cond = parse_conditional_dla(rec)?;
-            let attn_probe = parse_attn_probe_spec(rec)?;
-            let resume_dla = parse_resume_dla_spec(rec)?;
-            if op == "diff_logit_diff" {
-                let report = view
-                    .diff_logit_diff_with_resume_dla(
-                        prompt,
-                        ta,
-                        tb,
-                        cond.as_ref(),
-                        attn_probe.as_ref(),
-                        resume_dla.as_ref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(&report).map_err(|e| e.to_string())
+            if rec.pairs.is_some() || rec.positions.is_some() {
+                if rec.dla_if.is_some() || rec.attn_spans.is_some() || rec.resume_dla_if.is_some() {
+                    return Err(format!(
+                        "`{op}` does not support `dla_if`/`attn_spans`/`resume_dla_if` together with multi-pair `pairs`/`positions`"
+                    ));
+                }
+                let pairs = parse_pairs(rec)?;
+                if op == "diff_logit_diff" {
+                    let report = view
+                        .diff_logit_diff_multi(prompt, &pairs, rec.positions.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                } else {
+                    let report = view
+                        .logit_diff_multi(prompt, &pairs, rec.positions.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                }
             } else {
-                let report = view
-                    .logit_diff_with_resume_dla(
-                        prompt,
-                        ta,
-                        tb,
-                        cond.as_ref(),
-                        attn_probe.as_ref(),
-                        resume_dla.as_ref(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(&report).map_err(|e| e.to_string())
+                let ta = parse_target(rec.for_target.as_ref(), "for")?;
+                let tb = parse_target(rec.vs_target.as_ref(), "vs")?;
+                let cond = parse_conditional_dla(rec)?;
+                let attn_probe = parse_attn_probe_spec(rec)?;
+                let resume_dla = parse_resume_dla_spec(rec)?;
+                if op == "diff_logit_diff" {
+                    let report = view
+                        .diff_logit_diff_with_resume_dla(
+                            prompt,
+                            ta,
+                            tb,
+                            cond.as_ref(),
+                            attn_probe.as_ref(),
+                            resume_dla.as_ref(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                } else {
+                    let report = view
+                        .logit_diff_with_resume_dla(
+                            prompt,
+                            ta,
+                            tb,
+                            cond.as_ref(),
+                            attn_probe.as_ref(),
+                            resume_dla.as_ref(),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(&report).map_err(|e| e.to_string())
+                }
             }
+        }
+        "diff_seq_kl" => {
+            let teacher = rec.teacher.unwrap_or(SeqKlTeacher::Candidate);
+            let top_k = rec
+                .top_k
+                .or_else(|| rec.top.map(|t| t as usize))
+                .unwrap_or(15);
+            let top_tokens = rec.top_tokens.unwrap_or(5);
+            let buckets = rec.buckets.unwrap_or(8);
+            let include_per_token = rec.include_per_token.unwrap_or(true);
+            let compare_against = parse_compare_baseline(rec.compare_against.as_deref())?;
+            let report = view
+                .diff_seq_kl_with_baseline(
+                    prompt,
+                    rec.start_pos,
+                    rec.end_pos,
+                    teacher,
+                    top_k,
+                    top_tokens,
+                    buckets,
+                    include_per_token,
+                    compare_against,
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())
         }
         "dla" | "diff_dla" | "diff_resume_dla" => {
             let ta = parse_target(rec.for_target.as_ref(), "for")?;

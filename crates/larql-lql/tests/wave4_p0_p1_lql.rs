@@ -1,13 +1,15 @@
 //! End-to-end integration tests for LARQL Wave 4 P0 + P1 upgrades:
 //! 1. Parallel `warm_resume_layer_with_workers` + `set_resume_overlay_from_snapshot` zero-disk 2-stage sweep
 //! 2. Relative `ASSERT FROZEN` (`against: ResumeRef | Ref | Base`) + `relative_resume_overlay_stats`
+//! 3. Parallel prefix-trie `diff_seq_kl_batch` + `compare_against: ResumeRef | Base` + `V3ReadOnlyView` parallel `diff_seq_kl` & `logit_diff_multi`
 //! 5. Parent-relative `overlay_interference_with_base` + `gate_proj` + 6-iter spectral norm / effective rank
 
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
-    DlaTarget, FfnSlotPatch, FrozenCompareAgainst, FrozenSpec, SlerpMode, SlerpSpec,
+    CompareBaseline, DiffSeqKlBatchOptions, DlaTarget, FfnSlotPatch, FrozenCompareAgainst,
+    FrozenSpec, SeqKlBatchItem, SeqKlTeacher, SlerpMode, SlerpSpec,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -478,6 +480,144 @@ fn relative_assert_frozen_against_resume_ref_closes_gen4_head_blindspot() {
         "expected L01.H02 violation, got {:?}",
         leak_rep.violations
     );
+}
+
+#[test]
+fn parallel_kl_trie_compare_against_resume_ref_and_readonly_multi_pos_match_serial() {
+    let (dir, vindex) = build_fixture();
+    let parent_dir = dir.path().join("kl_parent");
+    let cand_dir = dir.path().join("kl_cand");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::create_dir_all(&cand_dir).unwrap();
+
+    let base_l2_w2 = lcg_values(HIDDEN * INTERMEDIATE, 313);
+    let base_l3_w2 = lcg_values(HIDDEN * INTERMEDIATE, 413);
+    let mut p_l2 = base_l2_w2.clone();
+    p_l2[2 * INTERMEDIATE + 1] += 0.25;
+    let mut c_l3 = base_l3_w2.clone();
+    c_l3[3 * INTERMEDIATE + 2] += 0.35;
+
+    let mut sp = ShardBuilder::new();
+    push_bf16(
+        &mut sp,
+        "model.layers.2.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &p_l2,
+    );
+    sp.write(&parent_dir);
+
+    let mut sc = ShardBuilder::new();
+    push_bf16(
+        &mut sc,
+        "model.layers.2.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &p_l2,
+    );
+    push_bf16(
+        &mut sc,
+        "model.layers.3.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &c_l3,
+    );
+    sc.write(&cand_dir);
+
+    // 4 items forming 2 shared-prefix subtrees (long 6t shared prefixes + distinct suffixes).
+    let items = vec![
+        SeqKlBatchItem {
+            id: "a1".into(),
+            prompt: "t1 t2 t3 t4 t5 t6 t7 t8 t9 t10".into(),
+            start_pos: Some(6),
+            end_pos: None,
+        },
+        SeqKlBatchItem {
+            id: "b1".into(),
+            prompt: "t20 t21 t22 t23 t24 t25 t26 t27 t28".into(),
+            start_pos: Some(5),
+            end_pos: None,
+        },
+        SeqKlBatchItem {
+            id: "a2".into(),
+            prompt: "t1 t2 t3 t4 t5 t6 t11 t12 t13 t14".into(),
+            start_pos: Some(6),
+            end_pos: None,
+        },
+        SeqKlBatchItem {
+            id: "b2".into(),
+            prompt: "t20 t21 t22 t23 t24 t25 t29 t30 t31".into(),
+            start_pos: Some(5),
+            end_pos: None,
+        },
+    ];
+
+    let mut s = open_session(&vindex, None);
+    s.set_resume_overlay(parent_dir.to_str().unwrap()).unwrap();
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: cand_dir.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+
+    // Serial vs Parallel trie KL batch vs Base must be bit-exact!
+    let rep_serial = s
+        .diff_seq_kl_batch(&DiffSeqKlBatchOptions {
+            items: items.clone(),
+            teacher_side: SeqKlTeacher::Reference,
+            workers: 1,
+            compare_against: CompareBaseline::Base,
+            ..Default::default()
+        })
+        .unwrap();
+    let rep_par = s
+        .diff_seq_kl_batch(&DiffSeqKlBatchOptions {
+            items: items.clone(),
+            teacher_side: SeqKlTeacher::Reference,
+            workers: 4,
+            compare_against: CompareBaseline::Base,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rep_par.workers_used, 2);
+    assert!((rep_serial.mean_kl_weighted - rep_par.mean_kl_weighted).abs() < 1e-6);
+
+    // Compare against `resume_ref`: strictly different from Base KL (isolates L3 delta only!).
+    let rep_resume = s
+        .diff_seq_kl_batch(&DiffSeqKlBatchOptions {
+            items: items.clone(),
+            teacher_side: SeqKlTeacher::Reference,
+            workers: 4,
+            compare_against: CompareBaseline::ResumeRef,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(rep_resume.mean_kl_weighted > 0.0);
+    assert_ne!(
+        (rep_resume.mean_kl_weighted * 1e6).round() as i64,
+        (rep_serial.mean_kl_weighted * 1e6).round() as i64
+    );
+
+    // V3ReadOnlyView supports multi-position logit_diff_multi & diff_seq_kl concurrently!
+    let view = s.v3_read_only_view(true).unwrap();
+    let multi = view
+        .diff_logit_diff_multi(
+            &items[0].prompt,
+            &[(DlaTarget::Id(1), DlaTarget::Id(2))],
+            Some(&[5, -1]),
+        )
+        .unwrap();
+    assert_eq!(multi.entries.len(), 2);
+    let kl_view = view
+        .diff_seq_kl_with_baseline(
+            &items[0].prompt,
+            Some(6),
+            None,
+            SeqKlTeacher::Reference,
+            3,
+            3,
+            2,
+            false,
+            CompareBaseline::ResumeRef,
+        )
+        .unwrap();
+    assert!((kl_view.mean_kl - rep_resume.results[0].report.mean_kl).abs() < 1e-6);
 }
 
 #[test]

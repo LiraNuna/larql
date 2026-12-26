@@ -16,7 +16,10 @@ use super::logit_diff::{
     evaluate_contrastive_pair, forward_final_hidden, forward_final_hidden_capturing,
     forward_final_hidden_resumed, plan_contrastive_targets, ContrastivePlan,
 };
-use super::ref_overlay::{best_plain_dirty_layer, first_dirty_layer_between, resolve_diff_ref};
+use super::ref_overlay::{
+    best_cand_resume_dirty_layer, best_plain_dirty_layer, first_dirty_layer_between,
+    resolve_diff_ref,
+};
 use super::{
     encode_raw_prompt, prepared_operands_for_session, v3_continuation, PreparedCache,
     PreparedCacheKey, SoftPromptState, V3Runtime,
@@ -105,13 +108,44 @@ impl Session {
         pairs: &[(DlaTarget, DlaTarget)],
         positions: Option<&[isize]>,
     ) -> Result<MultiLogitDiffReport, LqlError> {
+        self.v3_read_only_raw("LOGIT DIFF")?
+            .logit_diff_multi(prompt, pairs, positions)
+    }
+
+    /// Compare multiple `(for, vs)` pairs across one or more positions between active Candidate
+    /// and Reference / Base in at most 1 Ref + 1 Candidate pass (with `first_dirty_layer` resume
+    /// and state-keyed hidden cache reuse when scoring the last position).
+    pub fn diff_logit_diff_multi(
+        &self,
+        prompt: &str,
+        pairs: &[(DlaTarget, DlaTarget)],
+        positions: Option<&[isize]>,
+    ) -> Result<MultiDiffLogitDiffReport, LqlError> {
+        self.v3_read_only_raw("DIFF LOGIT DIFF")?
+            .diff_logit_diff_multi(prompt, pairs, positions)
+    }
+}
+
+impl super::V3ReadOnlyView<'_> {
+    /// Thread-safe (`Sync`) multi-pair / multi-position `LOGIT DIFF`.
+    pub fn logit_diff_multi(
+        &self,
+        prompt: &str,
+        pairs: &[(DlaTarget, DlaTarget)],
+        positions: Option<&[isize]>,
+    ) -> Result<MultiLogitDiffReport, LqlError> {
         if pairs.is_empty() {
             return Err(LqlError::Execution(
                 "logit_diff_multi requires at least one (for, vs) pair".into(),
             ));
         }
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("LOGIT DIFF")?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
         let output_op =
             runtime.plan().output.as_ref().ok_or_else(|| {
                 LqlError::Execution("the component carries no output head".into())
@@ -223,9 +257,7 @@ impl Session {
         })
     }
 
-    /// Compare multiple `(for, vs)` pairs across one or more positions between active Candidate
-    /// and untouched Base in at most 1 Base + 1 Candidate pass (with `first_dirty_layer` resume
-    /// and state-keyed hidden cache reuse when scoring the last position).
+    /// Thread-safe (`Sync`) multi-pair / multi-position `DIFF LOGIT DIFF`.
     pub fn diff_logit_diff_multi(
         &self,
         prompt: &str,
@@ -237,8 +269,13 @@ impl Session {
                 "diff_logit_diff_multi requires at least one (for, vs) pair".into(),
             ));
         }
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DIFF LOGIT DIFF")?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
         let output_op =
             runtime.plan().output.as_ref().ok_or_else(|| {
                 LqlError::Execution("the component carries no output head".into())
@@ -276,6 +313,18 @@ impl Session {
                 )
             })
             .flatten();
+        let cand_dirty_layer = (!candidate_has_soft_prompt)
+            .then(|| {
+                best_cand_resume_dirty_layer(
+                    runtime,
+                    prepared_cache,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    &ref_state,
+                )
+            })
+            .flatten();
 
         let dirty_pfp = dirty_layer.and_then(|l| {
             super::disk_cache::prefix_state_fingerprint(runtime.plan(), Some(&ref_state.key), None, l)
@@ -300,17 +349,20 @@ impl Session {
         let (cand_hiddens, candidate_cached) = if same_as_ref {
             (base_hiddens.clone(), base_cached)
         } else {
-            let resume_ckpt = dirty_layer.and_then(|max_l| {
+            let resume_ckpt = cand_dirty_layer.and_then(|max_l| {
                 prepared_cache.get_prefix_layer_at_most(
                     runtime.plan(),
-                    Some(&ref_state.key),
+                    cand_key.as_ref(),
                     None,
                     &prompt_ids,
                     max_l,
                 )
             });
+            let cand_cap_pfp = cand_dirty_layer.and_then(|l| {
+                super::disk_cache::prefix_state_fingerprint(runtime.plan(), cand_key.as_ref(), None, l)
+            });
             let cand_cap = if resume_ckpt.is_none() {
-                dirty_layer.zip(dirty_pfp.as_deref())
+                cand_dirty_layer.zip(cand_cap_pfp.as_deref())
             } else {
                 None
             };

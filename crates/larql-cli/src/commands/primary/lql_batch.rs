@@ -23,8 +23,8 @@ use super::lql_batch_parse::{
 };
 use super::lql_batch_plan::{execute_planned_items, parse_jsonl_items};
 use super::lql_batch_record::{
-    parse_attn_probe_spec, parse_attn_spans, parse_conditional_dla, parse_greedy_prompts_and_stops,
-    parse_resume_dla_spec, ProbeRecord,
+    parse_attn_probe_spec, parse_attn_spans, parse_compare_baseline, parse_conditional_dla,
+    parse_greedy_prompts_and_stops, parse_resume_dla_spec, ProbeRecord,
 };
 
 pub fn run_prompts_jsonl(
@@ -522,8 +522,9 @@ pub(super) fn exec_probe(
             let top_tokens = rec.top_tokens.unwrap_or(5);
             let buckets = rec.buckets.unwrap_or(8);
             let include_per_token = rec.include_per_token.unwrap_or(true);
+            let compare_against = parse_compare_baseline(rec.compare_against.as_deref())?;
             let report = session
-                .diff_seq_kl(
+                .diff_seq_kl_with_baseline(
                     prompt,
                     rec.start_pos,
                     rec.end_pos,
@@ -532,6 +533,7 @@ pub(super) fn exec_probe(
                     top_tokens,
                     buckets,
                     include_per_token,
+                    compare_against,
                 )
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&report).map_err(|e| e.to_string())

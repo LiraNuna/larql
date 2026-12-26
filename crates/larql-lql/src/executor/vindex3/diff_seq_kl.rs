@@ -214,7 +214,7 @@ pub(super) fn diff_seq_kl_with_resolved(
                 super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, rl)
             });
             let warm = want_fp.as_deref().map(|fp| (prepared_cache, fp));
-            let ref_prefix = (use_prefix_cache && want_rl.is_none() && ref_res.is_none())
+            let ref_prefix = (use_prefix_cache && want_rl.is_none())
                 .then_some((prepared_cache, &ref_state.key, s_pos));
             let (ref_rows, cap_rl, ref_offset) = forward_all_post_layer(
                 runtime,
@@ -258,14 +258,15 @@ pub(super) fn diff_seq_kl_with_resolved(
     let cand_target_dirty = cand_dirty_layer.or(dirty_layer);
     let cand_want_rl =
         if ref_cached || cand_dirty_layer.is_some_and(|cd| dirty_layer.is_none_or(|rd| cd > rd)) {
-            cand_target_dirty.filter(|&rl| resume_layer.is_none_or(|cl| cl < rl))
+            cand_target_dirty
+                .filter(|&rl| rl < plan.layers.len() && resume_layer.is_none_or(|cl| cl < rl))
         } else {
             None
         };
     let cand_want_fp = cand_want_rl
         .and_then(|rl| super::disk_cache::prefix_state_fingerprint(plan, cand_key, None, rl));
     let cand_warm = cand_want_fp.as_deref().map(|fp| (prepared_cache, fp));
-    let cand_prefix = if use_prefix_cache && cand_want_rl.is_none() && cand_resume_buf.is_none() {
+    let cand_prefix = if use_prefix_cache && cand_want_rl.is_none() {
         cand_key.map(|k| (prepared_cache, k, s_pos))
     } else {
         None
@@ -616,12 +617,13 @@ fn forward_all_post_layer(
     let last_layer = plan.layers.len().saturating_sub(1);
 
     // Optional shared-prefix KV/conv reuse when we don't need positions `< max_prefix_len`.
+    // Supports BOTH full-stack (`resume == None`) and resumed-layer (`resume == Some((rl, rows))`)
+    // execution so parallel trie subtrees reuse shared system-prompt KV states at L12/L16 too!
     let (mut kv, prefix_len): (
         Box<dyn larql_vindex::format::vindex3::opplan::exec::kv::KvState>,
         usize,
     ) = if let Some((cache, wkey, max_prefix_len)) = prefix_opt.filter(|(_, _, mp)| {
         *mp >= 4
-            && resume.is_none()
             && capture_layer.is_none()
             && soft_prompt_embeds.is_none()
             && prefix_cache::plan_supports_prefix_cache(runtime)
@@ -630,17 +632,32 @@ fn forward_all_post_layer(
             weights: wkey.clone(),
             soft_prompt_sha256: None,
         };
-        let (state, plen) = prefix_cache::acquire_prefix_state(
-            runtime,
-            ops,
-            cache.prefix(),
-            &pkey,
-            None,
-            prompt_ids,
-            max_prefix_len,
-        )?;
-        cache.prefix().record_last_prompt(&pkey, prompt_ids);
-        (Box::new(state), plen)
+        if let Some((rl, rows)) = resume {
+            let (state, plen, _) = prefix_cache::acquire_resumed_prefix_state(
+                runtime,
+                ops,
+                cache.prefix(),
+                &pkey,
+                rl,
+                prompt_ids,
+                rows,
+                max_prefix_len,
+                None,
+            )?;
+            (Box::new(state), plen)
+        } else {
+            let (state, plen) = prefix_cache::acquire_prefix_state(
+                runtime,
+                ops,
+                cache.prefix(),
+                &pkey,
+                None,
+                prompt_ids,
+                max_prefix_len,
+            )?;
+            cache.prefix().record_last_prompt(&pkey, prompt_ids);
+            (Box::new(state), plen)
+        }
     } else {
         let mut kv = v3_continuation(runtime)?.build();
         if let Some(embeds) = soft_prompt_embeds {
@@ -696,7 +713,7 @@ fn forward_all_post_layer(
 
     let resume_pt = resume.map(|(l, rows)| ResumePoint {
         next_layer: l,
-        hidden: Plane::Rows(rows.to_vec()),
+        hidden: Plane::Rows(rows[prefix_len..].to_vec()),
     });
     let taps_opt = capture_layer.map(|_| (&tap_req, &mut tap_out));
 

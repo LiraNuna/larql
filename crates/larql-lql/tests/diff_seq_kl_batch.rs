@@ -275,6 +275,7 @@ fn diff_seq_kl_batch_propagates_sim_bf16_to_workers_and_resumes_from_disk_cache(
         buckets: 2,
         include_per_token: false,
         workers: 4,
+        ..Default::default()
     };
 
     // 1. Run parallel workers=4 with sim_bf16=true on ov_a, populating disk cache

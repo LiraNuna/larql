@@ -1,8 +1,9 @@
 //! JSONL probe record schema for `larql lql --prompts-jsonl`.
 
 use larql_lql::operations::{
-    AttnKeySpan, AttnSpanProbeSpec, BlendComponent, ConditionalDlaSpec, FrozenCompareAgainst,
-    FrozenSpec, GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec, SeqKlTeacher, ThresholdOp,
+    AttnKeySpan, AttnSpanProbeSpec, BlendComponent, CompareBaseline, ConditionalDlaSpec,
+    FrozenCompareAgainst, FrozenSpec, GreedyPromptSpec, GreedyStopToken, OverlayTargetSpec,
+    SeqKlTeacher, ThresholdOp,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -361,10 +362,26 @@ pub(super) struct ProbeRecord {
     pub(super) pin_ballast: Option<bool>,
     #[serde(default)]
     pub(super) resume_dla_if: Option<Value>,
+    #[serde(default, alias = "against")]
+    pub(super) compare_against: Option<String>,
     #[serde(default, alias = "parent", alias = "parent_overlay")]
     pub(super) base_overlay: Option<String>,
     #[serde(default)]
     pub(super) emit_delta_vs_resume: Option<bool>,
+}
+
+pub(super) fn parse_compare_baseline(raw: Option<&str>) -> Result<CompareBaseline, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(CompareBaseline::Ref),
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "ref" | "reference" => Ok(CompareBaseline::Ref),
+            "resume_ref" | "resume" => Ok(CompareBaseline::ResumeRef),
+            "base" | "raw_base" => Ok(CompareBaseline::Base),
+            other => Err(format!(
+                "invalid `compare_against` `{other}` (expected ref, resume_ref, or base)"
+            )),
+        },
+    }
 }
 
 pub(super) fn parse_attn_probe_spec(

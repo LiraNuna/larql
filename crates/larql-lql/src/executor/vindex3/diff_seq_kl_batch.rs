@@ -7,10 +7,12 @@ use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residua
 use serde::Serialize;
 
 use super::diff_seq_kl::{diff_seq_kl_with_resolved, DiffSeqKlReport, SeqKlTeacher};
-use super::prepared_operands_for_session;
+use super::prefix_plan::plan_prefix_trie_order;
 use super::ref_overlay::{
-    best_cand_resume_dirty_layer, first_dirty_layer_between, resolve_diff_ref,
+    best_cand_resume_dirty_layer, first_dirty_layer_between, resolve_diff_baseline,
+    CompareBaseline,
 };
+use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::error::LqlError;
 use crate::executor::Session;
 
@@ -34,6 +36,8 @@ pub struct DiffSeqKlBatchOptions {
     pub include_per_token: bool,
     /// Number of concurrent trace workers (`1` = sequential, `2..=8` = parallel over shared Ref/Cand).
     pub workers: usize,
+    /// Baseline to compare Candidate against (`Ref` default, `ResumeRef`, or `Base`).
+    pub compare_against: CompareBaseline,
 }
 
 impl Default for DiffSeqKlBatchOptions {
@@ -46,6 +50,7 @@ impl Default for DiffSeqKlBatchOptions {
             buckets: 4,
             include_per_token: false,
             workers: 2,
+            compare_against: CompareBaseline::Ref,
         }
     }
 }
@@ -78,12 +83,11 @@ pub struct DiffSeqKlBatchReport {
     pub elapsed_ms: f64,
 }
 
-impl Session {
-    /// Profile full-sequence per-token teacher–student divergence (`KL(P_teacher || P_student)`,
-    /// `reverse_kl`, `JSD`, `exact_top1_flip_count`, `margin_erosion`, positional buckets, and
-    /// top-`k` competing-token breakdowns) in ONE forward pass per side + batched `lm_head`.
+impl super::V3ReadOnlyView<'_> {
+    /// Thread-safe (`Sync`) `diff_seq_kl` over a read-only VINDEX3 view with configurable
+    /// comparison baseline (`Ref` | `ResumeRef` | `Base`).
     #[allow(clippy::too_many_arguments)]
-    pub fn diff_seq_kl(
+    pub fn diff_seq_kl_with_baseline(
         &self,
         prompt: &str,
         start_pos: Option<isize>,
@@ -93,10 +97,16 @@ impl Session {
         top_tokens: usize,
         buckets: usize,
         include_per_token: bool,
+        compare_against: CompareBaseline,
     ) -> Result<DiffSeqKlReport, LqlError> {
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DIFF SEQ KL")?;
-        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            self.runtime,
+            self.tokenizer,
+            self.overlay,
+            self.bos_token,
+            self.prepared_cache,
+        );
+        let ref_state = resolve_diff_baseline(runtime, prepared_cache, compare_against)?;
         let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
@@ -147,9 +157,68 @@ impl Session {
             )
         })
     }
+}
+
+impl Session {
+    /// Profile full-sequence per-token teacher–student divergence (`KL(P_teacher || P_student)`,
+    /// `reverse_kl`, `JSD`, `exact_top1_flip_count`, `margin_erosion`, positional buckets, and
+    /// top-`k` competing-token breakdowns) in ONE forward pass per side + batched `lm_head`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_seq_kl(
+        &self,
+        prompt: &str,
+        start_pos: Option<isize>,
+        end_pos: Option<isize>,
+        teacher_side: SeqKlTeacher,
+        top_k: usize,
+        top_tokens: usize,
+        buckets: usize,
+        include_per_token: bool,
+    ) -> Result<DiffSeqKlReport, LqlError> {
+        self.diff_seq_kl_with_baseline(
+            prompt,
+            start_pos,
+            end_pos,
+            teacher_side,
+            top_k,
+            top_tokens,
+            buckets,
+            include_per_token,
+            CompareBaseline::Ref,
+        )
+    }
+
+    /// Same as [`Session::diff_seq_kl`] with explicit comparison baseline (`Ref`, `ResumeRef`, `Base`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_seq_kl_with_baseline(
+        &self,
+        prompt: &str,
+        start_pos: Option<isize>,
+        end_pos: Option<isize>,
+        teacher_side: SeqKlTeacher,
+        top_k: usize,
+        top_tokens: usize,
+        buckets: usize,
+        include_per_token: bool,
+        compare_against: CompareBaseline,
+    ) -> Result<DiffSeqKlReport, LqlError> {
+        self.v3_read_only_raw("DIFF SEQ KL")?
+            .diff_seq_kl_with_baseline(
+                prompt,
+                start_pos,
+                end_pos,
+                teacher_side,
+                top_k,
+                top_tokens,
+                buckets,
+                include_per_token,
+                compare_against,
+            )
+    }
 
     /// Score a batch of traces with `diff_seq_kl` sharing the immutable `Ref` + `Cand`
-    /// `PreparedOperands` and RAM/disk caches across `opts.workers` threads.
+    /// `PreparedOperands`, prefix-trie KV snapshots (partitioned by independent top-level
+    /// subtrees), and RAM/disk caches across `opts.workers` threads.
     pub fn diff_seq_kl_batch(
         &self,
         opts: &DiffSeqKlBatchOptions,
@@ -161,11 +230,10 @@ impl Session {
         }
         let start = std::time::Instant::now();
         let n = opts.items.len();
-        let workers = opts.workers.clamp(1, n.min(8));
 
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
             self.v3_text_program("DIFF SEQ KL BATCH")?;
-        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+        let ref_state = resolve_diff_baseline(runtime, prepared_cache, opts.compare_against)?;
         let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
@@ -193,6 +261,19 @@ impl Session {
             )
         };
 
+        // Plan prefix-trie order and partition into independent top-level subtrees so
+        // system-prompt / shared-context KV reuse works cleanly even with `workers > 1`!
+        let mut token_seqs = Vec::with_capacity(n);
+        for it in &opts.items {
+            token_seqs.push(encode_raw_prompt(tokenizer, &it.prompt, bos_token)?);
+        }
+        let trie = plan_prefix_trie_order(&token_seqs);
+        let splits: Vec<Vec<u32>> = trie.shared_prefixes.into_iter().map(|(p, _)| p).collect();
+        let _splits_guard = (!splits.is_empty())
+            .then(|| prepared_cache.prefix().set_planned_splits_guard(splits));
+        let subtrees = trie.subtrees;
+        let workers = opts.workers.clamp(1, subtrees.len().clamp(1, 8));
+
         let sim_bf16 = self.sim_bf16;
         let run_one = |it: &SeqKlBatchItem| -> Result<DiffSeqKlReport, LqlError> {
             with_sim_bf16_residual(sim_bf16, || {
@@ -215,44 +296,69 @@ impl Session {
                     opts.top_tokens,
                     opts.buckets,
                     opts.include_per_token,
-                    workers == 1,
+                    true,
                 )
             })
         };
 
-        let reports: Vec<DiffSeqKlReport> = if workers == 1 {
-            opts.items
-                .iter()
-                .map(run_one)
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            let next_idx = AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<Result<DiffSeqKlReport, LqlError>>>> =
-                (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    let next_ref = &next_idx;
-                    let slots_ref = &slots;
-                    let run_ref = &run_one;
-                    scope.spawn(move || loop {
-                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
+        let reports_res: Result<Vec<DiffSeqKlReport>, LqlError> =
+            if workers <= 1 || subtrees.len() <= 1 {
+                let mut ordered: Vec<Option<DiffSeqKlReport>> = vec![None; n];
+                let mut err: Option<LqlError> = None;
+                for idx in trie.execution_order {
+                    match run_one(&opts.items[idx]) {
+                        Ok(rep) => ordered[idx] = Some(rep),
+                        Err(e) => {
+                            err = Some(e);
                             break;
                         }
-                        let res = run_ref(&opts.items[i]);
-                        *slots_ref[i].lock().unwrap() = Some(res);
-                    });
+                    }
                 }
-            });
-            let mut out = Vec::with_capacity(n);
-            for slot in slots {
-                let res = slot.into_inner().unwrap().ok_or_else(|| {
-                    LqlError::Execution("diff_seq_kl_batch missing worker result".into())
-                })?;
-                out.push(res?);
-            }
-            out
-        };
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(ordered
+                        .into_iter()
+                        .map(|r| r.expect("populated KL report"))
+                        .collect()),
+                }
+            } else {
+                let next_st = AtomicUsize::new(0);
+                let slots: Vec<std::sync::Mutex<Option<Result<DiffSeqKlReport, LqlError>>>> =
+                    (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        let next_ref = &next_st;
+                        let st_ref = &subtrees;
+                        let slots_ref = &slots;
+                        let run_ref = &run_one;
+                        scope.spawn(move || loop {
+                            let si = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if si >= st_ref.len() {
+                                break;
+                            }
+                            // Execute each subtree strictly sequentially so intra-subtree LCP
+                            // snapshots warm before sibling traces arrive.
+                            for &i in &st_ref[si] {
+                                let res = run_ref(&opts.items[i]);
+                                *slots_ref[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                            }
+                        });
+                    }
+                });
+                let mut out = Vec::with_capacity(n);
+                for slot in slots {
+                    let res = slot
+                        .into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ok_or_else(|| {
+                            LqlError::Execution("diff_seq_kl_batch missing worker result".into())
+                        })?;
+                    out.push(res?);
+                }
+                Ok(out)
+            };
+        drop(_splits_guard);
+        let reports = reports_res?;
 
         let mut total_positions = 0usize;
         let mut kl_weighted_sum = 0.0f64;

@@ -16,7 +16,7 @@ use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residua
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, PreparedOperands};
 use larql_vindex::format::vindex3::opplan::{ComponentOpPlan, LayerAttention};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::disk_cache::{prefix_state_fingerprint, state_fingerprint};
 use super::logit_diff_eval::{
@@ -29,6 +29,20 @@ use super::{
 };
 use crate::error::LqlError;
 use crate::executor::{Backend, Session};
+
+/// Baseline against which a differential operation compares the active Candidate overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareBaseline {
+    /// Active `set_ref_overlay` if mounted, otherwise untouched canonical Base (legacy default).
+    #[default]
+    Ref,
+    /// Active lightweight `set_resume_overlay` parent checkpoint (errors if not mounted).
+    #[serde(alias = "resume")]
+    ResumeRef,
+    /// Untouched canonical Base container (ignores any mounted `set_ref_overlay`).
+    Base,
+}
 
 /// Summary returned by [`Session::warm_resume_layer`].
 #[derive(Debug, Clone, Serialize)]
@@ -612,27 +626,60 @@ pub(crate) fn resolve_diff_ref(
     runtime: &V3Runtime,
     prepared_cache: &PreparedCache,
 ) -> Result<DiffRefState, LqlError> {
-    if let Some(slot) = prepared_cache.ref_overlay() {
-        let overrides = slot
-            .overlay
-            .clone_overrides()
-            .map_err(|e| LqlError::exec("clone ref overlay overrides failed", e))?;
-        return Ok(DiffRefState {
-            ops: Arc::clone(&slot.operands),
-            overrides: Some(overrides),
-            key: slot.key.clone(),
-            state_fp: slot.state_fp.clone(),
-            ref_source: Some(slot.source.clone()),
-        });
+    resolve_diff_baseline(runtime, prepared_cache, CompareBaseline::Ref)
+}
+
+/// Resolve a differential comparison baseline (`Ref` = mounted Ref overlay or Base, `ResumeRef` =
+/// mounted lightweight `set_resume_overlay` parent, `Base` = untouched canonical Base).
+pub(crate) fn resolve_diff_baseline(
+    runtime: &V3Runtime,
+    prepared_cache: &PreparedCache,
+    baseline: CompareBaseline,
+) -> Result<DiffRefState, LqlError> {
+    match baseline {
+        CompareBaseline::Ref => {
+            if let Some(slot) = prepared_cache.ref_overlay() {
+                let overrides = slot
+                    .overlay
+                    .clone_overrides()
+                    .map_err(|e| LqlError::exec("clone ref overlay overrides failed", e))?;
+                return Ok(DiffRefState {
+                    ops: Arc::clone(&slot.operands),
+                    overrides: Some(overrides),
+                    key: slot.key.clone(),
+                    state_fp: slot.state_fp.clone(),
+                    ref_source: Some(slot.source.clone()),
+                });
+            }
+            let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+            Ok(DiffRefState {
+                ops: base_ops,
+                overrides: None,
+                key: base_key,
+                state_fp: String::new(),
+                ref_source: None,
+            })
+        }
+        CompareBaseline::ResumeRef => {
+            let slot = prepared_cache.resume_overlay().ok_or_else(|| {
+                LqlError::Execution(
+                    "compare_against=`resume_ref` requires an active `set_resume_overlay` parent"
+                        .into(),
+                )
+            })?;
+            slot.to_diff_ref_state(runtime, prepared_cache)
+        }
+        CompareBaseline::Base => {
+            let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
+            Ok(DiffRefState {
+                ops: base_ops,
+                overrides: None,
+                key: base_key,
+                state_fp: String::new(),
+                ref_source: None,
+            })
+        }
     }
-    let (base_ops, base_key) = prepared_operands_for_base(runtime, prepared_cache)?;
-    Ok(DiffRefState {
-        ops: base_ops,
-        overrides: None,
-        key: base_key,
-        state_fp: String::new(),
-        ref_source: None,
-    })
 }
 
 /// Lowest layer index where `cand` differs from untouched Base (`0..L` provably bit-identical

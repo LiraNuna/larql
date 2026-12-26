@@ -11,7 +11,9 @@ use serde_json::Value;
 
 use super::lql_batch_overlay::exec_overlay_op;
 use super::lql_batch_parse::{parse_nullspace_traces, parse_optional_layer_vec, parse_target};
-use super::lql_batch_record::{parse_greedy_prompts_and_stops, ProbeRecord};
+use super::lql_batch_record::{
+    parse_compare_baseline, parse_greedy_prompts_and_stops, ProbeRecord,
+};
 
 pub(super) fn exec_advanced_probe(
     session: &mut Session,
@@ -399,6 +401,7 @@ fn exec_diff_seq_kl_batch(session: &Session, rec: &ProbeRecord) -> Result<Value,
             ));
         }
     }
+    let compare_against = parse_compare_baseline(rec.compare_against.as_deref())?;
     let opts = DiffSeqKlBatchOptions {
         items,
         teacher_side: rec.teacher.unwrap_or(SeqKlTeacher::Reference),
@@ -410,6 +413,7 @@ fn exec_diff_seq_kl_batch(session: &Session, rec: &ProbeRecord) -> Result<Value,
         buckets: rec.buckets.unwrap_or(4),
         include_per_token: rec.include_per_token.unwrap_or(false),
         workers: rec.workers.unwrap_or(2),
+        compare_against,
     };
     let rep = session
         .diff_seq_kl_batch(&opts)
