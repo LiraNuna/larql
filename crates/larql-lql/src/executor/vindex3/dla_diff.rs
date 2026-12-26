@@ -9,7 +9,7 @@ use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residua
 use larql_vindex::format::vindex3::opplan::{LayerAttention, LayerFfn};
 use serde::Serialize;
 
-use super::dla::compute_dla_on;
+use super::dla::compute_dla_on_ids;
 use super::dla_math::{dot_f64, resolve_dla_layers, resolve_dla_target, DlaCheckpointOpts};
 use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref, DiffRefState};
 use super::{
@@ -291,84 +291,153 @@ impl super::V3ReadOnlyView<'_> {
         top_channels: Option<u32>,
         cand_resume_override: Option<(usize, DlaResumeCheckpoint)>,
     ) -> Result<DlaDiffReport, LqlError> {
+        let prompt_ids = encode_raw_prompt(self.tokenizer, prompt, self.bos_token)?;
+        self.diff_dla_against_ref_state_ids(
+            &ref_state,
+            prompt_ids,
+            target_a,
+            target_b,
+            layers,
+            top_columns,
+            top_heads,
+            top_channels,
+            cand_resume_override,
+        )
+    }
+
+    /// Exact token-ID variant of `DIFF DLA` against an already-resolved [`DiffRefState`],
+    /// avoiding BPE round-trip mismatch at arbitrary divergence prefixes `prefix_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn diff_dla_against_ref_state_ids(
+        &self,
+        ref_state: &DiffRefState,
+        prompt_ids_for_key: Vec<u32>,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        layers: Option<&CaptureLayers>,
+        top_columns: Option<u32>,
+        top_heads: Option<u32>,
+        top_channels: Option<u32>,
+        cand_resume_override: Option<(usize, DlaResumeCheckpoint)>,
+    ) -> Result<DlaDiffReport, LqlError> {
+        self.diff_dla_against_ref_state_ids_with_sim(
+            ref_state,
+            prompt_ids_for_key,
+            target_a,
+            target_b,
+            layers,
+            top_columns,
+            top_heads,
+            top_channels,
+            cand_resume_override,
+            self.sim_bf16,
+            self.sim_bf16,
+        )
+    }
+
+    /// Asymmetric-`sim_bf16` token-ID `DIFF DLA`: runs Reference with `sim_bf16_ref` and
+    /// Candidate with `sim_bf16_cand`. Any side whose `sim_bf16` differs from `self.sim_bf16`
+    /// bypasses all session RAM & disk caches so `f32`/`bf16` cache entries are never mixed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn diff_dla_against_ref_state_ids_with_sim(
+        &self,
+        ref_state: &DiffRefState,
+        prompt_ids_for_key: Vec<u32>,
+        target_a: impl Into<DlaTarget>,
+        target_b: impl Into<DlaTarget>,
+        layers: Option<&CaptureLayers>,
+        top_columns: Option<u32>,
+        top_heads: Option<u32>,
+        top_channels: Option<u32>,
+        cand_resume_override: Option<(usize, DlaResumeCheckpoint)>,
+        sim_bf16_ref: bool,
+        sim_bf16_cand: bool,
+    ) -> Result<DlaDiffReport, LqlError> {
         let target_a = target_a.into();
         let target_b = target_b.into();
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+        let (runtime, tokenizer, overlay, prepared_cache) = (
             self.runtime,
             self.tokenizer,
             self.overlay,
-            self.bos_token,
             self.prepared_cache,
         );
         let start = std::time::Instant::now();
-        with_sim_bf16_residual(self.sim_bf16, || {
-            // Build immutable Base DLA cache key so multi-checkpoint overlay sweeps reuse Base DLA!
-            let plan = runtime.plan();
-            let output_op = plan.output.as_ref().ok_or_else(|| {
-                LqlError::Execution("the component carries no output head".into())
-            })?;
-            let vocab_size = output_op.projection.shape[0];
-            let prompt_ids_for_key = encode_raw_prompt(tokenizer, prompt, bos_token)?;
-            let (id_a, _) = resolve_dla_target(tokenizer, &target_a, "FOR", vocab_size)?;
-            let (id_b, _) = resolve_dla_target(tokenizer, &target_b, "VS", vocab_size)?;
-            let req_layers = resolve_dla_layers(layers, plan.layers.len())?;
-            let base_dla_key = BaseDlaCacheKey {
-                prompt_ids: prompt_ids_for_key.clone(),
-                token_id_a: id_a,
-                token_id_b: id_b,
-                layers: req_layers.clone(),
-                want_columns: top_columns.unwrap_or(0) > 0,
-                want_heads: top_heads.unwrap_or(0) > 0,
-                want_channels: top_channels.unwrap_or(0) > 0,
-            };
+        let ref_cache_ok = sim_bf16_ref == self.sim_bf16;
+        let cand_cache_ok = sim_bf16_cand == self.sim_bf16;
 
-            // Resolve Candidate against the supplied `ref_state` (Base, Ref overlay, or Resume parent).
-            let (cand_ops, cand_overrides, cand_key) =
-                prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-            let soft_prompt = prepared_cache.soft_prompt();
-            let candidate_has_weight_edits = cand_overrides.is_some();
-            let candidate_has_soft_prompt = soft_prompt.is_some();
+        // Build immutable Base DLA cache key so multi-checkpoint overlay sweeps reuse Base DLA!
+        let plan = runtime.plan();
+        let output_op = plan
+            .output
+            .as_ref()
+            .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
+        let vocab_size = output_op.projection.shape[0];
+        let (id_a, _) = resolve_dla_target(tokenizer, &target_a, "FOR", vocab_size)?;
+        let (id_b, _) = resolve_dla_target(tokenizer, &target_b, "VS", vocab_size)?;
+        let req_layers = resolve_dla_layers(layers, plan.layers.len())?;
+        let base_dla_key = BaseDlaCacheKey {
+            prompt_ids: prompt_ids_for_key.clone(),
+            token_id_a: id_a,
+            token_id_b: id_b,
+            layers: req_layers.clone(),
+            want_columns: top_columns.unwrap_or(0) > 0,
+            want_heads: top_heads.unwrap_or(0) > 0,
+            want_channels: top_channels.unwrap_or(0) > 0,
+        };
 
-            let dirty_layer = (!candidate_has_soft_prompt)
-                .then(|| {
-                    first_dirty_layer_between(
-                        runtime,
-                        &cand_ops,
-                        cand_overrides.as_ref(),
-                        cand_key.as_ref(),
-                        &ref_state,
-                    )
-                })
-                .flatten();
-            let min_tap_layer = req_layers
-                .iter()
-                .copied()
-                .filter(|&l| {
-                    (base_dla_key.want_columns
-                        && plan.layers[l]
-                            .ffn
-                            .as_ref()
-                            .and_then(LayerFfn::dense)
-                            .is_some())
-                        || (base_dla_key.want_heads && plan.layers[l].attention.softmax().is_some())
-                        || (base_dla_key.want_channels
-                            && matches!(plan.layers[l].attention, LayerAttention::ShortConv(_)))
-                })
-                .min()
-                .unwrap_or(plan.layers.len());
-            let target_resume = dirty_layer.map(|d| d.min(min_tap_layer)).filter(|&l| l > 0);
-            let resume_pfp = target_resume
-                .and_then(|l| {
-                    super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, l)
-                })
-                .unwrap_or_else(|| ref_state.state_fp.clone());
+        // Resolve Candidate against the supplied `ref_state` (Base, Ref overlay, or Resume parent).
+        let (cand_ops, cand_overrides, cand_key) =
+            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+        let soft_prompt = prepared_cache.soft_prompt();
+        let candidate_has_weight_edits = cand_overrides.is_some();
+        let candidate_has_soft_prompt = soft_prompt.is_some();
 
-            // 1. Run Reference (Base or mounted Ref overlay) via state-keyed DLA cache.
-            let (base_report, base_cached) = if let Some(cached) =
-                prepared_cache.get_state_dla(&ref_state.state_fp, &base_dla_key)
-            {
-                (cached, true)
-            } else {
+        let dirty_layer = (!candidate_has_soft_prompt)
+            .then(|| {
+                first_dirty_layer_between(
+                    runtime,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    ref_state,
+                )
+            })
+            .flatten();
+        let min_tap_layer = req_layers
+            .iter()
+            .copied()
+            .filter(|&l| {
+                (base_dla_key.want_columns
+                    && plan.layers[l]
+                        .ffn
+                        .as_ref()
+                        .and_then(LayerFfn::dense)
+                        .is_some())
+                    || (base_dla_key.want_heads && plan.layers[l].attention.softmax().is_some())
+                    || (base_dla_key.want_channels
+                        && matches!(plan.layers[l].attention, LayerAttention::ShortConv(_)))
+            })
+            .min()
+            .unwrap_or(plan.layers.len());
+        let target_resume = dirty_layer.map(|d| d.min(min_tap_layer)).filter(|&l| l > 0);
+        let resume_pfp = target_resume
+            .and_then(|l| {
+                super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, l)
+            })
+            .unwrap_or_else(|| ref_state.state_fp.clone());
+
+        // 1. Run Reference (Base or mounted Ref overlay) via state-keyed DLA cache when
+        // `sim_bf16_ref == self.sim_bf16`; otherwise run cache-isolated without polluting caches.
+        let (base_report, base_cached) =
+            with_sim_bf16_residual(sim_bf16_ref, || -> Result<_, LqlError> {
+            if ref_cache_ok {
+                if let Some(cached) =
+                    prepared_cache.get_state_dla(&ref_state.state_fp, &base_dla_key)
+                {
+                    return Ok((cached, true));
+                }
+            }
+            let base_ckpt_opts = if ref_cache_ok {
                 let target_already_cached = target_resume.is_none_or(|tr| {
                     prepared_cache
                         .get_state_layer_exact(&resume_pfp, &prompt_ids_for_key, tr)
@@ -388,7 +457,7 @@ impl super::V3ReadOnlyView<'_> {
                             .filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers))
                     })
                     .flatten();
-                let base_ckpt_opts = DlaCheckpointOpts {
+                DlaCheckpointOpts {
                     capture_layer: if base_resume.is_some() {
                         None
                     } else {
@@ -396,87 +465,112 @@ impl super::V3ReadOnlyView<'_> {
                     },
                     capture_state_fp: resume_pfp.clone(),
                     resume_from: base_resume,
-                };
-                let report = compute_dla_on(
-                    runtime,
-                    tokenizer,
-                    bos_token,
-                    prepared_cache,
-                    &ref_state.ops,
-                    ref_state.overrides.as_ref(),
-                    Some(ref_state.key.clone()),
-                    None,
-                    prompt,
-                    &target_a,
-                    &target_b,
-                    layers,
-                    top_columns,
-                    top_heads,
-                    top_channels,
-                    false,
-                    &base_ckpt_opts,
-                    start,
-                )?;
+                }
+            } else {
+                DlaCheckpointOpts {
+                    capture_layer: None,
+                    capture_state_fp: String::new(),
+                    resume_from: None,
+                }
+            };
+            let report = compute_dla_on_ids(
+                runtime,
+                tokenizer,
+                prepared_cache,
+                &ref_state.ops,
+                ref_state.overrides.as_ref(),
+                ref_cache_ok.then(|| ref_state.key.clone()),
+                None,
+                prompt_ids_for_key.clone(),
+                &target_a,
+                &target_b,
+                layers,
+                top_columns,
+                top_heads,
+                top_channels,
+                false,
+                &base_ckpt_opts,
+                start,
+            )?;
+            if ref_cache_ok {
                 prepared_cache.put_state_dla(
                     &ref_state.state_fp,
                     base_dla_key.clone(),
                     report.clone(),
                 );
-                (report, false)
-            };
+            }
+            Ok((report, false))
+        })?;
 
-            // 2. Run Candidate (active overlay/weight edits + active soft prompt), checking overlay-keyed
-            // cache first and resuming from Reference's frozen prefix checkpoint on cache miss.
-            let cand_fp =
-                super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
-            let (cand_report, candidate_cached, resume_layer) = if let Some(cached) = cand_fp
-                .as_deref()
-                .and_then(|fp| prepared_cache.get_state_dla(fp, &base_dla_key))
-            {
-                (cached, true, None)
-            } else {
-                let resume_from = cand_resume_override
-                    .filter(|(rl, ckpt)| {
-                        *rl <= min_tap_layer && ckpt.satisfies_dla_layers(*rl, &req_layers)
-                    })
-                    .or_else(|| {
-                        target_resume
-                            .and_then(|max_l| {
-                                prepared_cache.get_prefix_layer_at_most(
-                                    plan,
-                                    Some(&ref_state.key),
-                                    None,
-                                    &prompt_ids_for_key,
-                                    max_l,
-                                )
-                            })
-                            .map(|(rl, c)| (rl, DlaResumeCheckpoint::Full(c)))
-                            .filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers))
-                    });
-                let rl = resume_from.as_ref().map(|(rl, _)| *rl);
-                let cand_ckpt_opts = DlaCheckpointOpts {
-                    capture_layer: if resume_from.is_none() {
-                        target_resume
-                    } else {
-                        None
-                    },
-                    capture_state_fp: if resume_from.is_none() {
-                        resume_pfp
-                    } else {
-                        String::new()
-                    },
-                    resume_from,
+        // 2. Run Candidate (active overlay/weight edits + active soft prompt), checking
+        // overlay-keyed cache first when `sim_bf16_cand == self.sim_bf16`; otherwise run
+        // cache-isolated under `sim_bf16_cand`.
+        let (cand_report, candidate_cached, resume_layer) =
+            with_sim_bf16_residual(sim_bf16_cand, || -> Result<_, LqlError> {
+                let cand_fp = if cand_cache_ok {
+                    super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref())
+                } else {
+                    None
                 };
-                let report = compute_dla_on(
+                if let Some(cached) = cand_fp
+                    .as_deref()
+                    .and_then(|fp| prepared_cache.get_state_dla(fp, &base_dla_key))
+                {
+                    return Ok((cached, true, None));
+                }
+                let (rl, cand_ckpt_opts) = if cand_cache_ok {
+                    let resume_from = cand_resume_override
+                        .filter(|(rl, ckpt)| {
+                            *rl <= min_tap_layer && ckpt.satisfies_dla_layers(*rl, &req_layers)
+                        })
+                        .or_else(|| {
+                            target_resume
+                                .and_then(|max_l| {
+                                    prepared_cache.get_prefix_layer_at_most(
+                                        plan,
+                                        Some(&ref_state.key),
+                                        None,
+                                        &prompt_ids_for_key,
+                                        max_l,
+                                    )
+                                })
+                                .map(|(rl, c)| (rl, DlaResumeCheckpoint::Full(c)))
+                                .filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers))
+                        });
+                    let rl = resume_from.as_ref().map(|(rl, _)| *rl);
+                    let opts = DlaCheckpointOpts {
+                        capture_layer: if resume_from.is_none() {
+                            target_resume
+                        } else {
+                            None
+                        },
+                        capture_state_fp: if resume_from.is_none() {
+                            resume_pfp
+                        } else {
+                            String::new()
+                        },
+                        resume_from,
+                    };
+                    (rl, opts)
+                } else {
+                    (
+                        None,
+                        DlaCheckpointOpts {
+                            capture_layer: None,
+                            capture_state_fp: String::new(),
+                            resume_from: None,
+                        },
+                    )
+                };
+                let report = compute_dla_on_ids(
                     runtime,
                     tokenizer,
-                    bos_token,
                     prepared_cache,
                     &cand_ops,
                     cand_overrides.as_ref(),
-                    cand_key,
+                    if cand_cache_ok { cand_key } else { None },
                     soft_prompt.as_deref(),
-                    prompt,
+                    prompt_ids_for_key,
                     &target_a,
                     &target_b,
                     layers,
@@ -490,8 +584,10 @@ impl super::V3ReadOnlyView<'_> {
                 if let Some(fp) = cand_fp.as_deref() {
                     prepared_cache.put_state_dla(fp, base_dla_key, report.clone());
                 }
-                (report, false, rl)
-            };
+                Ok((report, false, rl))
+            })?;
+
+        let _ = (base_cached, candidate_cached);
 
             let layer_deltas: Vec<DlaLayerDelta> = base_report
                 .layers
@@ -656,7 +752,7 @@ impl super::V3ReadOnlyView<'_> {
                 candidate_has_soft_prompt,
                 base_cached,
                 candidate_cached,
-                ref_source: ref_state.ref_source,
+                ref_source: ref_state.ref_source.clone(),
                 resume_layer,
                 layer_deltas,
                 head_deltas,
@@ -664,7 +760,6 @@ impl super::V3ReadOnlyView<'_> {
                 channel_deltas,
                 elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             })
-        })
     }
 }
 

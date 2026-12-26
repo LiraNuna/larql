@@ -29,6 +29,7 @@ mod diff_rollout_exec;
 mod diff_seq_kl;
 mod diff_seq_kl_batch;
 mod diff_seq_kl_math;
+mod diff_trace_divergence;
 mod disk_cache;
 mod dla;
 mod dla_diff;
@@ -91,12 +92,17 @@ pub use diff_opener_tree::{
 };
 pub use diff_rollout::{DiffRolloutItem, DiffRolloutOptions, DiffRolloutReport, RolloutStartSpec};
 pub use diff_seq_kl::{
-    CompetingToken, DiffSeqKlReport, SeqKlBucket, SeqKlPosition, SeqKlTeacher, TopTokenDiff,
+    CompetingToken, DiffSeqKlReport, SeqKlBucket, SeqKlFlipDla, SeqKlPosition, SeqKlTeacher,
+    TopTokenDiff,
 };
 pub use diff_seq_kl_batch::{
     DiffSeqKlBatchEntry, DiffSeqKlBatchOptions, DiffSeqKlBatchReport, SeqKlBatchItem,
 };
 pub use diff_seq_kl_math::MarginErosionEntry;
+pub use diff_trace_divergence::{
+    CulpritLayerRow, CulpritUnitRow, DiffTraceDivergenceOptions, DiffTraceDivergenceReport,
+    DivergenceCulpritSummary, TraceDivergenceItem, TraceDivergenceItemReport,
+};
 pub use dla::{DlaChannelRow, DlaColumnRow, DlaHeadRow, DlaLayerRow, DlaReport};
 pub use dla_diff::{DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta};
 pub use export_weight::WeightRead;

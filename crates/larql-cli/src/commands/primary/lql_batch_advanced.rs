@@ -1,16 +1,18 @@
 //! Extended batch op dispatch for `larql lql --prompts-jsonl` (keeps `lql_batch.rs` < 800 lines).
 
 use larql_lql::operations::{
-    DiffOpenerTreeOptions, DiffRolloutOptions, DiffSeqKlBatchOptions, DlaTarget,
-    FitSwigluNeuronOptions, FitSwigluNeuronsOptions, FitSwigluTokenDelta, GreedyPromptSpec,
-    LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions, ScanFfnSlotsOptions, SeqKlBatchItem,
-    SeqKlTeacher, SwigluNeuronSpec,
+    DiffOpenerTreeOptions, DiffRolloutOptions, DiffSeqKlBatchOptions, DiffTraceDivergenceOptions,
+    DlaTarget, FitSwigluNeuronOptions, FitSwigluNeuronsOptions, FitSwigluTokenDelta,
+    GreedyPromptSpec, LayerChaosOptions, RolloutStartSpec, ScaleOverlayOptions,
+    ScanFfnSlotsOptions, SeqKlBatchItem, SeqKlTeacher, SwigluNeuronSpec, TraceDivergenceItem,
 };
 use larql_lql::Session;
 use serde_json::Value;
 
 use super::lql_batch_overlay::exec_overlay_op;
-use super::lql_batch_parse::{parse_nullspace_traces, parse_optional_layer_vec, parse_target};
+use super::lql_batch_parse::{
+    parse_layers, parse_nullspace_traces, parse_optional_layer_vec, parse_target,
+};
 use super::lql_batch_record::{
     parse_compare_baseline, parse_greedy_prompts_and_stops, ProbeRecord,
 };
@@ -26,6 +28,9 @@ pub(super) fn exec_advanced_probe(
     }
     match op {
         "diff_rollout" => Some(exec_diff_rollout(session, rec)),
+        "diff_trace_divergence" | "pf_dla" | "first_divergence_dla" => {
+            Some(exec_diff_trace_divergence(session, rec, default_workers))
+        }
         "diff_opener_tree" => Some(exec_diff_opener_tree(session, rec)),
         "layer_chaos_profile" => Some(exec_layer_chaos(session, rec)),
         "scan_ffn_slots" => Some(exec_scan_ffn_slots(session, rec)),
@@ -144,6 +149,8 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
         Some(s) => Some(s.to_string()),
         None => Some("</think>".to_string()),
     };
+    let compare_against = parse_compare_baseline(rec.compare_against.as_deref())?;
+    let dla_layers = parse_layers(rec.layers.as_ref())?;
     let opts = DiffRolloutOptions {
         prompts,
         prompt_starts,
@@ -159,8 +166,87 @@ fn exec_diff_rollout(session: &Session, rec: &ProbeRecord) -> Result<Value, Stri
         sim_bf16_ref: rec.sim_bf16_ref.unwrap_or(false),
         workers: rec.workers.unwrap_or(1),
         ref_self_chaos: rec.ref_self_chaos.unwrap_or(false),
+        compare_against,
+        dla_at_first_divergence: rec.dla_at_first_divergence.unwrap_or(false),
+        dla_layers,
+        dla_top_columns: rec.top_columns.or(Some(16)),
+        dla_top_heads: rec.top_heads.or(Some(16)),
+        dla_top_channels: rec.top_channels.or(Some(8)),
+        dla_top_culprits: rec.top_culprits.unwrap_or(20),
     };
     let rep = session.diff_rollout(&opts).map_err(|e| e.to_string())?;
+    serde_json::to_value(&rep).map_err(|e| e.to_string())
+}
+
+fn exec_diff_trace_divergence(
+    session: &Session,
+    rec: &ProbeRecord,
+    default_workers: usize,
+) -> Result<Value, String> {
+    let raw_items = rec
+        .items
+        .as_deref()
+        .or(rec.traces.as_deref())
+        .or(rec.pairs.as_deref())
+        .ok_or_else(|| {
+            "`diff_trace_divergence` requires `items` (or `traces`/`pairs`) array of {id?, prompt, ref_completion, cand_completion}"
+                .to_string()
+        })?;
+    let mut items = Vec::with_capacity(raw_items.len());
+    for (i, v) in raw_items.iter().enumerate() {
+        let obj = v.as_object().ok_or_else(|| {
+            format!("`diff_trace_divergence.items[{i}]` must be a JSON object")
+        })?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("item_{i}"));
+        let prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!("`diff_trace_divergence.items[{i}]` missing string `prompt`")
+            })?;
+        let ref_completion = obj
+            .get("ref_completion")
+            .or_else(|| obj.get("ref"))
+            .or_else(|| obj.get("pass_completion"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!("`diff_trace_divergence.items[{i}]` missing string `ref_completion`")
+            })?;
+        let cand_completion = obj
+            .get("cand_completion")
+            .or_else(|| obj.get("cand"))
+            .or_else(|| obj.get("fail_completion"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!("`diff_trace_divergence.items[{i}]` missing string `cand_completion`")
+            })?;
+        items.push(TraceDivergenceItem {
+            id,
+            prompt: prompt.to_string(),
+            ref_completion: ref_completion.to_string(),
+            cand_completion: cand_completion.to_string(),
+        });
+    }
+    let compare_against = parse_compare_baseline(rec.compare_against.as_deref())?;
+    let layers = parse_layers(rec.layers.as_ref())?;
+    let opts = DiffTraceDivergenceOptions {
+        items,
+        compare_against,
+        layers,
+        top_columns: rec.top_columns.or(Some(16)),
+        top_heads: rec.top_heads.or(Some(16)),
+        top_channels: rec.top_channels.or(Some(8)),
+        top_culprits: rec.top_culprits.or(rec.top_k).unwrap_or(20),
+        include_item_dla: rec.include_item_dla.unwrap_or(false),
+        workers: rec.workers.unwrap_or(default_workers).max(1),
+    };
+    let rep = session
+        .diff_trace_divergence(&opts)
+        .map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
 }
 

@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use serde::Serialize;
 
-use super::diff_seq_kl::{diff_seq_kl_with_resolved, DiffSeqKlReport, SeqKlTeacher};
+use super::diff_seq_kl::{diff_seq_kl_with_resolved, DiffSeqKlReport, SeqKlFlipDla, SeqKlTeacher};
+use super::diff_trace_divergence::aggregate_divergence_culprits;
 use super::prefix_plan::plan_prefix_trie_order;
 use super::ref_overlay::{
     best_cand_resume_dirty_layer, first_dirty_layer_between, resolve_diff_baseline,
     CompareBaseline,
 };
 use super::{encode_raw_prompt, prepared_operands_for_session};
+use crate::ast::{CaptureLayers, DlaTarget};
 use crate::error::LqlError;
 use crate::executor::Session;
 
@@ -99,6 +101,44 @@ impl super::V3ReadOnlyView<'_> {
         include_per_token: bool,
         compare_against: CompareBaseline,
     ) -> Result<DiffSeqKlReport, LqlError> {
+        self.diff_seq_kl_with_options(
+            prompt,
+            start_pos,
+            end_pos,
+            teacher_side,
+            top_k,
+            top_tokens,
+            buckets,
+            include_per_token,
+            compare_against,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// Thread-safe (`Sync`) `diff_seq_kl` with configurable baseline AND optional automatic
+    /// `DIFF DLA (Cand - Ref)` on the top `dla_top_k_flips` argmax-flipped positions (`KL_WITH_DLA`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_seq_kl_with_options(
+        &self,
+        prompt: &str,
+        start_pos: Option<isize>,
+        end_pos: Option<isize>,
+        teacher_side: SeqKlTeacher,
+        top_k: usize,
+        top_tokens: usize,
+        buckets: usize,
+        include_per_token: bool,
+        compare_against: CompareBaseline,
+        dla_top_k_flips: usize,
+        dla_layers: Option<&CaptureLayers>,
+        dla_top_columns: Option<u32>,
+        dla_top_heads: Option<u32>,
+        dla_top_channels: Option<u32>,
+    ) -> Result<DiffSeqKlReport, LqlError> {
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
             self.runtime,
             self.tokenizer,
@@ -133,7 +173,8 @@ impl super::V3ReadOnlyView<'_> {
                 &ref_state,
             )
         };
-        with_sim_bf16_residual(self.sim_bf16, || {
+        let t0 = std::time::Instant::now();
+        let mut rep = with_sim_bf16_residual(self.sim_bf16, || {
             diff_seq_kl_with_resolved(
                 runtime,
                 tokenizer,
@@ -155,7 +196,45 @@ impl super::V3ReadOnlyView<'_> {
                 include_per_token,
                 true,
             )
-        })
+        })?;
+        if dla_top_k_flips > 0 && !rep.flipped_candidates.is_empty() {
+            let mut ranked = rep.flipped_candidates.clone();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            ranked.truncate(dla_top_k_flips);
+            let mut flip_dlas = Vec::with_capacity(ranked.len());
+            for (pos, kl, ref_tok, cand_tok) in ranked {
+                let prefix_ids = rep.prompt_ids[..=pos].to_vec();
+                let dla = self.diff_dla_against_ref_state_ids(
+                    &ref_state,
+                    prefix_ids,
+                    DlaTarget::Id(cand_tok),
+                    DlaTarget::Id(ref_tok),
+                    dla_layers,
+                    dla_top_columns.or(Some(16)),
+                    dla_top_heads.or(Some(16)),
+                    dla_top_channels.or(Some(8)),
+                    None,
+                )?;
+                let tok_str = tokenizer
+                    .decode(&[rep.prompt_ids[pos]], false)
+                    .unwrap_or_default();
+                flip_dlas.push(SeqKlFlipDla {
+                    pos,
+                    token: tok_str,
+                    kl,
+                    ref_token_id: ref_tok,
+                    ref_token: dla.target_b.clone(),
+                    cand_token_id: cand_tok,
+                    cand_token: dla.target_a.clone(),
+                    dla,
+                });
+            }
+            let dla_refs: Vec<&super::DlaDiffReport> = flip_dlas.iter().map(|f| &f.dla).collect();
+            rep.flip_culprits = Some(aggregate_divergence_culprits(&dla_refs, 16));
+            rep.flip_dlas = flip_dlas;
+            rep.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        Ok(rep)
     }
 }
 
@@ -186,6 +265,45 @@ impl Session {
             include_per_token,
             CompareBaseline::Ref,
         )
+    }
+
+    /// Same as [`Session::diff_seq_kl`] with explicit comparison baseline and optional
+    /// `dla_top_k_flips` (`KL_WITH_DLA`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_seq_kl_with_options(
+        &self,
+        prompt: &str,
+        start_pos: Option<isize>,
+        end_pos: Option<isize>,
+        teacher_side: SeqKlTeacher,
+        top_k: usize,
+        top_tokens: usize,
+        buckets: usize,
+        include_per_token: bool,
+        compare_against: CompareBaseline,
+        dla_top_k_flips: usize,
+        dla_layers: Option<&CaptureLayers>,
+        dla_top_columns: Option<u32>,
+        dla_top_heads: Option<u32>,
+        dla_top_channels: Option<u32>,
+    ) -> Result<DiffSeqKlReport, LqlError> {
+        self.v3_read_only_raw("DIFF SEQ KL")?
+            .diff_seq_kl_with_options(
+                prompt,
+                start_pos,
+                end_pos,
+                teacher_side,
+                top_k,
+                top_tokens,
+                buckets,
+                include_per_token,
+                compare_against,
+                dla_top_k_flips,
+                dla_layers,
+                dla_top_columns,
+                dla_top_heads,
+                dla_top_channels,
+            )
     }
 
     /// Same as [`Session::diff_seq_kl`] with explicit comparison baseline (`Ref`, `ResumeRef`, `Base`).

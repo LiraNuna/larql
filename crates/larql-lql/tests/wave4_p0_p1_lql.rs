@@ -2,14 +2,16 @@
 //! 1. Parallel `warm_resume_layer_with_workers` + `set_resume_overlay_from_snapshot` zero-disk 2-stage sweep
 //! 2. Relative `ASSERT FROZEN` (`against: ResumeRef | Ref | Base`) + `relative_resume_overlay_stats`
 //! 3. Parallel prefix-trie `diff_seq_kl_batch` + `compare_against: ResumeRef | Base` + `V3ReadOnlyView` parallel `diff_seq_kl` & `logit_diff_multi`
+//! 4. Automated `P->F` first-divergence `diff_trace_divergence` + `diff_rollout` (`dla_at_first_divergence`) + `diff_seq_kl` (`dla_top_k_flips`)
 //! 5. Parent-relative `overlay_interference_with_base` + `gate_proj` + 6-iter spectral norm / effective rank
 
 use std::path::Path;
 
 use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
-    CompareBaseline, DiffSeqKlBatchOptions, DlaTarget, FfnSlotPatch, FrozenCompareAgainst,
-    FrozenSpec, SeqKlBatchItem, SeqKlTeacher, SlerpMode, SlerpSpec,
+    CompareBaseline, DiffRolloutOptions, DiffSeqKlBatchOptions, DiffTraceDivergenceOptions,
+    DlaTarget, FfnSlotPatch, FrozenCompareAgainst, FrozenSpec, GreedyPromptSpec, SeqKlBatchItem,
+    SeqKlTeacher, SlerpMode, SlerpSpec, TraceDivergenceItem,
 };
 use larql_lql::{parse, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
@@ -621,6 +623,119 @@ fn parallel_kl_trie_compare_against_resume_ref_and_readonly_multi_pos_match_seri
 }
 
 #[test]
+fn diff_trace_divergence_and_rollout_first_divergence_dla_attribute_exact_flip() {
+    let (dir, vindex) = build_fixture();
+    let cand_dir = dir.path().join("pf_cand");
+    std::fs::create_dir_all(&cand_dir).unwrap();
+
+    // Large perturbation on L3.w2 so rollout and paired completions diverge cleanly at L3.
+    let base_l3_w2 = lcg_values(HIDDEN * INTERMEDIATE, 413);
+    let mut cand_l3_w2 = base_l3_w2.clone();
+    for r in 1..HIDDEN {
+        if r == 5 {
+            continue;
+        }
+        cand_l3_w2[r * INTERMEDIATE + 3] += 0.8;
+    }
+    let mut sc = ShardBuilder::new();
+    push_bf16(
+        &mut sc,
+        "model.layers.3.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &cand_l3_w2,
+    );
+    sc.write(&cand_dir);
+
+    let mut s = open_session(&vindex, None);
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: cand_dir.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+
+    // 1. Automated paired P->F first-divergence DLA (`diff_trace_divergence`)
+    let div = s
+        .diff_trace_divergence(&DiffTraceDivergenceOptions {
+            items: vec![
+                TraceDivergenceItem {
+                    id: "pf1".into(),
+                    prompt: "t1 t2 t3 t4".into(),
+                    ref_completion: " t5 t6 t7".into(),
+                    cand_completion: " t5 t9 t10".into(),
+                },
+                TraceDivergenceItem {
+                    id: "pf2".into(),
+                    prompt: "t1 t2 t3 t4".into(),
+                    ref_completion: " t8 t11".into(),
+                    cand_completion: " t12 t11".into(),
+                },
+                TraceDivergenceItem {
+                    id: "same".into(),
+                    prompt: "t1 t2".into(),
+                    ref_completion: " t3".into(),
+                    cand_completion: " t3".into(),
+                },
+            ],
+            workers: 2,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(div.items_total, 3);
+    assert_eq!(div.items_identical, 1);
+    assert_eq!(div.items_attributed, 2);
+    assert_eq!(div.items[0].status, "attributed");
+    assert_eq!(div.items[0].ref_token.as_deref(), Some("t6"));
+    assert_eq!(div.items[0].cand_token.as_deref(), Some("t9"));
+    assert_eq!(div.items[2].status, "identical");
+    assert_eq!(div.culprits.items_attributed, 2);
+    assert!(!div.culprits.layers.is_empty());
+    assert!(!div.culprits.columns.is_empty());
+    // L3 ffn must be the top culprit layer (L0..L2 are untouched!).
+    assert_eq!(div.culprits.layers[0].layer, 3);
+
+    // 2. `diff_rollout` with `dla_at_first_divergence: true`
+    let ro = s
+        .diff_rollout(&DiffRolloutOptions {
+            prompts: vec![GreedyPromptSpec {
+                id: "r0".into(),
+                prompt: "t1 t2 t3 t4 t5".into(),
+            }],
+            max_new_tokens: 6,
+            dla_at_first_divergence: true,
+            ..Default::default()
+        })
+        .unwrap();
+    if ro.flipped_count > 0 {
+        assert!(ro.items[0].first_flip_dla.is_some());
+        assert!(ro.culprits.is_some());
+    }
+
+    // 3. `diff_seq_kl` with `dla_top_k_flips: 2`
+    let kl = s
+        .diff_seq_kl_with_options(
+            "t1 t2 t3 t4 t5 t6 t7 t8",
+            Some(2),
+            None,
+            SeqKlTeacher::Reference,
+            5,
+            3,
+            2,
+            false,
+            CompareBaseline::Base,
+            2,
+            None,
+            Some(8),
+            Some(8),
+            Some(4),
+        )
+        .unwrap();
+    if kl.exact_top1_flip_count > 0 {
+        assert!(!kl.flip_dlas.is_empty());
+        assert!(kl.flip_dlas.len() <= 2);
+        assert!(kl.flip_culprits.is_some());
+    }
+}
+
+#[test]
 fn parent_relative_overlay_interference_covers_gate_proj_and_spectral_norm() {
     let (dir, vindex) = build_fixture();
     let parent_dir = dir.path().join("int_parent");
@@ -734,7 +849,7 @@ fn parent_relative_overlay_interference_covers_gate_proj_and_spectral_norm() {
 }
 
 #[test]
-fn warmed_intermediate_layer_hits_for_deeper_child() {
+fn warmed_intermediate_layer_hits_for_deeper_child_and_rollout_bf16_dla_never_poisons_f32_cache() {
     let (dir, vindex) = build_fixture();
     let cache_dir = dir.path().join("cache_audit");
     let parent_dir = dir.path().join("parent_l1_l2");
@@ -807,5 +922,58 @@ fn warmed_intermediate_layer_hits_for_deeper_child() {
         Some(2),
         "expected hit on warmed intermediate L2 checkpoint, got {:?}",
         ld_before.resume_layer
+    );
+
+    // Run `diff_rollout` with asymmetric `sim_bf16=Some(true), sim_bf16_ref=false` and
+    // `dla_at_first_divergence=true` on this f32 session — must NOT poison subsequent f32 caches!
+    let f32_ref_before = s
+        .diff_dla(
+            "t1 t2 t3 t4",
+            DlaTarget::Id(7),
+            DlaTarget::Id(8),
+            None,
+            Some(4),
+            Some(4),
+            Some(2),
+        )
+        .unwrap();
+
+    let ro = s
+        .diff_rollout(&DiffRolloutOptions {
+            prompts: vec![GreedyPromptSpec {
+                id: "bf16_iso".into(),
+                prompt: "t1 t2 t3 t4".into(),
+            }],
+            max_new_tokens: 4,
+            sim_bf16: Some(true),
+            sim_bf16_ref: false,
+            compare_against: CompareBaseline::Base,
+            dla_at_first_divergence: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ro.prompts_evaluated, 1);
+
+    // Fresh f32 session sharing the same disk cache must reproduce f32_ref_before bit-for-bit!
+    let mut s2 = open_session(&vindex, Some(dir.path().join("cache_audit")));
+    s2.apply_external_overlay(&OverlayKind::Safetensors {
+        path: child_dir.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    let f32_ref_after = s2
+        .diff_dla(
+            "t1 t2 t3 t4",
+            DlaTarget::Id(7),
+            DlaTarget::Id(8),
+            None,
+            Some(4),
+            Some(4),
+            Some(2),
+        )
+        .unwrap();
+    assert_eq!(f32_ref_before.base_logit_diff, f32_ref_after.base_logit_diff);
+    assert_eq!(
+        f32_ref_before.candidate_logit_diff,
+        f32_ref_after.candidate_logit_diff
     );
 }

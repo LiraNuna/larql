@@ -523,8 +523,10 @@ pub(super) fn exec_probe(
             let buckets = rec.buckets.unwrap_or(8);
             let include_per_token = rec.include_per_token.unwrap_or(true);
             let compare_against = parse_compare_baseline(rec.compare_against.as_deref())?;
+            let dla_top_k_flips = rec.dla_top_k_flips.unwrap_or(0);
+            let dla_layers = parse_layers(rec.layers.as_ref())?;
             let report = session
-                .diff_seq_kl_with_baseline(
+                .diff_seq_kl_with_options(
                     prompt,
                     rec.start_pos,
                     rec.end_pos,
@@ -534,6 +536,11 @@ pub(super) fn exec_probe(
                     buckets,
                     include_per_token,
                     compare_against,
+                    dla_top_k_flips,
+                    dla_layers.as_ref(),
+                    rec.top_columns,
+                    rec.top_heads,
+                    rec.top_channels,
                 )
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&report).map_err(|e| e.to_string())

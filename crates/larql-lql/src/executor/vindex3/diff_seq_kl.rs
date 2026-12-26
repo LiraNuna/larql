@@ -63,6 +63,19 @@ pub struct SeqKlPosition {
     pub competing: Vec<CompetingToken>,
 }
 
+/// Per-flip `DIFF DLA (Cand - Ref)` record attached when `dla_top_k_flips > 0` on `diff_seq_kl`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SeqKlFlipDla {
+    pub pos: usize,
+    pub token: String,
+    pub kl: f64,
+    pub ref_token_id: u32,
+    pub ref_token: String,
+    pub cand_token_id: u32,
+    pub cand_token: String,
+    pub dla: super::DlaDiffReport,
+}
+
 /// Structured output of [`Session::diff_seq_kl`].
 #[derive(Debug, Clone, Serialize)]
 pub struct DiffSeqKlReport {
@@ -105,8 +118,14 @@ pub struct DiffSeqKlReport {
     pub top_divergences: Vec<SeqKlPosition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_token: Vec<SeqKlPosition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flip_dlas: Vec<SeqKlFlipDla>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flip_culprits: Option<super::diff_trace_divergence::DivergenceCulpritSummary>,
     #[serde(skip)]
     pub(super) pos_max_abs_logit_diffs: Vec<f32>,
+    #[serde(skip)]
+    pub(super) flipped_candidates: Vec<(usize, f64, u32, u32)>,
     pub elapsed_ms: f64,
 }
 
@@ -398,6 +417,7 @@ pub(super) fn diff_seq_kl_with_resolved(
     let mut kls: Vec<f64> = Vec::with_capacity(positions_scored);
     let mut abs_diffs: Vec<f32> = Vec::with_capacity(positions_scored);
     let mut erosion_rows: Vec<MarginErosionEntry> = Vec::with_capacity(positions_scored);
+    let mut flipped_candidates: Vec<(usize, f64, u32, u32)> = Vec::new();
 
     let all_positions: Vec<SeqKlPosition> = raw_stats
         .into_iter()
@@ -417,6 +437,7 @@ pub(super) fn diff_seq_kl_with_resolved(
             let flipped = st.ref_top1_id != st.cand_top1_id;
             if flipped {
                 flip_count += 1;
+                flipped_candidates.push((st.pos, st.kl, st.ref_top1_id, st.cand_top1_id));
                 if st.ref_margin < DEFAULT_BORDERLINE_MARGIN {
                     borderline_flip_count += 1;
                 }
@@ -581,7 +602,10 @@ pub(super) fn diff_seq_kl_with_resolved(
         worst_margin_erosions: erosion_rows,
         top_divergences,
         per_token,
+        flip_dlas: Vec::new(),
+        flip_culprits: None,
         pos_max_abs_logit_diffs: abs_diffs,
+        flipped_candidates,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }

@@ -19,10 +19,16 @@ use super::diff_rollout_exec::{
     rollout_cache_key, run_shared_multi_anchor_rollouts, ResolvedAnchor,
 };
 use super::diff_seq_kl_math::DEFAULT_BORDERLINE_MARGIN;
+use super::diff_trace_divergence::{aggregate_divergence_culprits, DivergenceCulpritSummary};
 use super::disk_cache::prefix_state_fingerprint;
+use super::dla_diff::DlaDiffReport;
 use super::generate::{GreedyPromptSpec, GreedyStopToken};
-use super::ref_overlay::{first_dirty_layer_between, resolve_diff_ref};
-use super::{prepared_operands_for_session, PreparedCache, PreparedCacheKey, SoftPromptState, V3Runtime};
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_baseline, CompareBaseline};
+use super::{
+    prepared_operands_for_session, PreparedCache, PreparedCacheKey, SoftPromptState,
+    V3ReadOnlyView, V3Runtime,
+};
+use crate::ast::{CaptureLayers, DlaTarget};
 use crate::error::LqlError;
 use crate::executor::Session;
 
@@ -68,6 +74,16 @@ pub struct DiffRolloutOptions {
     pub workers: usize,
     /// Also run/load cached `Ref(sim_bf16=true)` vs `Ref(f32)` baseline to compute excess flip rate.
     pub ref_self_chaos: bool,
+    /// Baseline to compare Candidate against (`Ref` default, `ResumeRef`, or `Base`).
+    pub compare_against: CompareBaseline,
+    /// Automatically run exact `DIFF DLA (Cand - Ref)` for `cand_tok vs ref_tok` at each item's
+    /// first divergence token `t*` and aggregate a corpus-level culprit ranking.
+    pub dla_at_first_divergence: bool,
+    pub dla_layers: Option<CaptureLayers>,
+    pub dla_top_columns: Option<u32>,
+    pub dla_top_heads: Option<u32>,
+    pub dla_top_channels: Option<u32>,
+    pub dla_top_culprits: usize,
 }
 
 impl Default for DiffRolloutOptions {
@@ -87,6 +103,13 @@ impl Default for DiffRolloutOptions {
             sim_bf16_ref: false,
             workers: 1,
             ref_self_chaos: false,
+            compare_against: CompareBaseline::Ref,
+            dla_at_first_divergence: false,
+            dla_layers: None,
+            dla_top_columns: Some(16),
+            dla_top_heads: Some(16),
+            dla_top_channels: Some(8),
+            dla_top_culprits: 20,
         }
     }
 }
@@ -97,6 +120,8 @@ pub(crate) struct CachedRefRollout {
     pub generated_ids: Vec<u32>,
     pub text: String,
     pub stopped_reason: String,
+    #[serde(default)]
+    pub stop_token_id: Option<u32>,
     pub margins: Vec<f32>,
     pub closure_logits: Vec<f32>,
     pub close_pos: Option<usize>,
@@ -154,6 +179,8 @@ pub struct DiffRolloutItem {
     pub ref_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cand_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_flip_dla: Option<DlaDiffReport>,
     pub elapsed_ms: f64,
 }
 
@@ -206,6 +233,8 @@ pub struct DiffRolloutReport {
     pub cand_closed_count: usize,
     pub ref_cached_count: usize,
     pub prefill_resumed_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub culprits: Option<DivergenceCulpritSummary>,
     pub items: Vec<DiffRolloutItem>,
     pub elapsed_ms: f64,
 }
@@ -236,9 +265,15 @@ impl Session {
         let sim_bf16_ref = opts.sim_bf16_ref;
         let start = std::time::Instant::now();
 
-        let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
-            self.v3_text_program("DIFF ROLLOUT")?;
-        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+        let view = self.v3_read_only_raw("DIFF ROLLOUT")?;
+        let (runtime, tokenizer, overlay, bos_token, prepared_cache) = (
+            view.runtime,
+            view.tokenizer,
+            view.overlay,
+            view.bos_token,
+            view.prepared_cache,
+        );
+        let ref_state = resolve_diff_baseline(runtime, prepared_cache, opts.compare_against)?;
         let (cand_ops, cand_overrides, cand_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
@@ -280,6 +315,7 @@ impl Session {
 
         let eval_one = |pi: usize| -> Result<PromptEvalResult, LqlError> {
             eval_prompt_anchors(
+                view,
                 runtime,
                 tokenizer,
                 prepared_cache,
@@ -302,6 +338,11 @@ impl Session {
                 sim_bf16,
                 sim_bf16_ref,
                 opts.ref_self_chaos,
+                opts.dla_at_first_divergence,
+                opts.dla_layers.as_ref(),
+                opts.dla_top_columns,
+                opts.dla_top_heads,
+                opts.dla_top_channels,
             )
         };
 
@@ -323,13 +364,17 @@ impl Session {
                             break;
                         }
                         let res = eval_one(pi);
-                        *slots[pi].lock().unwrap() = Some(res);
+                        *slots[pi].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
                     });
                 }
             });
             let mut out = Vec::with_capacity(n_prompts);
             for slot in slots {
-                out.push(slot.into_inner().unwrap().expect("worker populated slot")?);
+                out.push(
+                    slot.into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .expect("worker populated slot")?,
+                );
             }
             out
         };
@@ -434,6 +479,17 @@ impl Session {
             (None, None, None, None, None)
         };
 
+        let culprits = if opts.dla_at_first_divergence {
+            let dlas: Vec<&DlaDiffReport> = items
+                .iter()
+                .filter_map(|it| it.first_flip_dla.as_ref())
+                .collect();
+            (!dlas.is_empty())
+                .then(|| aggregate_divergence_culprits(&dlas, opts.dla_top_culprits))
+        } else {
+            None
+        };
+
         Ok(DiffRolloutReport {
             ref_source: ref_state.ref_source,
             max_new_tokens: max_new,
@@ -470,6 +526,7 @@ impl Session {
             cand_closed_count,
             ref_cached_count,
             prefill_resumed_count,
+            culprits,
             items,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
@@ -478,6 +535,7 @@ impl Session {
 
 #[allow(clippy::too_many_arguments)]
 fn eval_prompt_anchors(
+    view: V3ReadOnlyView<'_>,
     runtime: &V3Runtime,
     tokenizer: &Tokenizer,
     prepared_cache: &PreparedCache,
@@ -500,6 +558,11 @@ fn eval_prompt_anchors(
     sim_bf16: bool,
     sim_bf16_ref: bool,
     ref_self_chaos: bool,
+    dla_at_first_divergence: bool,
+    dla_layers: Option<&CaptureLayers>,
+    dla_top_columns: Option<u32>,
+    dla_top_heads: Option<u32>,
+    dla_top_channels: Option<u32>,
 ) -> Result<PromptEvalResult, LqlError> {
     let t0 = std::time::Instant::now();
     let (full_ids, anchors): (Vec<u32>, Vec<ResolvedAnchor>) = resolve_prompt_anchors(
@@ -646,7 +709,7 @@ fn eval_prompt_anchors(
         } else {
             spec.id.clone()
         };
-        let item = compare_rollouts(
+        let mut item = compare_rollouts(
             &item_id,
             anch.label,
             anch.cut,
@@ -663,6 +726,39 @@ fn eval_prompt_anchors(
             tokenizer,
             elapsed_each,
         );
+        if dla_at_first_divergence {
+            if let Some(fp) = item.first_flip_pos {
+                let rtok_opt = r.generated_ids.get(fp).copied().or_else(|| {
+                    (r.generated_ids.len() == fp)
+                        .then_some(r.stop_token_id)
+                        .flatten()
+                });
+                let ctok_opt = c.generated_ids.get(fp).copied().or_else(|| {
+                    (c.generated_ids.len() == fp)
+                        .then_some(c.stop_token_id)
+                        .flatten()
+                });
+                if let (Some(rtok), Some(ctok)) = (rtok_opt, ctok_opt) {
+                    let mut prefix_ids = Vec::with_capacity(anch.cut + fp);
+                    prefix_ids.extend_from_slice(&full_ids[..anch.cut]);
+                    prefix_ids.extend_from_slice(&r.generated_ids[..fp]);
+                    let dla = view.diff_dla_against_ref_state_ids_with_sim(
+                        ref_state,
+                        prefix_ids,
+                        DlaTarget::Id(ctok),
+                        DlaTarget::Id(rtok),
+                        dla_layers,
+                        dla_top_columns,
+                        dla_top_heads,
+                        dla_top_channels,
+                        None,
+                        sim_bf16_ref,
+                        sim_bf16,
+                    )?;
+                    item.first_flip_dla = Some(dla);
+                }
+            }
+        }
         cand_steps += c.margins.len();
         ref_steps += r.margins.len();
         ref_low_steps += r.margins.iter().filter(|&&m| m < low_margin_thr).count();

@@ -417,6 +417,7 @@ fn decode_from_kv(
         0
     });
     let mut close_pos = None;
+    let mut stop_token_id = None;
     let mut text = String::new();
     let mut stopped_reason = "max_new_tokens".to_string();
 
@@ -428,6 +429,7 @@ fn decode_from_kv(
         }
         if stop_ids.contains(&next_id) {
             stopped_reason = "stop_token".to_string();
+            stop_token_id = Some(next_id);
             break;
         }
         if closure_token_id == Some(next_id) && close_pos.is_none() {
@@ -451,6 +453,7 @@ fn decode_from_kv(
         generated_ids,
         text,
         stopped_reason,
+        stop_token_id,
         margins,
         closure_logits,
         close_pos,
@@ -645,6 +648,7 @@ pub(super) fn compare_rollouts(
         close_pos_delta,
         ref_text: include_text.then(|| r.text.clone()),
         cand_text: include_text.then(|| c.text.clone()),
+        first_flip_dla: None,
         elapsed_ms,
     }
 }

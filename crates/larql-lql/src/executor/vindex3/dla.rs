@@ -190,6 +190,48 @@ pub(super) fn compute_dla_on(
     ckpt_opts: &DlaCheckpointOpts,
     start: std::time::Instant,
 ) -> Result<DlaReport, LqlError> {
+    let prompt_ids = encode_raw_prompt(tokenizer, prompt, bos_token)?;
+    compute_dla_on_ids(
+        runtime,
+        tokenizer,
+        prepared_cache,
+        ops,
+        overrides,
+        cache_key,
+        soft_prompt,
+        prompt_ids,
+        target_a,
+        target_b,
+        layers,
+        top_columns,
+        top_heads,
+        top_channels,
+        truncate_top,
+        ckpt_opts,
+        start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_dla_on_ids(
+    runtime: &super::V3Runtime,
+    tokenizer: &larql_vindex::tokenizers::Tokenizer,
+    prepared_cache: &super::PreparedCache,
+    ops: &larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands,
+    overrides: Option<&larql_inference::vindex3::OperandOverrides>,
+    cache_key: Option<super::PreparedCacheKey>,
+    soft_prompt: Option<&super::SoftPromptState>,
+    prompt_ids: Vec<u32>,
+    target_a: &DlaTarget,
+    target_b: &DlaTarget,
+    layers: Option<&CaptureLayers>,
+    top_columns: Option<u32>,
+    top_heads: Option<u32>,
+    top_channels: Option<u32>,
+    truncate_top: bool,
+    ckpt_opts: &DlaCheckpointOpts,
+    start: std::time::Instant,
+) -> Result<DlaReport, LqlError> {
     let plan = runtime.plan();
     if !plan.residual_topology.is_single_stream() {
         return Err(LqlError::Execution(format!(
@@ -224,7 +266,6 @@ pub(super) fn compute_dla_on(
         ));
     }
 
-    let prompt_ids = encode_raw_prompt(tokenizer, prompt, bos_token)?;
     if prompt_ids.is_empty() {
         return Err(LqlError::Execution(
             "DLA: prompt encoded to zero tokens".into(),
