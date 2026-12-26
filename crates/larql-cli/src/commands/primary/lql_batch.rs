@@ -595,7 +595,7 @@ pub(super) fn exec_probe(
                 .or_else(|| rec.top.map(|t| t as usize))
                 .unwrap_or(24);
             let report = session
-                .overlay_interference(a, b, top_k)
+                .overlay_interference_with_base(a, b, rec.base_overlay.as_deref(), top_k)
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(&report).map_err(|e| e.to_string())
         }

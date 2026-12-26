@@ -16,7 +16,8 @@ use crate::format::vindex3::opplan::{ComponentOpPlan, LayerAttention, LayerFfn};
 
 pub(super) type TensorKey = (String, String);
 
-/// Per-tensor interference summary between two overlays `A` and `B`.
+/// Per-tensor interference summary between two overlays `A` and `B` (relative to `base_overlay`
+/// when provided, or canonical Base otherwise).
 #[derive(Debug, Clone, Serialize)]
 pub struct TensorInterference {
     pub tensor: String,
@@ -27,6 +28,39 @@ pub struct TensorInterference {
     pub cosine: f64,
     pub impact: f64,
     pub classification: &'static str,
+    /// Approximate operator spectral norm `||ΔW_a||_2` via 6-iter power iteration (`0` if empty).
+    pub spectral_norm_a: f64,
+    /// Approximate operator spectral norm `||ΔW_b||_2` via 6-iter power iteration (`0` if empty).
+    pub spectral_norm_b: f64,
+    /// Spectral concentration `||ΔW_a||_2 / ||ΔW_a||_F` (`1.0` = rank-1 spike).
+    pub spectral_ratio_a: f64,
+    /// Spectral concentration `||ΔW_b||_2 / ||ΔW_b||_F` (`1.0` = rank-1 spike).
+    pub spectral_ratio_b: f64,
+    /// Stable / effective rank `(||ΔW_a||_F / ||ΔW_a||_2)^2`.
+    pub effective_rank_a: f64,
+    /// Stable / effective rank `(||ΔW_b||_F / ||ΔW_b||_2)^2`.
+    pub effective_rank_b: f64,
+}
+
+/// Per-layer interference, FFN/Attn Frobenius norm, spectral concentration, and SLERP angle summary.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerInterferenceSummary {
+    pub layer: usize,
+    pub norm_a: f64,
+    pub norm_b: f64,
+    pub cosine: f64,
+    pub attn_norm_a: f64,
+    pub attn_norm_b: f64,
+    pub ffn_norm_a: f64,
+    pub ffn_norm_b: f64,
+    pub max_spectral_norm_a: f64,
+    pub max_spectral_norm_b: f64,
+    pub max_spectral_ratio_a: f64,
+    pub max_spectral_ratio_b: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slerp_omega_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slerp_inv_sin_omega: Option<f64>,
 }
 
 /// Per-(layer, head, matrix) interference summary between two overlays `A` and `B`.
@@ -47,6 +81,8 @@ pub struct HeadInterference {
 /// Structured output of [`analyze_overlay_interference`].
 #[derive(Debug, Clone, Serialize)]
 pub struct OverlayInterferenceReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_overlay: Option<String>,
     pub overlay_a: String,
     pub overlay_b: String,
     pub global_norm_a: f64,
@@ -56,6 +92,7 @@ pub struct OverlayInterferenceReport {
     pub destructive_heads: usize,
     pub orthogonal_heads: usize,
     pub constructive_heads: usize,
+    pub per_layer_summary: BTreeMap<usize, LayerInterferenceSummary>,
     pub tensor_interference: Vec<TensorInterference>,
     pub head_interference: Vec<HeadInterference>,
     /// Heads modified in `B` whose aggregate cosine with `A` is non-destructive (`>= -0.15`).
@@ -104,6 +141,61 @@ pub(super) fn build_tensor_meta(plan: &ComponentOpPlan) -> TensorMetaMaps {
                         },
                     );
                 }
+                if let Some(gate) = &a.output_gate {
+                    if gate.spec.source != larql_models::config::GateSource::FusedQueryProjection {
+                        let key = (
+                            gate.projection.object.clone(),
+                            gate.projection.tensor.clone(),
+                        );
+                        roles.insert(key.clone(), (Some(l), "gate_proj".to_string()));
+                        let out_rows = gate.projection.shape.first().copied().unwrap_or(0);
+                        let rph = if out_rows == a.num_q_heads {
+                            1
+                        } else if out_rows == a.num_q_heads.saturating_mul(a.head_dim) {
+                            a.head_dim
+                        } else {
+                            0
+                        };
+                        if rph > 0 {
+                            head_layouts.insert(
+                                key,
+                                HeadLayout {
+                                    layer: l,
+                                    matrix: "gate_proj",
+                                    num_heads: a.num_q_heads,
+                                    head_dim: rph,
+                                    row_sliced: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(qk) = &a.qk_norm {
+                    roles.insert(
+                        (qk.q.object.clone(), qk.q.tensor.clone()),
+                        (Some(l), "q_norm".into()),
+                    );
+                    roles.insert(
+                        (qk.k.object.clone(), qk.k.tensor.clone()),
+                        (Some(l), "k_norm".into()),
+                    );
+                }
+                for (op, rname) in [
+                    (&a.q_bias, "q_bias"),
+                    (&a.k_bias, "k_bias"),
+                    (&a.v_bias, "v_bias"),
+                    (&a.o_bias, "o_bias"),
+                ] {
+                    if let Some(op) = op {
+                        roles.insert((op.object.clone(), op.tensor.clone()), (Some(l), rname.into()));
+                    }
+                }
+                if let Some(sinks) = &a.sinks {
+                    roles.insert(
+                        (sinks.logits.object.clone(), sinks.logits.tensor.clone()),
+                        (Some(l), "attn_sinks".into()),
+                    );
+                }
             }
             LayerAttention::ShortConv(sc) => {
                 roles.insert(
@@ -111,27 +203,86 @@ pub(super) fn build_tensor_meta(plan: &ComponentOpPlan) -> TensorMetaMaps {
                     (Some(l), "in_proj".into()),
                 );
                 roles.insert(
+                    (sc.conv_weight.object.clone(), sc.conv_weight.tensor.clone()),
+                    (Some(l), "conv_weight".into()),
+                );
+                roles.insert(
                     (sc.out_proj.object.clone(), sc.out_proj.tensor.clone()),
                     (Some(l), "out_proj".into()),
                 );
+                for (op, rname) in [
+                    (&sc.in_proj_bias, "in_proj_bias"),
+                    (&sc.conv_bias, "conv_bias"),
+                    (&sc.out_proj_bias, "out_proj_bias"),
+                ] {
+                    if let Some(op) = op {
+                        roles.insert((op.object.clone(), op.tensor.clone()), (Some(l), rname.into()));
+                    }
+                }
             }
             _ => {}
         }
-        if let Some(LayerFfn::Dense(ffn)) = &lp.ffn {
-            roles.insert(
-                (ffn.up.object.clone(), ffn.up.tensor.clone()),
-                (Some(l), "ffn_up".into()),
-            );
-            if let Some(g) = &ffn.gate {
+        for (norm, rname) in [
+            (&lp.pre_attention_norm, "pre_attn_norm"),
+            (&lp.post_attention_norm, "post_attn_norm"),
+            (&lp.pre_ffn_norm, "pre_ffn_norm"),
+            (&lp.post_ffn_norm, "post_ffn_norm"),
+        ] {
+            if let Some(n) = norm {
                 roles.insert(
-                    (g.object.clone(), g.tensor.clone()),
-                    (Some(l), "ffn_gate".into()),
+                    (n.weight.object.clone(), n.weight.tensor.clone()),
+                    (Some(l), rname.into()),
                 );
             }
+        }
+        if let Some(s) = &lp.layer_scale {
             roles.insert(
-                (ffn.down.object.clone(), ffn.down.tensor.clone()),
-                (Some(l), "ffn_down".into()),
+                (s.object.clone(), s.tensor.clone()),
+                (Some(l), "layer_scale".into()),
             );
+        }
+        if let Some(ffn) = &lp.ffn {
+            if let Some(d) = ffn.dense() {
+                roles.insert(
+                    (d.up.object.clone(), d.up.tensor.clone()),
+                    (Some(l), "ffn_up".into()),
+                );
+                if let Some(g) = &d.gate {
+                    roles.insert(
+                        (g.object.clone(), g.tensor.clone()),
+                        (Some(l), "ffn_gate".into()),
+                    );
+                }
+                roles.insert(
+                    (d.down.object.clone(), d.down.tensor.clone()),
+                    (Some(l), "ffn_down".into()),
+                );
+            }
+            let routed_opt = match ffn {
+                LayerFfn::Routed(r) => Some(r.as_ref()),
+                LayerFfn::Hybrid(h) => Some(&h.routed),
+                LayerFfn::Dense(_) => None,
+            };
+            if let Some(r) = routed_opt {
+                let mut reg_r = |op: &crate::format::vindex3::opplan::OperandRef| {
+                    roles.insert(
+                        (op.object.clone(), op.tensor.clone()),
+                        (Some(l), "ffn_router".into()),
+                    );
+                };
+                reg_r(&r.router);
+                for op in [&r.router_bias, &r.router_scale, &r.router_per_expert_scale]
+                    .into_iter()
+                    .flatten()
+                {
+                    reg_r(op);
+                }
+                if let Some(sh) = &r.shared {
+                    for op in [&sh.gate, &sh.up, &sh.down] {
+                        reg_r(op);
+                    }
+                }
+            }
         }
     }
     (roles, head_layouts)
@@ -294,10 +445,142 @@ fn extract_head_slice(
     }
 }
 
-/// Analyze per-tensor and per-(layer, head) interference between two external overlays `A` and `B`.
+/// Fast deterministic `iters`-step power iteration for the top singular value `||M||_2`
+/// of a row-major `rows x cols` matrix (falls back to exact L2 norm for 1D vectors/rows).
+pub(super) fn spectral_norm_2d(
+    mat: &[f64],
+    shape: &[usize],
+    frob_norm: f64,
+    iters: usize,
+) -> f64 {
+    if !frob_norm.is_finite() || frob_norm < 1e-12 || mat.is_empty() {
+        return 0.0;
+    }
+    if shape.len() != 2 {
+        return frob_norm;
+    }
+    let (rows, cols) = (shape[0], shape[1]);
+    if rows == 0 || cols == 0 || rows.saturating_mul(cols) != mat.len() {
+        return frob_norm;
+    }
+    if rows == 1 || cols == 1 {
+        return frob_norm;
+    }
+    let iters = iters.max(1);
+    let mut sigma = 0.0f64;
+    if rows <= cols {
+        let mut u: Vec<f64> = (0..rows)
+            .map(|i| 1.0 + 0.5 * (((i + 1) as f64) * 1.618_033_988_75).sin())
+            .collect();
+        let n0 = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+        for x in &mut u {
+            *x /= n0;
+        }
+        let mut v = vec![0.0f64; cols];
+        for _ in 0..iters {
+            v.fill(0.0);
+            for r in 0..rows {
+                let ur = u[r];
+                if ur == 0.0 {
+                    continue;
+                }
+                let row = &mat[r * cols..(r + 1) * cols];
+                for (vs, &mv) in v.iter_mut().zip(row) {
+                    *vs += ur * mv;
+                }
+            }
+            let vn = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if vn < 1e-12 {
+                return 0.0;
+            }
+            for x in &mut v {
+                *x /= vn;
+            }
+            for r in 0..rows {
+                let row = &mat[r * cols..(r + 1) * cols];
+                let mut acc = 0.0f64;
+                for (&mv, &vv) in row.iter().zip(&v) {
+                    acc += mv * vv;
+                }
+                u[r] = acc;
+            }
+            let un = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if un < 1e-12 {
+                return 0.0;
+            }
+            sigma = un;
+            for x in &mut u {
+                *x /= un;
+            }
+        }
+    } else {
+        let mut v: Vec<f64> = (0..cols)
+            .map(|i| 1.0 + 0.5 * (((i + 1) as f64) * 1.618_033_988_75).sin())
+            .collect();
+        let n0 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        for x in &mut v {
+            *x /= n0;
+        }
+        let mut u = vec![0.0f64; rows];
+        for _ in 0..iters {
+            for r in 0..rows {
+                let row = &mat[r * cols..(r + 1) * cols];
+                let mut acc = 0.0f64;
+                for (&mv, &vv) in row.iter().zip(&v) {
+                    acc += mv * vv;
+                }
+                u[r] = acc;
+            }
+            let un = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if un < 1e-12 {
+                return 0.0;
+            }
+            for x in &mut u {
+                *x /= un;
+            }
+            v.fill(0.0);
+            for r in 0..rows {
+                let ur = u[r];
+                if ur == 0.0 {
+                    continue;
+                }
+                let row = &mat[r * cols..(r + 1) * cols];
+                for (vs, &mv) in v.iter_mut().zip(row) {
+                    *vs += ur * mv;
+                }
+            }
+            let vn = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if vn < 1e-12 {
+                return 0.0;
+            }
+            sigma = vn;
+            for x in &mut v {
+                *x /= vn;
+            }
+        }
+    }
+    sigma.min(frob_norm)
+}
+
+/// Analyze per-tensor and per-(layer, head) interference between two external overlays `A` and `B`
+/// relative to untouched canonical Base.
 pub fn analyze_overlay_interference(
     container: &Path,
     plan: &ComponentOpPlan,
+    ov_a: &ExternalWeightOverlay,
+    ov_b: &ExternalWeightOverlay,
+    top_k: usize,
+) -> Result<OverlayInterferenceReport, VindexError> {
+    analyze_overlay_interference_relative(container, plan, None, ov_a, ov_b, top_k)
+}
+
+/// Analyze per-tensor, per-layer, and per-(layer, head) interference (including `gate_proj` and
+/// 6-iter power-iteration spectral norm / effective rank) between `Δ_a = W_a - W_parent` and
+/// `Δ_b = W_b - W_parent`, where `W_parent` is `base_ov` when `Some` or canonical Base when `None`.
+pub fn analyze_overlay_interference_relative(
+    container: &Path,
+    plan: &ComponentOpPlan,
+    base_ov: Option<&ExternalWeightOverlay>,
     ov_a: &ExternalWeightOverlay,
     ov_b: &ExternalWeightOverlay,
     top_k: usize,
@@ -307,6 +590,14 @@ pub fn analyze_overlay_interference(
     let seg_mmaps = map_segments(&catalog.locations)?;
     let (roles, head_layouts) = build_tensor_meta(plan);
 
+    let map_parent: BTreeMap<TensorKey, &LiveTensor> = base_ov
+        .map(|ov| {
+            ov.tensors()
+                .iter()
+                .map(|t| ((t.object.clone(), t.tensor.clone()), t))
+                .collect()
+        })
+        .unwrap_or_default();
     let map_a: BTreeMap<TensorKey, &LiveTensor> = ov_a
         .tensors()
         .iter()
@@ -317,8 +608,9 @@ pub fn analyze_overlay_interference(
         .iter()
         .map(|t| ((t.object.clone(), t.tensor.clone()), t))
         .collect();
-    let all_keys: Vec<TensorKey> = map_a
+    let all_keys: Vec<TensorKey> = map_parent
         .keys()
+        .chain(map_a.keys())
         .chain(map_b.keys())
         .cloned()
         .collect::<BTreeSet<_>>()
@@ -334,17 +626,42 @@ pub fn analyze_overlay_interference(
         head_rows: Vec<HeadInterference>,
     }
 
-    let per_tensor: Vec<Result<TensorStats, VindexError>> = all_keys
+    let per_tensor: Vec<Result<Option<TensorStats>, VindexError>> = all_keys
         .into_par_iter()
         .map(|key| {
+            let tp = map_parent.get(&key).copied();
+            let ta = map_a.get(&key).copied();
+            let tb = map_b.get(&key).copied();
+            let same_a = match (ta, tp) {
+                (Some(a), Some(p)) => a.sha256 == p.sha256,
+                (None, None) => true,
+                _ => false,
+            };
+            let same_b = match (tb, tp) {
+                (Some(b), Some(p)) => b.sha256 == p.sha256,
+                (None, None) => true,
+                _ => false,
+            };
+            if same_a && same_b {
+                return Ok(None);
+            }
             let loc = catalog.locations.get(&key).ok_or_else(|| {
                 VindexError::Parse(format!("missing base tensor `{}/{}`", key.0, key.1))
             })?;
             let base = load_base_f32(loc, &seg_mmaps, &key.1)?;
-            let ta = map_a.get(&key).copied();
-            let tb = map_b.get(&key).copied();
-            let da = delta_f64_vec(&base, ta.map(|t| t.bytes.as_ref()));
-            let db = delta_f64_vec(&base, tb.map(|t| t.bytes.as_ref()));
+            let dp = if tp.is_some() {
+                Some(delta_f64_vec(&base, tp.map(|t| t.bytes.as_ref())))
+            } else {
+                None
+            };
+            let mut da = delta_f64_vec(&base, ta.map(|t| t.bytes.as_ref()));
+            let mut db = delta_f64_vec(&base, tb.map(|t| t.bytes.as_ref()));
+            if let Some(ref pvec) = dp {
+                for i in 0..base.len() {
+                    da[i] -= pvec[i];
+                    db[i] -= pvec[i];
+                }
+            }
             let (mut dot, mut sq_a, mut sq_b) = (0.0f64, 0.0f64, 0.0f64);
             for (&a, &b) in da.iter().zip(&db) {
                 dot += a * b;
@@ -353,6 +670,9 @@ pub fn analyze_overlay_interference(
             }
             let norm_a = sq_a.sqrt();
             let norm_b = sq_b.sqrt();
+            if norm_a < 1e-12 && norm_b < 1e-12 {
+                return Ok(None);
+            }
             let cosine = if norm_a > 1e-12 && norm_b > 1e-12 {
                 (dot / (norm_a * norm_b)).clamp(-1.0, 1.0)
             } else {
@@ -362,6 +682,35 @@ pub fn analyze_overlay_interference(
                 .get(&key)
                 .cloned()
                 .unwrap_or((None, "other".to_string()));
+            let shape = ta
+                .or(tb)
+                .or(tp)
+                .map(|t| t.shape.as_slice())
+                .unwrap_or(&[]);
+            let spec_a = spectral_norm_2d(&da, shape, norm_a, 6);
+            let spec_b = spectral_norm_2d(&db, shape, norm_b, 6);
+            let spectral_ratio_a = if norm_a > 1e-12 {
+                (spec_a / norm_a).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let spectral_ratio_b = if norm_b > 1e-12 {
+                (spec_b / norm_b).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let effective_rank_a = if spec_a > 1e-12 {
+                let r = norm_a / spec_a;
+                r * r
+            } else {
+                0.0
+            };
+            let effective_rank_b = if spec_b > 1e-12 {
+                let r = norm_b / spec_b;
+                r * r
+            } else {
+                0.0
+            };
             let tensor_row = TensorInterference {
                 tensor: key.1.clone(),
                 layer,
@@ -371,12 +720,23 @@ pub fn analyze_overlay_interference(
                 cosine,
                 impact: cosine.abs() * norm_a.min(norm_b),
                 classification: classify_cosine(cosine, norm_a, norm_b),
+                spectral_norm_a: spec_a,
+                spectral_norm_b: spec_b,
+                spectral_ratio_a,
+                spectral_ratio_b,
+                effective_rank_a,
+                effective_rank_b,
             };
 
             let mut head_rows = Vec::new();
-            let shape = ta.or(tb).map(|t| t.shape.as_slice()).unwrap_or(&[]);
             if let Some(layout) = head_layouts.get(&key) {
-                if shape.len() == 2 {
+                let expected = layout.num_heads.saturating_mul(layout.head_dim);
+                let shape_ok = shape.len() == 2
+                    && shape[0].saturating_mul(shape[1]) == da.len()
+                    && shape[0].saturating_mul(shape[1]) == db.len()
+                    && ((layout.row_sliced && shape[0] >= expected)
+                        || (!layout.row_sliced && shape[1] >= expected));
+                if shape_ok {
                     for h in 0..layout.num_heads {
                         let ha = extract_head_slice(&da, shape, layout, h);
                         let hb = extract_head_slice(&db, shape, layout, h);
@@ -431,30 +791,111 @@ pub fn analyze_overlay_interference(
                     }
                 }
             }
-            Ok(TensorStats {
+            Ok(Some(TensorStats {
                 dot,
                 sq_a,
                 sq_b,
-                shared: ta.is_some() && tb.is_some(),
+                shared: norm_a > 1e-12 && norm_b > 1e-12,
                 tensor_row,
                 head_rows,
-            })
+            }))
         })
         .collect();
 
     let (mut total_dot, mut total_sq_a, mut total_sq_b, mut shared_tensors) = (0.0, 0.0, 0.0, 0);
     let mut tensor_interference = Vec::new();
     let mut head_interference = Vec::new();
+    #[derive(Default)]
+    struct LayerInterAcc {
+        dot: f64,
+        sq_a: f64,
+        sq_b: f64,
+        attn_sq_a: f64,
+        attn_sq_b: f64,
+        ffn_sq_a: f64,
+        ffn_sq_b: f64,
+        max_spec_a: f64,
+        max_spec_b: f64,
+        max_ratio_a: f64,
+        max_ratio_b: f64,
+    }
+    let mut layer_acc: BTreeMap<usize, LayerInterAcc> = BTreeMap::new();
     for res in per_tensor {
-        let st = res?;
+        let Some(st) = res? else {
+            continue;
+        };
         total_dot += st.dot;
         total_sq_a += st.sq_a;
         total_sq_b += st.sq_b;
         if st.shared {
             shared_tensors += 1;
         }
+        if let Some(l) = st.tensor_row.layer {
+            let e = layer_acc.entry(l).or_default();
+            e.dot += st.dot;
+            e.sq_a += st.sq_a;
+            e.sq_b += st.sq_b;
+            match st.tensor_row.role.as_str() {
+                "q_proj" | "k_proj" | "v_proj" | "o_proj" | "gate_proj" | "in_proj"
+                | "conv_weight" | "out_proj" | "q_norm" | "k_norm" | "q_bias" | "k_bias"
+                | "v_bias" | "o_bias" | "attn_sinks" | "in_proj_bias" | "conv_bias"
+                | "out_proj_bias" => {
+                    e.attn_sq_a += st.sq_a;
+                    e.attn_sq_b += st.sq_b;
+                }
+                "ffn_up" | "ffn_gate" | "ffn_down" | "ffn_router" => {
+                    e.ffn_sq_a += st.sq_a;
+                    e.ffn_sq_b += st.sq_b;
+                }
+                _ => {}
+            }
+            e.max_spec_a = e.max_spec_a.max(st.tensor_row.spectral_norm_a);
+            e.max_spec_b = e.max_spec_b.max(st.tensor_row.spectral_norm_b);
+            e.max_ratio_a = e.max_ratio_a.max(st.tensor_row.spectral_ratio_a);
+            e.max_ratio_b = e.max_ratio_b.max(st.tensor_row.spectral_ratio_b);
+        }
         tensor_interference.push(st.tensor_row);
         head_interference.extend(st.head_rows);
+    }
+
+    let mut per_layer_summary = BTreeMap::new();
+    for (l, acc) in layer_acc {
+        let na = acc.sq_a.sqrt();
+        let nb = acc.sq_b.sqrt();
+        let lcos = if na > 1e-12 && nb > 1e-12 {
+            (acc.dot / (na * nb)).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let (slerp_omega_deg, slerp_inv_sin_omega) = if na > 1e-9 && nb > 1e-9 {
+            let omega = lcos.acos();
+            let s = omega.sin();
+            (
+                Some(omega.to_degrees()),
+                (s > 1e-4).then(|| (1.0 / s).min(1e6)),
+            )
+        } else {
+            (None, None)
+        };
+        per_layer_summary.insert(
+            l,
+            LayerInterferenceSummary {
+                layer: l,
+                norm_a: na,
+                norm_b: nb,
+                cosine: lcos,
+                attn_norm_a: acc.attn_sq_a.sqrt(),
+                attn_norm_b: acc.attn_sq_b.sqrt(),
+                ffn_norm_a: acc.ffn_sq_a.sqrt(),
+                ffn_norm_b: acc.ffn_sq_b.sqrt(),
+                max_spectral_norm_a: acc.max_spec_a,
+                max_spectral_norm_b: acc.max_spec_b,
+                max_spectral_ratio_a: acc.max_ratio_a,
+                max_spectral_ratio_b: acc.max_ratio_b,
+                slerp_omega_deg,
+                slerp_inv_sin_omega,
+            },
+        );
     }
 
     let (global_norm_a, global_norm_b) = (total_sq_a.sqrt(), total_sq_b.sqrt());
@@ -472,7 +913,7 @@ pub fn analyze_overlay_interference(
             "constructive" => constructive_heads += 1,
             _ => orthogonal_heads += 1,
         }
-        if h.matrix == "q_proj" || h.matrix == "o_proj" {
+        if h.matrix == "q_proj" || h.matrix == "o_proj" || h.matrix == "gate_proj" {
             head_worst_cos
                 .entry((h.layer, h.head))
                 .and_modify(|(min_c, max_nb)| {
@@ -496,6 +937,7 @@ pub fn analyze_overlay_interference(
     }
 
     Ok(OverlayInterferenceReport {
+        base_overlay: base_ov.map(|o| o.source.clone()),
         overlay_a: ov_a.source.clone(),
         overlay_b: ov_b.source.clone(),
         global_norm_a,
@@ -505,6 +947,7 @@ pub fn analyze_overlay_interference(
         destructive_heads,
         orthogonal_heads,
         constructive_heads,
+        per_layer_summary,
         tensor_interference,
         head_interference,
         non_colliding_b_heads,

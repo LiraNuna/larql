@@ -1,6 +1,7 @@
 //! End-to-end integration tests for LARQL Wave 4 P0 + P1 upgrades:
 //! 1. Parallel `warm_resume_layer_with_workers` + `set_resume_overlay_from_snapshot` zero-disk 2-stage sweep
 //! 2. Relative `ASSERT FROZEN` (`against: ResumeRef | Ref | Base`) + `relative_resume_overlay_stats`
+//! 5. Parent-relative `overlay_interference_with_base` + `gate_proj` + 6-iter spectral norm / effective rank
 
 use std::path::Path;
 
@@ -477,6 +478,119 @@ fn relative_assert_frozen_against_resume_ref_closes_gen4_head_blindspot() {
         "expected L01.H02 violation, got {:?}",
         leak_rep.violations
     );
+}
+
+#[test]
+fn parent_relative_overlay_interference_covers_gate_proj_and_spectral_norm() {
+    let (dir, vindex) = build_fixture();
+    let parent_dir = dir.path().join("int_parent");
+    let branch_a = dir.path().join("int_branch_a");
+    let branch_b = dir.path().join("int_branch_b");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::create_dir_all(&branch_a).unwrap();
+    std::fs::create_dir_all(&branch_b).unwrap();
+
+    // Shared parent has a large delta on L1.gate_proj and L3.w2.
+    let base_g = lcg_values(Q_HEADS * HIDDEN, 214);
+    let base_w2 = lcg_values(HIDDEN * INTERMEDIATE, 413);
+    let parent_g: Vec<f32> = base_g.iter().map(|&v| v + 0.40).collect();
+    let parent_w2: Vec<f32> = base_w2.iter().map(|&v| v + 0.30).collect();
+
+    // Branch A adds incremental delta ONLY on head 0 of L1.gate_proj + row 2 of L3.w2.
+    let mut a_g = parent_g.clone();
+    for v in a_g.iter_mut().take(HIDDEN) {
+        *v += 0.15;
+    }
+    let mut a_w2 = parent_w2.clone();
+    for c in 0..INTERMEDIATE {
+        a_w2[2 * INTERMEDIATE + c] += 0.20;
+    }
+
+    // Branch B adds orthogonal incremental delta ONLY on head 1 of L1.gate_proj + row 3 of L3.w2.
+    let mut b_g = parent_g.clone();
+    for j in 0..HIDDEN {
+        b_g[HIDDEN + j] += 0.15;
+    }
+    let mut b_w2 = parent_w2.clone();
+    for c in 0..INTERMEDIATE {
+        b_w2[3 * INTERMEDIATE + c] += 0.20;
+    }
+
+    for (d, g, w2) in [
+        (&parent_dir, &parent_g, &parent_w2),
+        (&branch_a, &a_g, &a_w2),
+        (&branch_b, &b_g, &b_w2),
+    ] {
+        let mut sh = ShardBuilder::new();
+        push_bf16(
+            &mut sh,
+            "model.layers.1.self_attn.gate_proj.weight",
+            &[Q_HEADS, HIDDEN],
+            g,
+        );
+        push_bf16(
+            &mut sh,
+            "model.layers.3.feed_forward.w2.weight",
+            &[HIDDEN, INTERMEDIATE],
+            w2,
+        );
+        sh.write(d);
+    }
+
+    let mut s = open_session(&vindex, None);
+
+    // Without parent: inflated positive cosine (> 0.7) due to shared parent delta!
+    let abs_rep = s
+        .overlay_interference(branch_a.to_str().unwrap(), branch_b.to_str().unwrap(), 32)
+        .unwrap();
+    assert!(
+        abs_rep.global_cosine > 0.70,
+        "expected inflated Base-relative cosine, got {}",
+        abs_rep.global_cosine
+    );
+
+    // With `base_overlay = parent`: incremental deltas are strictly orthogonal (cosine ~ 0.0)!
+    let rel_rep = s
+        .overlay_interference_with_base(
+            branch_a.to_str().unwrap(),
+            branch_b.to_str().unwrap(),
+            Some(parent_dir.to_str().unwrap()),
+            32,
+        )
+        .unwrap();
+    assert!(
+        rel_rep.global_cosine.abs() < 0.05,
+        "expected near-zero parent-relative cosine, got {}",
+        rel_rep.global_cosine
+    );
+    assert!(rel_rep.base_overlay.is_some());
+    // gate_proj head slices must be present in head_interference!
+    assert!(
+        rel_rep
+            .head_interference
+            .iter()
+            .any(|h| h.layer == 1 && h.matrix == "gate_proj"),
+        "expected gate_proj in head_interference: {:?}",
+        rel_rep.head_interference
+    );
+    // Rank-1 single-row incremental delta on L3.w2 must have spectral_ratio ~ 1.0 and effective_rank ~ 1.0!
+    let w2_row = rel_rep
+        .tensor_interference
+        .iter()
+        .find(|t| t.layer == Some(3) && t.role == "ffn_down")
+        .expect("L3 w2 tensor row");
+    assert!(
+        w2_row.spectral_ratio_a > 0.95,
+        "rank-1 row delta must have spectral_ratio ~ 1.0, got {}",
+        w2_row.spectral_ratio_a
+    );
+    assert!(
+        (w2_row.effective_rank_a - 1.0).abs() < 0.1,
+        "rank-1 row delta must have effective_rank ~ 1.0, got {}",
+        w2_row.effective_rank_a
+    );
+    assert!(rel_rep.per_layer_summary.contains_key(&3));
+    assert!(rel_rep.per_layer_summary[&3].slerp_omega_deg.unwrap() > 80.0);
 }
 
 #[test]

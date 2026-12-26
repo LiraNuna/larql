@@ -44,8 +44,9 @@ pub use larql_vindex::format::vindex3::export_delta::{ApplyDeltaReport, SparseDe
 pub use larql_vindex::format::vindex3::knowledge::{
     load_ffn_slot_patches_from_safetensors, AssertFrozenReport, AttentionLayerDeltaNorms,
     FfnSlotPatch, FrozenCompareAgainst, FrozenSpec, FrozenViolation, HeadInterference,
-    OrthogonalGranularity, OverlayIntegrityStats, OverlayInterferenceReport, OverlayMutationResult,
-    SlerpComponentFilter, SlerpMode, SlerpRule, SlerpSpec, TensorInterference,
+    LayerInterferenceSummary, OrthogonalGranularity, OverlayIntegrityStats,
+    OverlayInterferenceReport, OverlayMutationResult, SlerpComponentFilter, SlerpMode, SlerpRule,
+    SlerpSpec, TensorInterference,
 };
 pub use larql_vindex::format::vindex3::stored_tensor::{BareName, TensorListing};
 pub use larql_vindex::format::vindex3::weight_patch::structured::OperandBits;

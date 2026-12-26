@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use larql_vindex::format::vindex3::knowledge::{
-    analyze_overlay_interference, detect_modified_ffn_slots, graft_external_overlays,
+    analyze_overlay_interference_relative, detect_modified_ffn_slots, graft_external_overlays,
     load_safetensors_overlay, mount_ffn_slots_on_overlay, project_orthogonal_overlays,
     slerp_external_overlays, ExternalOverlaySummary, ExternalWeightOverlay, FfnSlotPatch,
     OrthogonalGranularity, OverlayInterferenceReport, SlerpSpec,
@@ -22,6 +22,30 @@ fn load_banked_overlay(
     prepared_cache: &PreparedCache,
     raw_path: &str,
 ) -> Result<Arc<ExternalWeightOverlay>, LqlError> {
+    if let Some(snap_name) = raw_path.strip_prefix("snapshot:") {
+        let snap = prepared_cache.get_overlay_snapshot(snap_name).ok_or_else(|| {
+            LqlError::Execution(format!("unknown in-RAM overlay snapshot `{snap_name}`"))
+        })?;
+        return snap.ok_or_else(|| {
+            LqlError::Execution(format!(
+                "snapshot `{snap_name}` captured untouched Base (no overlay tensors)"
+            ))
+        });
+    }
+    if raw_path == "resume_ref" || raw_path == "resume" {
+        let slot = prepared_cache.resume_overlay().ok_or_else(|| {
+            LqlError::Execution(format!(
+                "`{raw_path}` overlay requires an active `set_resume_overlay`"
+            ))
+        })?;
+        return Ok(Arc::clone(&slot.overlay));
+    }
+    if raw_path == "ref" {
+        let slot = prepared_cache.ref_overlay().ok_or_else(|| {
+            LqlError::Execution("`ref` overlay requires an active `set_ref_overlay`".into())
+        })?;
+        return Ok(Arc::clone(&slot.overlay));
+    }
     let p = Path::new(raw_path);
     let key = std::fs::canonicalize(p)
         .unwrap_or_else(|_| p.to_path_buf())
@@ -47,9 +71,24 @@ impl Session {
         path_b: &str,
         top_k: usize,
     ) -> Result<OverlayInterferenceReport, LqlError> {
+        self.overlay_interference_with_base(path_a, path_b, None, top_k)
+    }
+
+    /// Parent-relative variant of [`Session::overlay_interference`]: measures incremental deltas
+    /// `W_a - W_parent` vs `W_b - W_parent` (where `base_overlay` may be `None`/`"base"`,
+    /// `"resume_ref"`, `"ref"`, `"snapshot:<name>"`, or a checkpoint path), including `gate_proj`
+    /// head interference and 6-iter power-iteration spectral norm / effective rank telemetry.
+    pub fn overlay_interference_with_base(
+        &mut self,
+        path_a: &str,
+        path_b: &str,
+        base_overlay: Option<&str>,
+        top_k: usize,
+    ) -> Result<OverlayInterferenceReport, LqlError> {
         let Backend::Vindex3 {
             path,
             runtime,
+            overlay,
             prepared_cache,
             ..
         } = &self.backend
@@ -58,10 +97,45 @@ impl Session {
                 "overlay_interference requires a bound VINDEX3 container".into(),
             ));
         };
-        let ov_a = load_banked_overlay(path, runtime.plan(), prepared_cache, path_a)?;
-        let ov_b = load_banked_overlay(path, runtime.plan(), prepared_cache, path_b)?;
-        analyze_overlay_interference(path, runtime.plan(), &ov_a, &ov_b, top_k)
-            .map_err(|e| LqlError::exec("overlay_interference failed", e))
+        let resolve_side = |spec: &str| -> Result<Arc<ExternalWeightOverlay>, LqlError> {
+            if spec == "active" {
+                let ov = overlay.external_overlay().cloned().ok_or_else(|| {
+                    LqlError::Execution(
+                        "overlay_interference side=`active` requires a mounted external overlay"
+                            .into(),
+                    )
+                })?;
+                return Ok(Arc::new(ov));
+            }
+            load_banked_overlay(path, runtime.plan(), prepared_cache, spec)
+        };
+        let ov_a = resolve_side(path_a)?;
+        let ov_b = resolve_side(path_b)?;
+        let base_ov: Option<Arc<ExternalWeightOverlay>> = match base_overlay {
+            None | Some("base") => None,
+            Some(spec) => {
+                if let Some(snap_name) = spec.strip_prefix("snapshot:") {
+                    prepared_cache
+                        .get_overlay_snapshot(snap_name)
+                        .ok_or_else(|| {
+                            LqlError::Execution(format!(
+                                "unknown in-RAM overlay snapshot `{snap_name}`"
+                            ))
+                        })?
+                } else {
+                    Some(resolve_side(spec)?)
+                }
+            }
+        };
+        analyze_overlay_interference_relative(
+            path,
+            runtime.plan(),
+            base_ov.as_deref(),
+            &ov_a,
+            &ov_b,
+            top_k,
+        )
+        .map_err(|e| LqlError::exec("overlay_interference failed", e))
     }
 
     /// Project `cand_path`'s delta orthogonal to `protect_path`'s delta at `tensor`, `head`, or

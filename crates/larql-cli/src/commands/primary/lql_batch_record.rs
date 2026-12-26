@@ -361,6 +361,8 @@ pub(super) struct ProbeRecord {
     pub(super) pin_ballast: Option<bool>,
     #[serde(default)]
     pub(super) resume_dla_if: Option<Value>,
+    #[serde(default, alias = "parent", alias = "parent_overlay")]
+    pub(super) base_overlay: Option<String>,
     #[serde(default)]
     pub(super) emit_delta_vs_resume: Option<bool>,
 }
