@@ -19,18 +19,37 @@ pub(super) fn exec_overlay_op(
     session: &mut Session,
     op: &str,
     rec: &ProbeRecord,
+    default_workers: usize,
 ) -> Option<Result<Value, String>> {
     match op {
         "overlay_safetensors" => Some(exec_overlay_safetensors(session, rec)),
         "overlay_lora" => Some(exec_overlay_lora(session, rec)),
         "assert_frozen" => Some(exec_assert_frozen(session, rec)),
-        "warm_resume_ref" | "warm_resume_layer" => Some(exec_warm_resume_layer(session, rec)),
+        "warm_resume_ref" | "warm_resume_layer" => {
+            Some(exec_warm_resume_layer(session, rec, default_workers))
+        }
+        "set_resume_overlay_from_snapshot" => Some(exec_set_resume_from_snapshot(session, rec)),
         "slerp_overlays" => Some(exec_slerp_overlays(session, rec)),
         "mount_ffn_slots" => Some(exec_mount_ffn_slots(session, rec)),
         "zero_modified_ffn_slots" => Some(exec_zero_modified_ffn_slots(session, rec)),
         "diff_resume_dla" => Some(exec_diff_resume_dla(session, rec)),
         _ => None,
     }
+}
+
+fn exec_set_resume_from_snapshot(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+    let snap = rec
+        .name
+        .as_deref()
+        .or(rec.source_snapshot.as_deref())
+        .ok_or_else(|| {
+            "`set_resume_overlay_from_snapshot` requires `snapshot` (or `name` / `source_snapshot`)"
+                .to_string()
+        })?;
+    let summary = session
+        .set_resume_overlay_from_snapshot(snap)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "snapshot": snap, "overlay": summary }))
 }
 
 fn exec_overlay_safetensors(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
@@ -113,31 +132,52 @@ fn attach_optional_frozen(
     Ok(val)
 }
 
-fn exec_warm_resume_layer(session: &Session, rec: &ProbeRecord) -> Result<Value, String> {
+fn exec_warm_resume_layer(
+    session: &Session,
+    rec: &ProbeRecord,
+    default_workers: usize,
+) -> Result<Value, String> {
     let mut prompts = Vec::new();
-    if let Some(ref arr) = rec.prompts {
+    let mut push_from_arr = |arr: &[Value], field: &str, dedup: bool| -> Result<(), String> {
         for (i, v) in arr.iter().enumerate() {
-            if let Some(s) = v.as_str() {
-                prompts.push(s.to_string());
+            let p = if let Some(s) = v.as_str() {
+                s.to_string()
             } else if let Some(s) = v
                 .as_object()
                 .and_then(|o| o.get("prompt").or_else(|| o.get("text")))
                 .and_then(Value::as_str)
             {
-                prompts.push(s.to_string());
+                s.to_string()
             } else {
                 return Err(format!(
-                    "`warm_resume_ref.prompts[{i}]` must be a string or object with `prompt`"
+                    "`warm_resume_ref.{field}[{i}]` must be a string or object with `prompt`"
                 ));
+            };
+            if !dedup || !prompts.contains(&p) {
+                prompts.push(p);
             }
         }
-    } else if let Some(ref p) = rec.prompt {
-        prompts.push(p.clone());
-    } else {
-        return Err("`warm_resume_ref` requires `prompts` array or `prompt` string".to_string());
+        Ok(())
+    };
+    let had_prompts = rec.prompts.as_ref().is_some_and(|a| !a.is_empty());
+    if let Some(ref arr) = rec.prompts {
+        push_from_arr(arr, "prompts", false)?;
     }
+    if let Some(ref arr) = rec.traces {
+        push_from_arr(arr, "traces", had_prompts)?;
+    }
+    if prompts.is_empty() {
+        if let Some(ref p) = rec.prompt {
+            prompts.push(p.clone());
+        } else {
+            return Err(
+                "`warm_resume_ref` requires `prompts`, `traces`, or `prompt`".to_string(),
+            );
+        }
+    }
+    let workers = rec.workers.unwrap_or(default_workers).max(1);
     let rep = session
-        .warm_resume_layer(&prompts, rec.layer)
+        .warm_resume_layer_with_workers(&prompts, rec.layer, workers)
         .map_err(|e| e.to_string())?;
     serde_json::to_value(&rep).map_err(|e| e.to_string())
 }

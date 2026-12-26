@@ -1,0 +1,420 @@
+//! End-to-end integration tests for LARQL Wave 4 P0 + P1 upgrades:
+//! 1. Parallel `warm_resume_layer_with_workers` + `set_resume_overlay_from_snapshot` zero-disk 2-stage sweep
+
+use std::path::Path;
+
+use larql_lql::ast::OverlayKind;
+use larql_lql::operations::{DlaTarget, FfnSlotPatch, SlerpMode, SlerpSpec};
+use larql_lql::{parse, Session};
+use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
+use larql_vindex::format::vindex3::fixtures::{lcg_values, norm_values, ShardBuilder};
+
+const HIDDEN: usize = 16;
+const INTERMEDIATE: usize = 24;
+const VOCAB: usize = 32;
+const Q_HEADS: usize = 4;
+const KV_HEADS: usize = 2;
+const HEAD_DIM: usize = 4;
+const CONV_L_CACHE: usize = 3;
+
+fn q(path: &Path) -> String {
+    path.display().to_string().replace('\\', "\\\\")
+}
+
+fn push_bf16(shard: &mut ShardBuilder, name: &str, shape: &[usize], values: &[f32]) {
+    let bytes = larql_models::quant::half::encode_bf16(values);
+    shard.push_bytes(name, "BF16", shape, &bytes);
+}
+
+fn fixture_l3_w2() -> Vec<f32> {
+    let mut w2 = lcg_values(HIDDEN * INTERMEDIATE, 413);
+    for j in 0..HIDDEN {
+        w2[j * INTERMEDIATE + 5] = 0.0;
+        w2[j * INTERMEDIATE + 6] *= 0.05;
+    }
+    w2
+}
+
+fn build_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt = dir.path().join("ckpt");
+    std::fs::create_dir_all(&ckpt).unwrap();
+
+    let config = serde_json::json!({
+        "architectures": ["Lfm3ForCausalLM"],
+        "model_type": "lfm3",
+        "torch_dtype": "bfloat16",
+        "hidden_size": HIDDEN,
+        "intermediate_size": INTERMEDIATE,
+        "num_hidden_layers": 4,
+        "num_attention_heads": Q_HEADS,
+        "num_key_value_heads": KV_HEADS,
+        "head_dim": HEAD_DIM,
+        "vocab_size": VOCAB,
+        "max_position_embeddings": 64,
+        "norm_eps": 1e-5,
+        "conv_L_cache": CONV_L_CACHE,
+        "conv_bias": false,
+        "use_sandwich_norm": true,
+        "sliding_window": 4,
+        "tie_word_embeddings": true,
+        "layer_types": ["conv", "sliding_attention", "conv", "full_attention"],
+        "rope_parameters": {
+            "full_attention": { "rope_type": "default", "rope_theta": 1000000.0, "partial_rotary_factor": 0.5 },
+            "sliding_attention": { "rope_type": "default", "rope_theta": 10000.0 }
+        }
+    });
+    std::fs::write(ckpt.join("config.json"), config.to_string()).unwrap();
+
+    let mut shard = ShardBuilder::new();
+    push_bf16(
+        &mut shard,
+        "model.embed_tokens.weight",
+        &[VOCAB, HIDDEN],
+        &lcg_values(VOCAB * HIDDEN, 11),
+    );
+    push_bf16(
+        &mut shard,
+        "model.embedding_norm.weight",
+        &[HIDDEN],
+        &norm_values(HIDDEN, 13),
+    );
+
+    for l in 0..4 {
+        let p = format!("model.layers.{l}");
+        let s = (l as u64 + 1) * 100;
+        let mut post_op_norm = vec![1.0f32; HIDDEN];
+        let mut post_ffn_norm = vec![1.0f32; HIDDEN];
+        post_op_norm[0] = 0.02;
+        post_ffn_norm[0] = 0.02;
+        post_ffn_norm[5] = 0.05;
+
+        push_bf16(
+            &mut shard,
+            &format!("{p}.operator_norm.weight"),
+            &[HIDDEN],
+            &norm_values(HIDDEN, s + 1),
+        );
+        push_bf16(
+            &mut shard,
+            &format!("{p}.post_operator_norm.weight"),
+            &[HIDDEN],
+            &post_op_norm,
+        );
+        push_bf16(
+            &mut shard,
+            &format!("{p}.ffn_norm.weight"),
+            &[HIDDEN],
+            &norm_values(HIDDEN, s + 3),
+        );
+        push_bf16(
+            &mut shard,
+            &format!("{p}.post_ffn_norm.weight"),
+            &[HIDDEN],
+            &post_ffn_norm,
+        );
+        if l % 2 == 0 {
+            push_bf16(
+                &mut shard,
+                &format!("{p}.conv.in_proj.weight"),
+                &[3 * HIDDEN, HIDDEN],
+                &lcg_values(3 * HIDDEN * HIDDEN, s + 5),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.conv.conv.weight"),
+                &[HIDDEN, 1, CONV_L_CACHE],
+                &lcg_values(HIDDEN * CONV_L_CACHE, s + 6),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.conv.out_proj.weight"),
+                &[HIDDEN, HIDDEN],
+                &lcg_values(HIDDEN * HIDDEN, s + 7),
+            );
+        } else {
+            push_bf16(
+                &mut shard,
+                &format!("{p}.self_attn.q_proj.weight"),
+                &[Q_HEADS * HEAD_DIM, HIDDEN],
+                &lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, s + 5),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.self_attn.k_proj.weight"),
+                &[KV_HEADS * HEAD_DIM, HIDDEN],
+                &lcg_values(KV_HEADS * HEAD_DIM * HIDDEN, s + 6),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.self_attn.v_proj.weight"),
+                &[KV_HEADS * HEAD_DIM, HIDDEN],
+                &lcg_values(KV_HEADS * HEAD_DIM * HIDDEN, s + 7),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.self_attn.o_proj.weight"),
+                &[HIDDEN, Q_HEADS * HEAD_DIM],
+                &lcg_values(HIDDEN * Q_HEADS * HEAD_DIM, s + 8),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.self_attn.gate_proj.weight"),
+                &[Q_HEADS, HIDDEN],
+                &lcg_values(Q_HEADS * HIDDEN, s + 14),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.self_attn.q_norm.weight"),
+                &[HEAD_DIM],
+                &norm_values(HEAD_DIM, s + 9),
+            );
+            push_bf16(
+                &mut shard,
+                &format!("{p}.self_attn.k_norm.weight"),
+                &[HEAD_DIM],
+                &norm_values(HEAD_DIM, s + 10),
+            );
+        }
+        let mut w1 = lcg_values(INTERMEDIATE * HIDDEN, s + 11);
+        let mut w3 = lcg_values(INTERMEDIATE * HIDDEN, s + 12);
+        let mut w2 = lcg_values(HIDDEN * INTERMEDIATE, s + 13);
+        if l == 3 {
+            // Make slot 5 completely dormant and slot 6 near-dormant for quiet6 testing!
+            for j in 0..HIDDEN {
+                w1[5 * HIDDEN + j] = 0.0;
+                w3[5 * HIDDEN + j] = 0.0;
+                w2[j * INTERMEDIATE + 5] = 0.0;
+                w1[6 * HIDDEN + j] *= 0.002;
+                w3[6 * HIDDEN + j] *= 0.002;
+                w2[j * INTERMEDIATE + 6] *= 0.05;
+            }
+        }
+        push_bf16(
+            &mut shard,
+            &format!("{p}.feed_forward.w1.weight"),
+            &[INTERMEDIATE, HIDDEN],
+            &w1,
+        );
+        push_bf16(
+            &mut shard,
+            &format!("{p}.feed_forward.w3.weight"),
+            &[INTERMEDIATE, HIDDEN],
+            &w3,
+        );
+        push_bf16(
+            &mut shard,
+            &format!("{p}.feed_forward.w2.weight"),
+            &[HIDDEN, INTERMEDIATE],
+            &w2,
+        );
+    }
+    shard.write(&ckpt);
+
+    let mut vocab = serde_json::Map::new();
+    for id in 0..VOCAB {
+        vocab.insert(
+            if id == 0 {
+                "<bos>".into()
+            } else {
+                format!("t{id}")
+            },
+            serde_json::json!(id),
+        );
+    }
+    let tokenizer = serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": null, "pre_tokenizer": { "type": "WhitespaceSplit" },
+        "post_processor": null, "decoder": null,
+        "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<bos>" }
+    });
+    std::fs::write(ckpt.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+
+    let vindex = dir.path().join("base.vindex3");
+    encode_checkpoint(&ckpt, &vindex).unwrap();
+    (dir, vindex)
+}
+
+fn open_session(vindex: &Path, cache_dir: Option<std::path::PathBuf>) -> Session {
+    let mut s = Session::new();
+    if let Some(cd) = cache_dir {
+        s.set_base_cache_dir(Some(cd.clone()));
+        s.set_ref_cache_dir(Some(cd));
+    }
+    s.execute(&parse(&format!(r#"USE "{}";"#, q(vindex))).unwrap())
+        .unwrap();
+    s
+}
+
+#[test]
+fn parallel_warm_resume_and_snapshot_resume_enable_zero_disk_two_stage_sweep() {
+    let (dir, vindex) = build_fixture();
+    let ov_a = dir.path().join("ov_a");
+    let ov_b = dir.path().join("ov_b");
+    std::fs::create_dir_all(&ov_a).unwrap();
+    std::fs::create_dir_all(&ov_b).unwrap();
+
+    let base_l1_q = lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, 205);
+    let mut sa = ShardBuilder::new();
+    let mut sb = ShardBuilder::new();
+    let va: Vec<f32> = base_l1_q.iter().map(|&v| v + 0.08).collect();
+    let vb: Vec<f32> = base_l1_q.iter().map(|&v| v - 0.04).collect();
+    push_bf16(
+        &mut sa,
+        "model.layers.1.self_attn.q_proj.weight",
+        &[Q_HEADS * HEAD_DIM, HIDDEN],
+        &va,
+    );
+    push_bf16(
+        &mut sb,
+        "model.layers.1.self_attn.q_proj.weight",
+        &[Q_HEADS * HEAD_DIM, HIDDEN],
+        &vb,
+    );
+    sa.write(&ov_a);
+    sb.write(&ov_b);
+
+    let prompts = vec![
+        "t1 t2 t3 t4 t5 t6 t7 t8".to_string(),
+        "t1 t2 t3 t4 t5 t6 t9 t10".to_string(),
+        "t11 t12 t13 t14 t15 t16".to_string(),
+        "t20 t21 t22 t23 t24 t25".to_string(),
+    ];
+
+    let cache_dir = dir.path().join("cache");
+    let mut s = open_session(&vindex, Some(cache_dir));
+
+    // Stage 1: in-RAM SLERP -> snapshot -> mount snapshot directly as resume_overlay!
+    let spec = SlerpSpec {
+        default_mode: SlerpMode::Lerp,
+        default_t: 0.5,
+        ..Default::default()
+    };
+    s.slerp_overlays(ov_a.to_str().unwrap(), Some(ov_b.to_str().unwrap()), &spec)
+        .unwrap();
+    let snap = s.snapshot_overlay("slerp_parent").unwrap();
+    assert!(snap.is_some());
+
+    let res_sum = s
+        .set_resume_overlay_from_snapshot("slerp_parent")
+        .unwrap();
+    assert!(res_sum.is_some());
+
+    // Parallel warm at L3 across independent top-level trie subtrees!
+    let warm = s
+        .warm_resume_layer_with_workers(&prompts, Some(3), 4)
+        .unwrap();
+    assert_eq!(warm.target_layer, 3);
+    assert_eq!(warm.warmed, 4);
+    assert!(warm.workers_used >= 2);
+    assert_eq!(warm.source, "snapshot:slerp_parent");
+
+    // Second warm must hit 100% cache!
+    let warm2 = s
+        .warm_resume_layer_with_workers(&prompts, Some(3), 4)
+        .unwrap();
+    assert_eq!(warm2.already_cached, 4);
+    assert_eq!(warm2.warmed, 0);
+
+    // Stage 2: mount L3 FFN slot directly on top of `resume_ref` (zero disk writes) and verify L3 resume!
+    let patch = FfnSlotPatch {
+        slot: 5,
+        w1_row: Some(vec![0.25; HIDDEN]),
+        w3_row: Some(vec![0.25; HIDDEN]),
+        w2_col: Some(vec![0.15; HIDDEN]),
+        w1_bf16_u16: None,
+        w3_bf16_u16: None,
+        w2_bf16_u16: None,
+        scale: 1.0,
+        w1_scale: 1.0,
+        w3_scale: 1.0,
+        zero: false,
+    };
+    s.mount_ffn_slots(Some("resume_ref"), Some(3), &[patch], true, 1e-3, Some(0.10))
+        .unwrap();
+    let ld = s
+        .logit_diff(&prompts[0], DlaTarget::Id(1), DlaTarget::Id(2))
+        .unwrap();
+    assert_eq!(
+        ld.resume_layer,
+        Some(3),
+        "Stage-2 L3 slot sweep on in-RAM snapshot resume parent must resume directly at L3"
+    );
+}
+
+#[test]
+fn warmed_intermediate_layer_hits_for_deeper_child() {
+    let (dir, vindex) = build_fixture();
+    let cache_dir = dir.path().join("cache_audit");
+    let parent_dir = dir.path().join("parent_l1_l2");
+    let child_dir = dir.path().join("child_l3");
+    std::fs::create_dir_all(&parent_dir).unwrap();
+    std::fs::create_dir_all(&child_dir).unwrap();
+
+    // Parent modifies L1.q_proj AND L2.w2; Child keeps L1 & L2 identical to Parent and edits L3.w2.
+    // Warming Parent at L2 must STILL be hit when Child has cand_dirty_layer = 3 > 2!
+    let mut p_l1_q = lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, 205);
+    p_l1_q[0] += 0.25;
+    let mut p_l2_w2 = lcg_values(HIDDEN * INTERMEDIATE, 313);
+    p_l2_w2[2 * INTERMEDIATE + 3] += 0.25;
+    let mut c_l3_w2 = fixture_l3_w2();
+    c_l3_w2[2 * INTERMEDIATE + 4] += 0.90;
+
+    let mut sp = ShardBuilder::new();
+    push_bf16(
+        &mut sp,
+        "model.layers.1.self_attn.q_proj.weight",
+        &[Q_HEADS * HEAD_DIM, HIDDEN],
+        &p_l1_q,
+    );
+    push_bf16(
+        &mut sp,
+        "model.layers.2.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &p_l2_w2,
+    );
+    sp.write(&parent_dir);
+
+    let mut sc = ShardBuilder::new();
+    push_bf16(
+        &mut sc,
+        "model.layers.1.self_attn.q_proj.weight",
+        &[Q_HEADS * HEAD_DIM, HIDDEN],
+        &p_l1_q,
+    );
+    push_bf16(
+        &mut sc,
+        "model.layers.2.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &p_l2_w2,
+    );
+    push_bf16(
+        &mut sc,
+        "model.layers.3.feed_forward.w2.weight",
+        &[HIDDEN, INTERMEDIATE],
+        &c_l3_w2,
+    );
+    sc.write(&child_dir);
+
+    let mut s = open_session(&vindex, Some(cache_dir));
+    s.set_resume_overlay(parent_dir.to_str().unwrap()).unwrap();
+    let warm = s
+        .warm_resume_layer_with_workers(&["t1 t2 t3 t4 t5".to_string()], Some(2), 1)
+        .unwrap();
+    assert_eq!(warm.warmed, 1);
+
+    s.apply_external_overlay(&OverlayKind::Safetensors {
+        path: child_dir.to_str().unwrap().to_string(),
+    })
+    .unwrap();
+    // Child modifies L3 (cand_dirty_layer=3 > L_warm=2): MUST hit warmed L2 checkpoint!
+    let ld_before = s
+        .logit_diff("t1 t2 t3 t4 t5", DlaTarget::Id(7), DlaTarget::Id(8))
+        .unwrap();
+    assert_eq!(
+        ld_before.resume_layer,
+        Some(2),
+        "expected hit on warmed intermediate L2 checkpoint, got {:?}",
+        ld_before.resume_layer
+    );
+}

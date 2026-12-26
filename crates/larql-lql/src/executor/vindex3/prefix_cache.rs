@@ -104,6 +104,13 @@ impl PrefixStateCache {
         }
     }
 
+    /// Install planned LCP splits and return a RAII drop guard that guarantees
+    /// [`Self::clear_planned_splits`] runs even on early error return or unwind.
+    pub(crate) fn set_planned_splits_guard(&self, splits: Vec<Vec<u32>>) -> PlannedSplitsGuard<'_> {
+        self.set_planned_splits(splits);
+        PlannedSplitsGuard { cache: self }
+    }
+
     pub(crate) fn clear_planned_splits(&self) {
         if let Ok(mut guard) = self.planned_splits.lock() {
             guard.clear();
@@ -114,6 +121,20 @@ impl PrefixStateCache {
             }
         }
     }
+}
+
+/// RAII guard clearing planned prefix-trie splits on scope exit.
+pub(crate) struct PlannedSplitsGuard<'a> {
+    cache: &'a PrefixStateCache,
+}
+
+impl Drop for PlannedSplitsGuard<'_> {
+    fn drop(&mut self) {
+        self.cache.clear_planned_splits();
+    }
+}
+
+impl PrefixStateCache {
 
     /// Return all planned internal LCP split lengths strictly between `after_len` and `limit`
     /// that match a prefix of `tokens`, sorted ascending.

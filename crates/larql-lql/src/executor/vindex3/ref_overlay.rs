@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use larql_inference::vindex3::OperandOverrides;
@@ -34,6 +35,7 @@ use crate::executor::{Backend, Session};
 pub struct WarmResumeReport {
     pub source: String,
     pub target_layer: usize,
+    pub workers_used: usize,
     pub prompts_total: usize,
     pub already_cached: usize,
     pub warmed: usize,
@@ -248,6 +250,46 @@ impl Session {
         Ok(summary)
     }
 
+    /// Mount a previously saved in-RAM [`Session::snapshot_overlay`] directly as the lightweight
+    /// frozen-prefix resume ancestor (`set_resume_overlay`) with zero disk I/O — enabling
+    /// 2-stage in-RAM sweeps (e.g. SLERP parent -> snapshot -> `L16`/`L23` slot/graft sweeps).
+    /// Returns `Ok(None)` (and clears `resume_overlay`) when the snapshot captured untouched Base.
+    pub fn set_resume_overlay_from_snapshot(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<ExternalOverlaySummary>, LqlError> {
+        let Backend::Vindex3 { prepared_cache, .. } = &self.backend else {
+            return Err(LqlError::Execution(
+                "set_resume_overlay_from_snapshot requires a bound VINDEX3 container".into(),
+            ));
+        };
+        let snap = prepared_cache.get_overlay_snapshot(name).ok_or_else(|| {
+            LqlError::Execution(format!(
+                "set_resume_overlay_from_snapshot: unknown snapshot `{name}`"
+            ))
+        })?;
+        let Some(arc_ov) = snap else {
+            prepared_cache.clear_resume_overlay();
+            return Ok(None);
+        };
+        let summary = arc_ov.summary();
+        let patched_tensors: Vec<(String, String)> = arc_ov
+            .tensors()
+            .iter()
+            .map(|t| (t.tensor.clone(), t.sha256.clone()))
+            .collect();
+        let key = PreparedCacheKey::from_patched(patched_tensors);
+        let state_fp = state_fingerprint(Some(&key), None).unwrap_or_default();
+        prepared_cache.set_resume_overlay(ResumeParentSlot {
+            source: format!("snapshot:{name}"),
+            key,
+            state_fp,
+            overlay: arc_ov,
+            operands: Mutex::new(None),
+        });
+        Ok(Some(summary))
+    }
+
     /// Pre-warm frozen-prefix layer checkpoints (`layer_<pfp>_L<target_layer>.bin`) and final
     /// hidden states for a list of prompts using the mounted `resume_overlay` (or `ref_overlay`,
     /// or active session state), resuming from the deepest earlier cached checkpoint (e.g. Base
@@ -257,6 +299,18 @@ impl Session {
         &self,
         prompts: &[String],
         target_layer: Option<usize>,
+    ) -> Result<WarmResumeReport, LqlError> {
+        self.warm_resume_layer_with_workers(prompts, target_layer, 1)
+    }
+
+    /// Parallel variant of [`Session::warm_resume_layer`] that partitions prompts into
+    /// independent top-level prefix-trie subtrees and executes subtrees concurrently across
+    /// `workers` threads (preserving strict intra-subtree sequential LCP reuse).
+    pub fn warm_resume_layer_with_workers(
+        &self,
+        prompts: &[String],
+        target_layer: Option<usize>,
+        workers: usize,
     ) -> Result<WarmResumeReport, LqlError> {
         let start = std::time::Instant::now();
         let (runtime, tokenizer, overlay, bos_token, prepared_cache) =
@@ -306,69 +360,150 @@ impl Session {
         }
         let trie = plan_prefix_trie_order(&token_seqs);
         let splits: Vec<Vec<u32>> = trie.shared_prefixes.into_iter().map(|(p, _)| p).collect();
-        if !splits.is_empty() {
-            prepared_cache.prefix().set_planned_splits(splits);
-        }
+        let _splits_guard = (!splits.is_empty())
+            .then(|| prepared_cache.prefix().set_planned_splits_guard(splits));
+
+        let sim_bf16 = self.sim_bf16;
+        let subtrees = trie.subtrees;
+        let eff_workers = workers.clamp(1, 64).min(subtrees.len().max(1));
+
+        let warm_one = |idx: usize| -> Result<(bool, Option<usize>), LqlError> {
+            let ids = &token_seqs[idx];
+            if ids.is_empty() {
+                return Ok((false, None));
+            }
+            if prepared_cache
+                .get_state_layer_exact(&target_pfp, ids, target_l)
+                .is_some()
+                && prepared_cache.get_state_hidden(&state_fp, ids).is_some()
+            {
+                return Ok((true, Some(target_l)));
+            }
+            let (h, rl_used) = if let Some((rl, ckpt)) =
+                prepared_cache.get_prefix_layer_at_most(plan, Some(&key), None, ids, target_l)
+            {
+                let (h, _, _) = forward_final_hidden_resumed_upgrading_with_tap(
+                    runtime,
+                    &ops,
+                    prepared_cache,
+                    Some(&key),
+                    ids,
+                    rl,
+                    &ckpt,
+                    Some((target_l, target_pfp.as_str())),
+                    None,
+                    None,
+                )?;
+                (h, Some(rl))
+            } else {
+                let (h, _, _) = forward_final_hidden_capturing_with_tap(
+                    runtime,
+                    &ops,
+                    prepared_cache,
+                    Some(&key),
+                    None,
+                    ids,
+                    Some((target_l, target_pfp.as_str())),
+                    None,
+                    None,
+                )?;
+                (h, None)
+            };
+            prepared_cache.put_state_hidden(&state_fp, ids.clone(), h);
+            Ok((false, rl_used))
+        };
+
         let mut already_cached = 0usize;
         let mut warmed = 0usize;
         let mut resumed_from = vec![None; prompts.len()];
-        let run_res = with_sim_bf16_residual(self.sim_bf16, || -> Result<(), LqlError> {
-            for idx in trie.execution_order {
-                let ids = &token_seqs[idx];
-                if ids.is_empty() {
+
+        let run_res: Result<(), LqlError> = if eff_workers <= 1 || subtrees.len() <= 1 {
+            with_sim_bf16_residual(sim_bf16, || {
+                for idx in trie.execution_order {
+                    if token_seqs[idx].is_empty() {
+                        continue;
+                    }
+                    let (was_cached, rl) = warm_one(idx)?;
+                    resumed_from[idx] = rl;
+                    if was_cached {
+                        already_cached += 1;
+                    } else {
+                        warmed += 1;
+                    }
+                }
+                Ok(())
+            })
+        } else {
+            type WarmSlot = Mutex<Option<Result<(bool, Option<usize>), LqlError>>>;
+            let next_st = AtomicUsize::new(0);
+            let slots: Vec<WarmSlot> = (0..prompts.len()).map(|_| Mutex::new(None)).collect();
+            std::thread::scope(|scope| {
+                for _ in 0..eff_workers {
+                    let next_ref = &next_st;
+                    let st_ref = &subtrees;
+                    let slots_ref = &slots;
+                    let warm_ref = &warm_one;
+                    let seqs_ref = &token_seqs;
+                    scope.spawn(move || {
+                        let _ = with_sim_bf16_residual(sim_bf16, || -> Result<(), LqlError> {
+                            loop {
+                                let si = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if si >= st_ref.len() {
+                                    break;
+                                }
+                                for &idx in &st_ref[si] {
+                                    if seqs_ref[idx].is_empty() {
+                                        continue;
+                                    }
+                                    let res = warm_ref(idx);
+                                    *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(res);
+                                }
+                            }
+                            Ok(())
+                        });
+                    });
+                }
+            });
+            let mut first_err: Option<LqlError> = None;
+            for (idx, slot) in slots.into_iter().enumerate() {
+                if token_seqs[idx].is_empty() {
                     continue;
                 }
-                if prepared_cache
-                    .get_state_layer_exact(&target_pfp, ids, target_l)
-                    .is_some()
-                    && prepared_cache.get_state_hidden(&state_fp, ids).is_some()
-                {
-                    already_cached += 1;
-                    resumed_from[idx] = Some(target_l);
-                    continue;
+                match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    Some(Ok((was_cached, rl))) => {
+                        resumed_from[idx] = rl;
+                        if was_cached {
+                            already_cached += 1;
+                        } else {
+                            warmed += 1;
+                        }
+                    }
+                    Some(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    None => {
+                        if first_err.is_none() {
+                            first_err = Some(LqlError::Execution(
+                                "warm_resume_layer missing worker result".into(),
+                            ));
+                        }
+                    }
                 }
-                let resume_max = first_dirty_layer_vs_base(plan, Some(&key))
-                    .map(|bl| bl.min(target_l.saturating_sub(1)))
-                    .filter(|&l| l > 0);
-                let (h, _, _) = if let Some((rl, ckpt)) = resume_max.and_then(|ml| {
-                    prepared_cache.get_prefix_layer_at_most(plan, Some(&key), None, ids, ml)
-                }) {
-                    resumed_from[idx] = Some(rl);
-                    forward_final_hidden_resumed_upgrading_with_tap(
-                        runtime,
-                        &ops,
-                        prepared_cache,
-                        Some(&key),
-                        ids,
-                        rl,
-                        &ckpt,
-                        Some((target_l, target_pfp.as_str())),
-                        None,
-                        None,
-                    )?
-                } else {
-                    forward_final_hidden_capturing_with_tap(
-                        runtime,
-                        &ops,
-                        prepared_cache,
-                        Some(&key),
-                        None,
-                        ids,
-                        Some((target_l, target_pfp.as_str())),
-                        None,
-                        None,
-                    )?
-                };
-                prepared_cache.put_state_hidden(&state_fp, ids.clone(), h);
-                warmed += 1;
             }
-            Ok(())
-        });
-        prepared_cache.prefix().clear_planned_splits();
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        drop(_splits_guard);
         run_res?;
         Ok(WarmResumeReport {
             source: source_label,
             target_layer: target_l,
+            workers_used: eff_workers,
             prompts_total: prompts.len(),
             already_cached,
             warmed,

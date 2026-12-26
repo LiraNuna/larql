@@ -161,6 +161,7 @@ pub(super) fn execute_planned_items(
                 total,
                 default_head_mask_out,
                 default_projector_out,
+                eff_workers,
                 &mut errors,
             );
             emit_result(val, idx, stream_jsonl, &mut slots);
@@ -287,6 +288,7 @@ pub(super) fn execute_planned_items(
                     total,
                     default_head_mask_out,
                     default_projector_out,
+                    eff_workers,
                     &mut errors,
                 );
                 emit_result(val, orig_index, stream_jsonl, &mut slots);
@@ -535,6 +537,7 @@ fn exec_read_only_probe(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_item(
     session: &mut Session,
     item: &ParsedBatchItem,
@@ -542,6 +545,7 @@ fn run_single_item(
     total: usize,
     default_head_mask_out: Option<&Path>,
     default_projector_out: Option<&Path>,
+    default_workers: usize,
     errors: &mut usize,
 ) -> Value {
     match item {
@@ -564,6 +568,7 @@ fn run_single_item(
                 rec,
                 default_head_mask_out,
                 default_projector_out,
+                default_workers,
             ) {
                 Ok(data) => {
                     let elapsed_s = t0.elapsed().as_secs_f64();

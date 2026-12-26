@@ -17,8 +17,9 @@ pub(super) fn exec_advanced_probe(
     session: &mut Session,
     op: &str,
     rec: &ProbeRecord,
+    default_workers: usize,
 ) -> Option<Result<Value, String>> {
-    if let Some(res) = exec_overlay_op(session, op, rec) {
+    if let Some(res) = exec_overlay_op(session, op, rec, default_workers) {
         return Some(res);
     }
     match op {

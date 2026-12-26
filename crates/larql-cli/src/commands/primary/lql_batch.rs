@@ -114,6 +114,7 @@ pub(super) fn exec_probe(
     rec: &ProbeRecord,
     default_head_mask_out: Option<&Path>,
     default_projector_out: Option<&Path>,
+    default_workers: usize,
 ) -> Result<Value, String> {
     match op {
         "overlay_clear" => {
@@ -202,14 +203,20 @@ pub(super) fn exec_probe(
             Ok(json!({ "cleared": cleared }))
         }
         "set_resume_overlay" => {
-            let path = rec
-                .path
-                .as_deref()
-                .ok_or_else(|| "`set_resume_overlay` requires `path`".to_string())?;
-            let summary = session
-                .set_resume_overlay(path)
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(&summary).map_err(|e| e.to_string())
+            if let Some(snap) = rec.name.as_deref().or(rec.source_snapshot.as_deref()) {
+                let summary = session
+                    .set_resume_overlay_from_snapshot(snap)
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "snapshot": snap, "overlay": summary }))
+            } else {
+                let path = rec.path.as_deref().ok_or_else(|| {
+                    "`set_resume_overlay` requires `path` or `snapshot`/`name`".to_string()
+                })?;
+                let summary = session
+                    .set_resume_overlay(path)
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(&summary).map_err(|e| e.to_string())
+            }
         }
         "clear_resume_overlay" => {
             let cleared = session.clear_resume_overlay().map_err(|e| e.to_string())?;
@@ -734,7 +741,12 @@ pub(super) fn exec_probe(
             serde_json::to_value(&gen).map_err(|e| e.to_string())
         }
         other => {
-            if let Some(res) = super::lql_batch_advanced::exec_advanced_probe(session, other, rec) {
+            if let Some(res) = super::lql_batch_advanced::exec_advanced_probe(
+                session,
+                other,
+                rec,
+                default_workers,
+            ) {
                 return res;
             }
             Err(format!(

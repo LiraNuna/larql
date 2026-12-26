@@ -59,7 +59,7 @@ pub(crate) struct BaseDlaCacheKey {
 
 const MAX_BASE_DLA_ENTRIES: usize = 128;
 const MAX_BASE_LAYER_ENTRIES: usize = 128;
-const MAX_SEQ_KL_REF_ENTRIES: usize = 12;
+const MAX_SEQ_KL_REF_ENTRIES: usize = 32;
 
 /// Cached residual entering a layer boundary `L` for Base (or a Reference overlay), allowing
 /// sparse overlays whose `first_dirty_layer >= L` to resume directly at `L` with bit-exact parity.
@@ -223,10 +223,12 @@ impl PreparedCache {
         let arc = Arc::new(logits);
         if let Ok(mut guard) = self.seq_kl_ref_logits.lock() {
             let key = (state_fp.to_string(), prompt_ids.to_vec(), s_pos, e_pos);
-            if guard.len() >= MAX_SEQ_KL_REF_ENTRIES && !guard.contains_key(&key) {
-                guard.clear();
-            }
-            guard.insert(key, Arc::clone(&arc));
+            super::overrides_util::insert_bounded(
+                &mut guard,
+                MAX_SEQ_KL_REF_ENTRIES,
+                key,
+                Arc::clone(&arc),
+            );
         }
         arc
     }
@@ -319,8 +321,10 @@ impl PreparedCache {
         Some(arc)
     }
 
-    /// Highest cached layer-input checkpoint `0 < layer <= max_layer`, checking the prefix-exact
-    /// `0..max_layer` fingerprint first (so all `L>=max_layer` edits share one `layer_L` cache!)
+    /// Highest cached layer-input checkpoint `0 < layer <= max_layer`, scanning downward from
+    /// `max_layer` to `1` using each boundary's exact `0..l` prefix fingerprint so intermediate
+    /// warmed checkpoints (`L_warm < max_layer`, e.g. `L16` warmed for a `L20..L23` child) and
+    /// earlier untouched Base prefixes (`l <= base_dirty`, where `pfp == ""`) are always hit
     /// before falling back to the full `state_fingerprint`.
     pub(crate) fn get_prefix_layer_at_most(
         &self,
@@ -333,26 +337,14 @@ impl PreparedCache {
         if max_layer == 0 {
             return None;
         }
-        if let Some(pfp) =
-            super::disk_cache::prefix_state_fingerprint(plan, weight_key, soft_prompt, max_layer)
-        {
-            if let Some(hit) = self.get_state_layer_exact(&pfp, prompt_ids, max_layer) {
-                return Some((max_layer, hit));
-            }
-            if let Some(hit) = self.get_state_layer_at_most(&pfp, prompt_ids, max_layer) {
-                return Some(hit);
-            }
-        }
-        // Fallback: if `weight_key` shares an earlier untouched Base prefix `0..base_dirty`
-        // (`base_dirty < max_layer`, e.g. Stage-3 checkpoint sharing L0..L11 with Base and
-        // L12..L15 with a resume parent), resume from Base@L12 so the run can upgrade L12->L16.
-        if soft_prompt.is_none() {
-            if let Some(base_dirty) =
-                super::ref_overlay::first_dirty_layer_vs_base(plan, weight_key)
-                    .filter(|&bl| bl > 0 && bl < max_layer)
-            {
-                if let Some(hit) = self.get_state_layer_at_most("", prompt_ids, base_dirty) {
-                    return Some(hit);
+        if weight_key.is_some() {
+            for l in (1..=max_layer).rev() {
+                if let Some(pfp) =
+                    super::disk_cache::prefix_state_fingerprint(plan, weight_key, soft_prompt, l)
+                {
+                    if let Some(hit) = self.get_state_layer_exact(&pfp, prompt_ids, l) {
+                        return Some((l, hit));
+                    }
                 }
             }
         }
@@ -739,7 +731,8 @@ pub(crate) fn prepared_operands_for_base(
     let key = PreparedCacheKey {
         patched_tensors: Vec::new(),
     };
-    if let Some(base) = cache.base.lock().unwrap().as_ref() {
+    let mut guard = cache.base.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(base) = guard.as_ref() {
         return Ok((Arc::clone(base), key));
     }
     let ops = Arc::new(
@@ -751,6 +744,6 @@ pub(crate) fn prepared_operands_for_base(
         )
         .map_err(|e| LqlError::exec("prepare base operands failed", e))?,
     );
-    *cache.base.lock().unwrap() = Some(Arc::clone(&ops));
+    *guard = Some(Arc::clone(&ops));
     Ok((ops, key))
 }

@@ -215,6 +215,7 @@ pub fn run(args: ServeStdioArgs) -> Result<(), Box<dyn std::error::Error>> {
                 parsed,
                 args.head_mask_out.as_deref(),
                 args.projector_out.as_deref(),
+                current_batch_workers,
             );
             write_json_line(&mut out, &resp)?;
         }
@@ -408,7 +409,14 @@ fn dispatch_rpc(
             };
             let op_name = resolve_op_name(&rec);
             let t0 = std::time::Instant::now();
-            match exec_probe(session, &op_name, &rec, head_mask_out, projector_out) {
+            match exec_probe(
+                session,
+                &op_name,
+                &rec,
+                head_mask_out,
+                projector_out,
+                *current_batch_workers,
+            ) {
                 Ok(data) => (
                     rpc_ok(
                         id,
@@ -512,6 +520,7 @@ fn dispatch_shorthand_probe(
     raw: Value,
     head_mask_out: Option<&Path>,
     projector_out: Option<&Path>,
+    default_workers: usize,
 ) -> Value {
     let raw_id = raw.get("id").cloned().unwrap_or(Value::Null);
     let rec: ProbeRecord = match serde_json::from_value(raw) {
@@ -526,7 +535,14 @@ fn dispatch_shorthand_probe(
     };
     let op_name = resolve_op_name(&rec);
     let t0 = std::time::Instant::now();
-    match exec_probe(session, &op_name, &rec, head_mask_out, projector_out) {
+    match exec_probe(
+        session,
+        &op_name,
+        &rec,
+        head_mask_out,
+        projector_out,
+        default_workers,
+    ) {
         Ok(data) => json!({
             "id": raw_id,
             "op": op_name,
