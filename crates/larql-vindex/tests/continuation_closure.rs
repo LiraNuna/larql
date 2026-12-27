@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 const BUILT_INS: [&str; 3] = ["RowKvState", "CanonicalKvState", "WindowKvState"];
 
 /// Where a built-in may be named, and why.
-const PERMITTED: [(&str, &str); 5] = [
+const PERMITTED: [(&str, &str); 6] = [
     (
         "larql-vindex/src/format/vindex3/opplan/exec/kv.rs",
         "RowKvState's own module: its definition, identity and RowFactory",
@@ -26,6 +26,10 @@ const PERMITTED: [(&str, &str); 5] = [
     (
         "larql-kv/src/vindex3/mod.rs",
         "CanonicalKvState's own module: its definition and identity",
+    ),
+    (
+        "larql-kv/src/vindex3/snapshot.rs",
+        "CanonicalKvState's own snapshot/prefix-continuation submodule",
     ),
     (
         "larql-kv/src/vindex3/window.rs",

@@ -603,7 +603,7 @@ fn batch_json_output_emits_typed_dla_and_infer_payloads() {
         INFER "[3] [7]" TOP 3;
         INFER "[3] [7]" GENERATE 2;
     "#;
-    let outcome = larql_lql::run_batch_json_in(&mut session, batch);
+    let outcome = larql_lql::run_batch_structured_json_in(&mut session, batch);
     assert_eq!(outcome.errors, 0);
     assert_eq!(outcome.exit_code(), larql_lql::EXIT_OK);
     let doc = outcome.to_json_value();

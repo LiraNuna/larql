@@ -8,14 +8,14 @@ use super::{
 use crate::error::InferenceError;
 use larql_router_protocol::vindex3::{Binding, Response, SCHEMA};
 use larql_vindex::format::vindex3::{
-    inspect::inspect_container,
+    inspect::{inspect_container, SystemInspection},
     opplan::{
         exec::{
             self,
             backend::PlanBackend,
             identity::{ExecutionIdentity, ModelAuthority, ProcessArithmetic},
             lowering::LoweringIdentity,
-            operands::OperandSource,
+            operands::{EditIdentity, OperandSource},
             portability::{carrier_form_of, ensure_portable},
             prepared::{select_realizations, ExecutionSlice, PreparedOperands},
             realization::RealizationRecord,
@@ -30,8 +30,17 @@ use std::path::Path;
 /// Identity includes declared payload hashes, graph and exact operation plan.
 /// It names declared bytes; ordinary container verification checks those bytes.
 pub fn artifact_identity(path: &Path, plan: &ComponentOpPlan) -> Result<String, InferenceError> {
-    let inspection = inspect_container(path, false)?;
-    let bytes = serde_json::to_vec(&(inspection.index, inspection.graph, plan))
+    artifact_identity_of(&inspect_container(path, false)?, plan)
+}
+
+/// [`artifact_identity`] of an inspection already made: the one a runtime
+/// was opened from, so the identity names what it binds and not what a path
+/// holds when asked again.
+pub fn artifact_identity_of(
+    inspection: &SystemInspection,
+    plan: &ComponentOpPlan,
+) -> Result<String, InferenceError> {
+    let bytes = serde_json::to_vec(&(&inspection.index, &inspection.graph, plan))
         .map_err(|e| InferenceError::Parse(e.to_string()))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
@@ -83,13 +92,13 @@ pub fn identity_digest(
     artifact: &str,
     records: &[RealizationRecord],
     slice: &ExecutionSlice,
-    overlaid: bool,
+    edits: Option<EditIdentity>,
 ) -> Result<String, InferenceError> {
     let identity = ExecutionIdentity::from_records(
         records,
         slice,
         Some(ModelAuthority::new(artifact)?),
-        overlaid,
+        edits,
         ProcessArithmetic::current()?,
     );
     identity.ensure_anchored()?;
@@ -114,7 +123,7 @@ pub fn binding(
             &artifact,
             ops.realizations(),
             ops.slice(),
-            ops.source_stamp().is_overlaid(),
+            ops.edits().cloned(),
         )?,
         artifact,
         backend: "cpu".into(),
@@ -234,7 +243,7 @@ impl<'a, B: PlanBackend, T: ShardTransport> DistributedSession<'a, B, T> {
                 end: b.end,
             };
             let pins = select_realizations(plan, source, backend, &slice)?;
-            let expected = identity_digest(artifact, &pins, &slice, source.stamp().is_overlaid())?;
+            let expected = identity_digest(artifact, &pins, &slice, source.edits())?;
             if b.execution_identity != expected {
                 return Err(InferenceError::Parse(format!(
                     "shard {}..{} presents execution identity {}, and this process expects {} \
@@ -258,15 +267,16 @@ impl<'a, B: PlanBackend, T: ShardTransport> DistributedSession<'a, B, T> {
         })
     }
     pub fn extend_inputs(&mut self, inputs: &[InputPosition]) -> Result<Vec<f32>, InferenceError> {
-        validate_inputs(self.plan, self.ops, self.backend, inputs)?;
+        validate_inputs(self.plan, self.ops, self.backend, self.inputs.len(), inputs)?;
         let mut rows = self
             .inputs
             .iter()
             .chain(inputs)
-            .map(|i| match i {
+            .enumerate()
+            .map(|(position, i)| match i {
                 InputPosition::Token(id) => self
                     .ops
-                    .embed_token(self.plan, self.backend, *id)
+                    .embed_token(self.plan, self.backend, *id, position)
                     .map_err(InferenceError::from),
                 InputPosition::Embedding(row) => Ok(row.clone()),
             })

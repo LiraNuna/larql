@@ -42,6 +42,24 @@ pub trait FeedForward: Attention {
     /// one `unwrap_or(Silu)`, so a checkpoint declaring `situ` or `relu2`
     /// was silently executed as SwiGLU. Two rows in the conformance
     /// estate were in exactly that state.
+    /// Whether the dense FFN's up and down projections carry additive
+    /// biases. Reads `mlp_bias` when the checkpoint declares it; `None` =
+    /// unjudged, and a bias operand shipped under `None` or `Some(false)`
+    /// fails VINDEX3 operand closure.
+    fn ffn_bias(&self) -> Option<bool> {
+        self.config().mlp_bias
+    }
+
+    /// The `hidden_act` word this family reads as another activation than
+    /// the shared table does, when the checkpoint declares it. `None` =
+    /// the word, if any, means what it says.
+    ///
+    /// Recorded in the container beside the activation that runs, so the
+    /// departure from the checkpoint's own word stays visible.
+    fn legacy_activation_word(&self) -> Option<&str> {
+        None
+    }
+
     fn activation(&self) -> Activation {
         match self.activation_declaration() {
             ActivationDeclaration::Nonlinearity(activation) => activation,

@@ -161,7 +161,7 @@ pub(super) static ASSERT_FROZEN: StatementHelp = StatementHelp {
     aliases: &[],
     group: HelpGroup::Verify,
     syntax: &[
-        "ASSERT FROZEN [LAYERS <lo>-<hi> | LAYERS (<n>, ...)] [EMBEDDINGS] [NORMS] [SHORT_CONV] [BALLAST] [ATTN LAYERS <spec>] [FFN LAYERS <spec>] [HEADS (L<l>.H<h>, ...)] [KV (L<l>.KV<k>, ...)] [TENSORS (\"<name>\", ...)] [TOL <f>];",
+        "ASSERT FROZEN {LAYERS <a>-<b> | LAYERS (<n>, ...) | EMBEDDINGS | NORMS | SHORT_CONV | BALLAST | ATTN LAYERS (<n>, ...) | FFN LAYERS (<n>, ...) | HEADS (<h>, ...) | KV (L<n>.KV<k>, ...) | TENSORS (\"<name>\", ...)} [...] [TOL <f>];",
     ],
     does: &[
         "Verifies structural freeze and relative sandwich-norm ballast invariants directly against",

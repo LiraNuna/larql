@@ -28,6 +28,7 @@
 //! continued here.
 
 use crate::error::VindexError;
+use crate::format::vindex3::opplan::exec::prepared::past_position_table;
 use larql_compute_metal::lowering::head::{ArgmaxScratch, HeadScratch, HeadShape, HeadWeights};
 use larql_compute_metal::lowering::profile::{
     gpu_span_ms, SingleEncoder, Stage, StageEncoders, StageProfiler, StageSamples,
@@ -35,6 +36,7 @@ use larql_compute_metal::lowering::profile::{
 use larql_compute_metal::lowering::stack::{HybridScratch, LayerLowering, StackScratch};
 use larql_compute_metal::lowering::{DeviceBuffer, DeviceCommandBuffer};
 
+use super::resident::NormResident;
 use super::{LoweredSession, HYBRID_SCRATCH_BASE, PROFILE_MAX_STAGE_RUNS};
 
 /// A position's command buffer, encoded but not committed: its input
@@ -77,6 +79,29 @@ impl LoweredSession<'_> {
         self.step_impl(token, None)
     }
 
+    /// Step a whole prompt whose only read result is the last position's.
+    ///
+    /// Every token runs the stack and fills the K/V caches; only the last
+    /// runs the output head, because no caller can see another position's
+    /// logits through this call. The last position's command buffer is the
+    /// one [`Self::step`] encodes, so its logits and id keep their bits. A
+    /// caller that reads every position's logits steps them itself.
+    ///
+    /// A prompt that does not fit, or holds an unknown token anywhere, is
+    /// refused before its first token runs.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Option<u32>, VindexError> {
+        self.admit(tokens)?;
+        self.first_read_position = self.position + tokens.len().saturating_sub(1);
+        let stepped = tokens.iter().try_fold(None, |_, &token| self.step(token));
+        // Later steps, and steps replayed after `reset` or `truncate`, are
+        // read again. A failed step may leave a headless look-ahead.
+        self.first_read_position = 0;
+        if stepped.is_err() {
+            self.quiesce();
+        }
+        stepped
+    }
+
     /// Declare that every following `step` continues from the device
     /// argmax (greedy decode). Look-ahead steps then gather their
     /// embedding on the device and are committed before their
@@ -89,7 +114,9 @@ impl LoweredSession<'_> {
     /// before reading session state (`last_logits`) that an in-flight
     /// step would still be writing. Returns the in-flight step's argmax
     /// id, if it ran to a head — the id belonging to the logits
-    /// `last_logits` will now read.
+    /// `last_logits` will now read. A look-ahead whose routing was refused
+    /// yields `None` and does not advance the position; the next call that
+    /// can return an error says why.
     pub fn quiesce(&mut self) -> Option<u32> {
         let p = self.prepared.take()?;
         let mut id = None;
@@ -100,9 +127,15 @@ impl LoweredSession<'_> {
             );
             if let (Some(am), true) = (&self.argmax, p.has_logits) {
                 id = read_u32(&am[2 + p.position % 2]).ok();
-                self.last_device_id = id;
             }
-            self.position += 1;
+            // A step that ran a substituted expert, or ran after one that
+            // did, is not a result: its position is not taken.
+            if self.sound_routes().is_ok() {
+                self.last_device_id = id;
+                self.position += 1;
+            } else {
+                id = None;
+            }
         }
         self.discard(p);
         id
@@ -123,11 +156,37 @@ impl LoweredSession<'_> {
         self.position = 0;
         self.last_device_id = None;
         self.decode_chain = false;
+        self.refused_routes = 0;
+    }
+
+    /// Refuse output computed with a substituted expert.
+    ///
+    /// The gather kernel clamps an out-of-range expert id to expert 0 and
+    /// counts it. The count is the only trace: the command buffer completes
+    /// and the logits look like any others. Call it once the buffers being
+    /// judged have completed. A look-ahead still running may be counted one
+    /// step early, which refuses sooner and never later.
+    pub(super) fn sound_routes(&mut self) -> Result<(), VindexError> {
+        let new = self.gpu.route_guard.take_new_refusals();
+        self.refused_routes = self.refused_routes.saturating_add(new);
+        if self.refused_routes == 0 {
+            return Ok(());
+        }
+        Err(VindexError::Parse(format!(
+            "the GPU router named {} expert(s) past the end of the expert table and expert 0 ran \
+             in their place, so output from position {} on is refused; `truncate` or `reset` the \
+             session before stepping it again",
+            self.refused_routes, self.position
+        )))
     }
 
     /// The logits of the most recent completed step, read from the
-    /// device. Valid until the next step commits; `None` without a head.
+    /// device. Valid until the next step commits; `None` without a head, or
+    /// while a refused routing stands (see [`Self::sound_routes`]).
     pub fn last_logits(&self) -> Option<Vec<f32>> {
+        if self.refused_routes > 0 {
+            return None;
+        }
         self.head.as_ref()?;
         self.gpu
             .lowering_readback(&self.scratch[HEAD_LOGITS_SLOT], self.vocab)
@@ -143,10 +202,12 @@ impl LoweredSession<'_> {
         Ok((logits, embedding, layers_out))
     }
 
-    /// The embedding row for `token`, scaled and (if the plan judges it)
-    /// weightlessly normalised — the one host computation a token needs.
-    pub(super) fn embed(&self, token: u32) -> Result<Vec<f32>, VindexError> {
-        let row = &self.embed_table[token as usize * self.hidden..][..self.hidden];
+    /// The embedding row for `token` at `position`: scaled, (if the plan
+    /// judges it) weightlessly normalised, then joined by the position's row
+    /// of the learned table, when the plan adds one — the one host
+    /// computation a token needs.
+    pub(super) fn embed(&self, token: u32, position: usize) -> Result<Vec<f32>, VindexError> {
+        let row = self.embed_row(token)?;
         let embedding = self
             .plan
             .embedding
@@ -169,7 +230,57 @@ impl LoweredSession<'_> {
             let inv = 1.0 / (ms + norm.eps).sqrt();
             h0.iter_mut().for_each(|v| *v = (*v as f64 * inv) as f32);
         }
+        if let Some(table) = &self.position_table {
+            let row = table
+                .row(position)
+                .ok_or_else(|| past_position_table(position, table.rows()))?;
+            h0.iter_mut().zip(row).for_each(|(v, p)| *v += p);
+        }
         Ok(h0)
+    }
+
+    /// Refuse steps this session cannot run, before anything it owns moves.
+    ///
+    /// The K/V buffers hold `max_positions` rows and the kernels index them
+    /// by position with no bound of their own, so the position has to be
+    /// checked here. A token id indexes the embedding table the same way, and
+    /// a position the learned position table.
+    fn admit(&self, tokens: &[u32]) -> Result<(), VindexError> {
+        if tokens.len() > self.max_positions.saturating_sub(self.position) {
+            return Err(VindexError::Parse(format!(
+                "step at position {} exceeds the session's {} positions",
+                self.position.max(self.max_positions),
+                self.max_positions
+            )));
+        }
+        self.admit_encodable(tokens.len())?;
+        tokens
+            .iter()
+            .try_for_each(|&token| self.embed_row(token).map(drop))
+    }
+
+    /// Refuse a run of `len` positions from the current one that the plan's
+    /// learned position table has no rows for. Wrapping or clamping would run
+    /// a different model.
+    pub(super) fn admit_encodable(&self, len: usize) -> Result<(), VindexError> {
+        let Some(table) = &self.position_table else {
+            return Ok(());
+        };
+        let rows = table.rows();
+        if len > rows.saturating_sub(self.position) {
+            return Err(past_position_table(self.position.max(rows), rows));
+        }
+        Ok(())
+    }
+
+    /// `token`'s stored embedding row.
+    fn embed_row(&self, token: u32) -> Result<&[f32], VindexError> {
+        self.embed_table.row(token as usize).ok_or_else(|| {
+            VindexError::Parse(format!(
+                "token {token} is outside the embedding table's {} rows",
+                self.embed_table.rows()
+            ))
+        })
     }
 
     fn step_impl(
@@ -177,6 +288,10 @@ impl LoweredSession<'_> {
         token: u32,
         capture: Option<(&mut Vec<f32>, &mut Vec<Vec<f32>>)>,
     ) -> Result<Option<u32>, VindexError> {
+        self.admit(&[token])?;
+        if self.refused_routes > 0 {
+            return self.sound_routes().map(|()| None);
+        }
         let t = self.position;
         // A prepared buffer is for exactly one position; a gather-mode
         // buffer is only valid if the caller's token IS the id the device
@@ -191,7 +306,13 @@ impl LoweredSession<'_> {
                 p
             }
             Some(stale) => {
+                let ran = stale.committed;
                 self.discard(stale);
+                if ran {
+                    // Its output is dropped, so what its router did is not
+                    // this step's to answer for.
+                    self.gpu.route_guard.take_new_refusals();
+                }
                 self.prepare(t, capture.is_some(), false)?
             }
             None => self.prepare(t, capture.is_some(), false)?,
@@ -200,7 +321,7 @@ impl LoweredSession<'_> {
         if !prepared.gather {
             // The one input the encode could not know: the embedding row,
             // written into the bound buffer before commit.
-            h0 = self.embed(token)?;
+            h0 = self.embed(token, t)?;
             write_f32(&prepared.h_in, &h0)?;
         }
         self.last_encode_ms = prepared.encode_ms;
@@ -210,15 +331,15 @@ impl LoweredSession<'_> {
         }
 
         // Overlap: encode the next position while this one executes. Only
-        // within the session's KV capacity, and never for a capturing
+        // within the positions this session can run, and never for a capturing
         // step (its caller may be dumping a fixed prompt). When this step
         // carries a device argmax, the next step gathers its embedding
         // from it on the device and is COMMITTED now, before this step
         // completes — the queue pipelines and the host leaves the token
         // loop entirely (1c).
-        if capture.is_none() && t + 1 < self.max_positions {
+        if capture.is_none() && t + 1 < self.max_positions() {
             let gather_next = self.decode_chain
-                && self.device_embed.is_some()
+                && self.embed_table.device().is_some()
                 && self.argmax.is_some()
                 && self.ledger.is_none()
                 && gather_enabled();
@@ -241,6 +362,7 @@ impl LoweredSession<'_> {
             "crates/larql-cli/src/commands/primary/vindex3_cmd/lowered/step.rs:step",
         )
         .map_err(|detail| VindexError::Parse(format!("metal-lowered step refused: {detail}")))?;
+        self.sound_routes()?;
         self.last_gpu_ms = gpu_span_ms(&prepared.cmd);
         if let (Some(samples), Some(ledger)) = (&prepared.samples, self.ledger.as_mut()) {
             if let Some(token) = samples.resolve() {
@@ -388,7 +510,7 @@ impl LoweredSession<'_> {
             (None, None) => unreachable!("one of profiler / single encoder exists"),
         };
         if gather {
-            let (table, am) = match (&self.device_embed, &self.argmax) {
+            let (table, am) = match (self.embed_table.device(), &self.argmax) {
                 (Some(tb), Some(am)) => (tb, am),
                 _ => {
                     return Err(VindexError::Parse(
@@ -408,26 +530,32 @@ impl LoweredSession<'_> {
             let enc = encs.stage(Stage::AttnNorm);
             self.gpu
                 .encode_embed_gather(enc, table, idx, &h_in, self.hidden, scale);
+            // The host arm's order: the position row joins the scaled row.
+            if let Some(positions) = &self.position_table {
+                let table = positions.device().ok_or_else(|| {
+                    VindexError::Parse("gather prepare without a device position table".into())
+                })?;
+                self.gpu
+                    .encode_table_row_add(enc, &h_in, table, t, self.hidden);
+            }
         }
         let h_final = self
             .gpu
             .encode_stack(encs, &h_in, &layers, &scratch, &checkpoints);
 
-        let has_logits = match (&self.final_norm, &self.head) {
-            (Some((nw, eps, off)), Some(head)) => {
+        let has_logits = match &self.head {
+            Some(head) if t >= self.first_read_position => {
                 let hs = HeadScratch {
                     normed: &s[15],
                     raw_logits: &s[17],
                 };
                 let hw = HeadWeights {
                     projection: head.as_lowered(),
-                    norm_weight: nw,
+                    norm: self.final_norm.as_ref().map(NormResident::as_lowered),
                 };
                 let shape = HeadShape {
                     hidden: self.hidden,
                     vocab: self.vocab,
-                    norm_eps: *eps,
-                    norm_weight_offset: *off,
                     multiplier: self.head_multiplier,
                     softcap: self.head_softcap,
                 };

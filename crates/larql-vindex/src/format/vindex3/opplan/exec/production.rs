@@ -21,12 +21,12 @@ use larql_models::config::{mrope_axis_table, Activation, PositionPolicy, RotaryF
 use ndarray::Array2;
 
 use larql_compute::cpu::ops::geglu::{geglu_silu_alloc, silu};
-use larql_compute::ffn::gelu_tanh;
+use larql_compute::ffn::{gelu_exact, gelu_tanh};
 use larql_compute::residual::{rms_norm_heads_no_weight_eps, rms_norm_qk_eps};
 
 use super::backend::{AttentionCall, Nvfp4Activation, QkNormCall};
 use super::cpu::physical::KQuantExecution;
-use super::kernels::{mrope_rotate_scaled, rope_rotate, rope_rotate_scaled};
+use super::kernels::{mrope_rotate_scaled, rope_rotate, rope_rotate_adjacent, rope_rotate_scaled};
 use super::timing::{timed, OpClass};
 use larql_compute::attention::rope::{
     rope_freq_plan, rope_freq_plan_proportional, RopeFreqScaling,
@@ -40,6 +40,7 @@ const NO_POSITION_DIVISOR: f64 = 1.0;
 use crate::error::VindexError;
 use rayon::prelude::*;
 
+mod edged;
 mod helpers;
 mod plan_backend;
 mod select;
@@ -121,12 +122,13 @@ impl ProductionBackend {
 }
 
 /// The FFN's elementwise middle, shared by the one-position and
-/// many-position arms so the two cannot drift into different arithmetic.
+/// many-position arms and the device backend, so none can drift into
+/// different arithmetic.
 ///
 /// The activation ONLY. The three projections around it are timed by the
 /// executor, and a timer that spanned them would make this class the
 /// whole FFN.
-fn ffn_activation(
+pub(super) fn ffn_activation(
     gate: Option<&[f32]>,
     up: &[f32],
     activation: Activation,
@@ -166,7 +168,8 @@ fn ffn_activation(
         None => match activation {
             Activation::Silu => Ok(up.iter().map(|u| silu(*u)).collect()),
             Activation::GeluTanh => Ok(up.iter().map(|u| gelu_tanh(*u)).collect()),
-            other => Err(unsupported_activation("ungated", other)),
+            Activation::Gelu => Ok(up.iter().map(|u| gelu_exact(*u)).collect()),
+            Activation::Relu => Ok(up.iter().map(|u| u.max(0.0)).collect()),
         },
     }
 }
@@ -176,7 +179,7 @@ fn ffn_activation(
 /// Naming what is missing, rather than silently reusing the reference's
 /// scalar loop: two backends that share arithmetic agree by construction,
 /// and that agreement is exactly what this rung must not manufacture.
-pub(super) fn unsupported_activation(shape: &str, activation: Activation) -> VindexError {
+fn unsupported_activation(shape: &str, activation: Activation) -> VindexError {
     VindexError::Parse(format!(
         "no production {shape}-FFN kernel for activation {activation:?} — refusing rather \
          than borrowing the reference backend's arithmetic"
@@ -401,7 +404,21 @@ pub(super) fn condition_qk_in_place_keeping(
                  executable: no backend implements it"
             )))
         }
-        PositionPolicy::None => {}
+        // The served planner's frequencies over the rotated width, applied
+        // to adjacent pairs.
+        PositionPolicy::InterleavedRope { theta, rotary_dim } => {
+            let plan = rope_freq_plan(
+                rotary_dim,
+                FULL_ROTARY,
+                theta,
+                NO_POSITION_DIVISOR,
+                RopeFreqScaling::None,
+            );
+            rope_rotate_adjacent(q, head_dim, position, &plan.inv_freq)?;
+            rope_rotate_adjacent(k, head_dim, position, &plan.inv_freq)?;
+        }
+        // ALiBi acts on the scores (`aggregate_head`), not on Q and K.
+        PositionPolicy::Alibi | PositionPolicy::None => {}
         // Partial rotary through the served planners: the proportional
         // (head-width) plan is head-sized with zero pairs above the
         // fraction, applied over the whole head; the plain (rotary-width)
@@ -505,8 +522,10 @@ pub(super) fn add_projection_biases(
     v: &mut [f32],
 ) {
     if let Some(bias) = &call.bias {
-        add_bias_in_place(q, bias.q);
-        add_bias_in_place(k, bias.k);
-        add_bias_in_place(v, bias.v);
+        for (x, b) in [(q, bias.q), (k, bias.k), (v, bias.v)] {
+            if let Some(b) = b {
+                add_bias_in_place(x, b);
+            }
+        }
     }
 }

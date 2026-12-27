@@ -19,6 +19,8 @@
 //!
 //! [§4.7.8]: ../../../../docs/k3-funnel.md
 
+use crate::detect::MAX_NUM_HIDDEN_LAYERS;
+
 /// A layer attending only to the last `sliding_window` positions.
 pub const LAYER_TYPE_SLIDING_ATTENTION: &str = "sliding_attention";
 
@@ -83,6 +85,47 @@ pub fn is_full_at_period(layer: usize, period: usize) -> bool {
     period > 0 && (layer + 1).is_multiple_of(period)
 }
 
+/// GPT-Neo's word for a full-prefix layer (`attention_types` /
+/// `attention_layers`).
+pub const GPT_NEO_GLOBAL: &str = "global";
+/// GPT-Neo's word for a trailing-window layer.
+pub const GPT_NEO_LOCAL: &str = "local";
+
+/// Expand GPT-Neo's run-length `attention_types` as
+/// `GPTNeoConfig.expand_attention_types_params` does: every `[pattern,
+/// repeat]` pair contributes `pattern` `repeat` times
+/// (`[[["global", "local"], 4]]` → eight alternating layers). `None` when
+/// the value is not that shape — a malformed declaration is not an empty
+/// one.
+///
+/// The repeat count is data, so expansion stops just past the most layers a
+/// config may declare. The list then disagrees with any accepted layer count,
+/// which validation reports.
+pub fn expand_attention_types(value: &serde_json::Value) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    for pair in value.as_array()? {
+        let [pattern, repeat] = pair.as_array()?.as_slice() else {
+            return None;
+        };
+        let pattern: Vec<&str> = pattern
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<_>>()?;
+        let repeat = repeat.as_u64()?;
+        if pattern.is_empty() {
+            continue;
+        }
+        for _ in 0..repeat {
+            if words.len() > MAX_NUM_HIDDEN_LAYERS {
+                return Some(words);
+            }
+            words.extend(pattern.iter().map(|w| w.to_string()));
+        }
+    }
+    Some(words)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +150,18 @@ mod tests {
         assert_eq!(is_sliding_from_layer_types(Some(&lt), 1), Some(false));
         assert_eq!(is_sliding_from_layer_types(Some(&lt), 22), Some(true));
         assert_eq!(is_sliding_from_layer_types(Some(&lt), 23), Some(false));
+    }
+
+    /// A repeat count is data: the largest one must not decide how much memory
+    /// is allocated, nor an empty pattern how long the loop runs.
+    #[test]
+    fn an_absurd_attention_types_repeat_stops_past_the_layer_limit() {
+        let expand = |pattern: serde_json::Value| {
+            expand_attention_types(&serde_json::json!([[pattern, u64::MAX]])).unwrap()
+        };
+        let words = expand(serde_json::json!(["global", "local"]));
+        assert!(words.len() > MAX_NUM_HIDDEN_LAYERS && words.len() <= MAX_NUM_HIDDEN_LAYERS + 2);
+        assert!(expand(serde_json::json!([])).is_empty());
     }
 
     /// Half the layers must slide — a rule that answered `false` everywhere

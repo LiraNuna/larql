@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::helpers::{dir_size, format_bytes, format_number, is_content_token};
+use super::helpers::{dir_size, format_bytes, format_number, is_content_token, layers_in};
 use super::Session;
 use crate::ast::*;
 use crate::error::LqlError;
@@ -71,16 +71,16 @@ impl Session {
         mode: DescribeMode,
     ) -> Result<Vec<String>, LqlError> {
         let ctx = self.browse()?;
+        let (first, last) = ctx.bands.knowledge;
 
         let all_layers = ctx.source.loaded_layers();
-        let (default_lo, default_hi) = ctx.bands.knowledge;
         let scan_layers: Vec<usize> = if let Some(l) = layer_filter {
             vec![l as usize]
         } else {
             let banded: Vec<usize> = all_layers
                 .iter()
                 .copied()
-                .filter(|l| *l >= default_lo && *l <= default_hi)
+                .filter(|layer| (first..=last).contains(layer))
                 .collect();
             if banded.is_empty() {
                 all_layers.clone()
@@ -173,7 +173,7 @@ impl Session {
         } else if let (Some(&first), Some(&last)) = (scan_layers.first(), scan_layers.last()) {
             format!("L{}-{}", first, last)
         } else {
-            format!("L{}-{}", default_lo, default_hi)
+            format!("L{first}-{last}")
         };
 
         // ── Probe-confirmed section ──
@@ -247,21 +247,11 @@ impl Session {
 
     pub(crate) fn exec_show_layers(&self, range: Option<&Range>) -> Result<Vec<String>, LqlError> {
         if matches!(self.backend, super::Backend::Vindex3 { .. }) {
-            // Ranges are cheap to add later; the V3 fixture stacks are
-            // small and the whole table is the point.
-            let _ = range;
-            return self.exec_v3_show_layers();
+            return self.exec_v3_show_layers(range);
         }
         let (_path, _config, patched) = self.require_vindex()?;
 
-        let all_layers = patched.loaded_layers();
-        let show_layers: Vec<usize> = if let Some(r) = range {
-            (r.start as usize..=r.end as usize)
-                .filter(|l| all_layers.contains(l))
-                .collect()
-        } else {
-            all_layers
-        };
+        let show_layers = layers_in(patched.loaded_layers(), range);
 
         let mut out = Vec::new();
         out.push(format!(
@@ -271,25 +261,21 @@ impl Session {
         out.push("-".repeat(48));
 
         for layer in &show_layers {
-            let gate_count = patched
-                .gate_vectors_at(*layer)
-                .map(|m| m.shape()[0])
-                .unwrap_or(0);
-            let (meta_count, top_tok) = if let Some(metas) = patched.down_meta_at(*layer) {
-                let count = metas.iter().filter(|m| m.is_some()).count();
-                let mut freq: HashMap<&str, usize> = HashMap::new();
-                for m in metas.iter().flatten() {
-                    *freq.entry(&m.top_token).or_default() += 1;
-                }
-                let top = freq
-                    .into_iter()
-                    .max_by_key(|(_, c)| *c)
-                    .map(|(t, _)| t.to_string())
-                    .unwrap_or_default();
-                (count, top)
-            } else {
-                (0, String::new())
-            };
+            // Slot by slot: a vindex read from disk holds its records in
+            // the mmap, not on the heap.
+            let gate_count = patched.num_features(*layer);
+            let mut meta_count = 0;
+            let mut freq: HashMap<String, usize> = HashMap::new();
+            for meta in (0..gate_count).filter_map(|f| patched.feature_meta(*layer, f)) {
+                meta_count += 1;
+                *freq.entry(meta.top_token).or_default() += 1;
+            }
+            // Ties go to the first token in order, so the row is repeatable.
+            let top_tok = freq
+                .into_iter()
+                .max_by(|(ta, a), (tb, b)| a.cmp(b).then_with(|| tb.cmp(ta)))
+                .map(|(token, _)| token)
+                .unwrap_or_default();
 
             out.push(format!(
                 "L{:<7} {:>10} {:>10} {:>15}",
@@ -458,6 +444,7 @@ impl Session {
             .map(|(tok, (count, max_score))| (tok, count, max_score))
             .collect();
         entities.sort_by_key(|(_, count, _)| std::cmp::Reverse(*count));
+        let total = entities.len();
         entities.truncate(limit);
 
         let mut out = Vec::new();
@@ -467,8 +454,8 @@ impl Session {
             format!(" across {} layers", scan_layers.len())
         };
         out.push(format!(
-            "Distinct entities{layer_note} ({} total, showing top {limit}):",
-            entities.len().max(limit)
+            "Distinct entities{layer_note} ({total} total, showing {}):",
+            entities.len()
         ));
         out.push(format!(
             "{:<24} {:>10} {:>10}",

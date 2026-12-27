@@ -16,6 +16,9 @@ fn is_word(token: &Token, word: &str) -> bool {
 impl Parser {
     pub(crate) fn parse_export(&mut self) -> Result<Statement, ParseError> {
         self.expect_ident_eq("EXPORT")?;
+        if is_word(&self.peek(), "CAPTURE") {
+            return self.parse_export_capture();
+        }
         if is_word(&self.peek(), "WEIGHT") {
             self.advance();
             self.parse_export_weight_body()

@@ -28,7 +28,13 @@ impl NormPlacement {
             // pre-sublayer norm. It has that now, on both the batch and
             // the decode path, and the epsilon its QK norm runs at moved
             // off the pre-norm site onto the layer's own declared field.
-            Self::PreOnly | Self::PrePost | Self::PreMixer | Self::PostOnly => None,
+            Self::PreOnly
+            | Self::PrePost
+            | Self::PreMixer
+            | Self::PostOnly
+            | Self::PostResidual
+            | Self::PreParallel
+            | Self::PreParallelShared => None,
         }
     }
 }
@@ -104,6 +110,101 @@ pub(super) const ROLE_TABLE: &[(&str, OperandRole)] = &[
     ("feed_forward.w1.weight", OperandRole::FfnGate),
     ("feed_forward.w3.weight", OperandRole::FfnUp),
     ("feed_forward.w2.weight", OperandRole::FfnDown),
+    // Norm and FFN biases in the canonical spellings. Classifying them is
+    // not admitting them: closure requires the surface's declaration.
+    ("input_layernorm.bias", OperandRole::PreAttentionNormBias),
+    (
+        "post_attention_layernorm.bias",
+        OperandRole::PostAttentionNormBias,
+    ),
+    (
+        "pre_feedforward_layernorm.bias",
+        OperandRole::PreFfnNormBias,
+    ),
+    (
+        "post_feedforward_layernorm.bias",
+        OperandRole::PostFfnNormBias,
+    ),
+    ("mlp.up_proj.bias", OperandRole::FfnUpBias),
+    ("mlp.down_proj.bias", OperandRole::FfnDownBias),
+    // GPT-2's lineage (`GPT2Block`, and GPT-Neo's `GPTNeoBlock`, which
+    // spells its norms and MLP identically): `ln_1` normalises before
+    // attention, `ln_2` before the MLP — the two-norm pre-only estate, so
+    // `ln_2` binds the historical `PostAttentionNorm` role exactly as
+    // LFM2's `ffn_norm` does. The MLP is non-gated: `c_fc` is the up
+    // projection, `c_proj` the down. GPT-2's fused `c_attn` never reaches
+    // this table — the inventory splits it into `self_attn.{q,k,v}_proj`
+    // (see `larql_models::inventory::derive`) — while its output
+    // projection keeps its own name.
+    ("ln_1.weight", OperandRole::PreAttentionNorm),
+    ("ln_1.bias", OperandRole::PreAttentionNormBias),
+    ("ln_2.weight", OperandRole::PostAttentionNorm),
+    ("ln_2.bias", OperandRole::PostAttentionNormBias),
+    ("mlp.c_fc.weight", OperandRole::FfnUp),
+    ("mlp.c_fc.bias", OperandRole::FfnUpBias),
+    ("mlp.c_proj.weight", OperandRole::FfnDown),
+    ("mlp.c_proj.bias", OperandRole::FfnDownBias),
+    ("attn.c_proj.weight", OperandRole::AttnO),
+    ("attn.c_proj.bias", OperandRole::AttnOBias),
+    // GPT-NeoX (`GPTNeoXLayer`): the fused `query_key_value` is split into
+    // `self_attn.{q,k,v}_proj` by the inventory, like GPT-2's `c_attn`;
+    // its output projection and MLP keep their own names. The two norms
+    // are spelled canonically above.
+    ("attention.dense.weight", OperandRole::AttnO),
+    ("attention.dense.bias", OperandRole::AttnOBias),
+    // BLOOM (`BloomBlock`), whose MLP and norms are spelled as GPT-NeoX's.
+    ("self_attention.dense.weight", OperandRole::AttnO),
+    ("self_attention.dense.bias", OperandRole::AttnOBias),
+    ("mlp.dense_h_to_4h.weight", OperandRole::FfnUp),
+    ("mlp.dense_h_to_4h.bias", OperandRole::FfnUpBias),
+    ("mlp.dense_4h_to_h.weight", OperandRole::FfnDown),
+    ("mlp.dense_4h_to_h.bias", OperandRole::FfnDownBias),
+    // OPT (`OPTDecoderLayer`): Q/K/V are spelled canonically above, the
+    // output projection `out_proj`, and the MLP sits directly under the
+    // layer. The layer's own `final_layer_norm` is its second norm; the
+    // stack's norm of the same name is outside any layer and never reaches
+    // this table.
+    ("self_attn.out_proj.weight", OperandRole::AttnO),
+    ("self_attn.out_proj.bias", OperandRole::AttnOBias),
+    ("self_attn_layer_norm.weight", OperandRole::PreAttentionNorm),
+    (
+        "self_attn_layer_norm.bias",
+        OperandRole::PreAttentionNormBias,
+    ),
+    ("final_layer_norm.weight", OperandRole::PostAttentionNorm),
+    ("final_layer_norm.bias", OperandRole::PostAttentionNormBias),
+    ("fc1.weight", OperandRole::FfnUp),
+    ("fc1.bias", OperandRole::FfnUpBias),
+    ("fc2.weight", OperandRole::FfnDown),
+    ("fc2.bias", OperandRole::FfnDownBias),
+    // GPT-J (`GPTJBlock`): GPT-2's `ln_1` above, and no `ln_2`. Every
+    // attention projection is unbiased, so a bias here is refused for the
+    // op it implies.
+    ("attn.q_proj.weight", OperandRole::AttnQ),
+    ("attn.k_proj.weight", OperandRole::AttnK),
+    ("attn.v_proj.weight", OperandRole::AttnV),
+    ("attn.out_proj.weight", OperandRole::AttnO),
+    ("attn.q_proj.bias", OperandRole::AttnQBias),
+    ("attn.k_proj.bias", OperandRole::AttnKBias),
+    ("attn.v_proj.bias", OperandRole::AttnVBias),
+    ("attn.out_proj.bias", OperandRole::AttnOBias),
+    ("mlp.fc_in.weight", OperandRole::FfnUp),
+    ("mlp.fc_in.bias", OperandRole::FfnUpBias),
+    ("mlp.fc_out.weight", OperandRole::FfnDown),
+    ("mlp.fc_out.bias", OperandRole::FfnDownBias),
+    // GPT-Neo's attention (`GPTNeoSelfAttention`, under `attn.attention`):
+    // separate unbiased Q/K/V and a biased output projection. The Q/K/V
+    // bias spellings are classified so a checkpoint shipping one is
+    // refused for the op it implies (GPT-Neo declares `output_bias`),
+    // not as an unknown tensor.
+    ("attn.attention.q_proj.bias", OperandRole::AttnQBias),
+    ("attn.attention.k_proj.bias", OperandRole::AttnKBias),
+    ("attn.attention.v_proj.bias", OperandRole::AttnVBias),
+    ("attn.attention.q_proj.weight", OperandRole::AttnQ),
+    ("attn.attention.k_proj.weight", OperandRole::AttnK),
+    ("attn.attention.v_proj.weight", OperandRole::AttnV),
+    ("attn.attention.out_proj.weight", OperandRole::AttnO),
+    ("attn.attention.out_proj.bias", OperandRole::AttnOBias),
     ("mlp.router.weight", OperandRole::MoeRouterWeight),
     // The Qwen MoE lineage's router (`Qwen2MoeSparseMoeBlock.gate`,
     // `[num_experts, hidden]`). Distinct from the dense `mlp.gate_proj`.

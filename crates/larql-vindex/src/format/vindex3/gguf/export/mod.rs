@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use larql_models::config::PositionPolicy;
 
-use super::emit::{emit_gguf, metadata_to_gguf, verify_emitted, EmitReport, VerifyReport};
+use super::emit::{emit_verified, metadata_to_gguf, EmitReport, VerifyReport};
 use super::metadata::qwen35_metadata;
 use super::plan::{Qwen35Lowering, RepresentationKind};
 use super::preflight::{qwen35_preflight, TransformFacts};
@@ -84,10 +84,21 @@ fn roles_from_plan(plan: &ComponentOpPlan) -> Result<RoleMap, VindexError> {
         put(&n.weight, "final norm", None);
     }
     if let Some(o) = &plan.output {
+        if o.bias.is_some() {
+            return Err(err(
+                "export: the output head carries a bias, which qwen35 does not express".to_string(),
+            ));
+        }
         put(&o.projection, "output head", None);
     }
     for layer in &plan.layers {
         let l = Some(layer.layer);
+        if let Some(departure) = layer.block_departure() {
+            return Err(err(format!(
+                "export: layer {} {departure}, which qwen35 does not express",
+                layer.layer
+            )));
+        }
         // A post-norm stack carries no `input_layernorm`. The target
         // spells exactly two trunk norms per layer and a post-norm stack
         // fills both with its wrap norms below, so there is nothing to
@@ -391,15 +402,8 @@ pub fn export_qwen35(root: &Path, out: &Path) -> Result<QwenExport, VindexError>
         Ok(Box::new(f.take(*len)))
     };
 
-    let emit = emit_gguf(&metadata, &plans, &mut open, out)?;
     let required_names: Vec<&str> = required.iter().map(|(n, _)| *n).collect();
-    let verify = verify_emitted(out, &metadata, &plans, &required_names).map_err(|wrong| {
-        err(format!(
-            "export: the emitted file does not match its plan — {} mismatches, first: {}",
-            wrong.len(),
-            wrong.first().cloned().unwrap_or_default()
-        ))
-    })?;
+    let (emit, verify) = emit_verified(&metadata, &plans, &mut open, &required_names, out)?;
     let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
 
     Ok(QwenExport {

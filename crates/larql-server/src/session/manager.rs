@@ -63,6 +63,31 @@ fn evict_expired_from(
     before - sessions.len()
 }
 
+/// Most sessions held at once. The client chooses the ids, so without a bound
+/// a caller that never repeats one would fill the map until the TTL passes.
+const MAX_SESSIONS: usize = 4_096;
+
+/// Drop the longest idle session while `capacity` are held. One without edits
+/// goes first: it loses nothing but its identity.
+fn make_room_in(sessions: &mut HashMap<String, SessionState>, capacity: usize, now: Instant) {
+    while sessions.len() >= capacity {
+        let longest_idle = sessions
+            .iter()
+            .max_by_key(|(_, s)| (s.num_patches() == 0, s.lease().idle_at(now)))
+            .map(|(id, _)| id.clone());
+        let Some(id) = longest_idle else { return };
+        if let Some(session) = sessions.remove(&id) {
+            session.lease().kill();
+            if session.num_patches() > 0 {
+                tracing::warn!(
+                    "session '{id}' and its {} patches were dropped: {capacity} sessions are held",
+                    session.num_patches()
+                );
+            }
+        }
+    }
+}
+
 /// Get-or-create inside an already-held write guard, refreshing the idle
 /// clock either way. Split out so the async and blocking entry points
 /// share one creation policy — including the opportunistic eviction
@@ -76,6 +101,9 @@ fn bind_in<'a>(
     at: Instant,
 ) -> &'a mut SessionState {
     evict_expired_from(sessions, ttl, at);
+    if !sessions.contains_key(id) {
+        make_room_in(sessions, MAX_SESSIONS, at);
+    }
     let session = sessions
         .entry(id.to_string())
         .or_insert_with(|| SessionState::bound(SessionLease::new(id, model_id, clock, at)));
@@ -225,7 +253,11 @@ impl SessionManager {
         {
             let mut sessions = self.sessions.write().await;
             let now = Instant::now();
+            // An expired session reads as the model, so a patch must not
+            // bring back the edits it held.
+            evict_expired_from(&mut sessions, self.ttl, now);
             if let Some(session) = sessions.get_mut(session_id) {
+                session.admit_edit_for(&model.id)?;
                 session.touch(now);
                 if let Some(overlay) = session.overlay_existing_mut() {
                     let op_count = patch.operations.len();
@@ -244,8 +276,13 @@ impl SessionManager {
         let now = Instant::now();
         let op_count = patch.operations.len();
 
-        // Another task may have given the session its overlay while the base
-        // was being read. A refusal there changes nothing, as on the fast path.
+        // Another task may have bound the session, or given it its overlay,
+        // while the base was being read. A refusal there changes nothing, as
+        // on the fast path.
+        evict_expired_from(&mut sessions, self.ttl, now);
+        if let Some(session) = sessions.get(session_id) {
+            session.admit_edit_for(&model.id)?;
+        }
         if let Some(overlay) = sessions
             .get_mut(session_id)
             .and_then(SessionState::overlay_existing_mut)
@@ -275,10 +312,20 @@ impl SessionManager {
         Ok((op_count, active))
     }
 
-    /// List patches for a session.
-    pub async fn list_patches(&self, session_id: &str) -> Vec<serde_json::Value> {
+    /// The patches a session holds on `model_id`, or on whichever model it is
+    /// bound to when none is named. None once it has expired.
+    pub async fn list_patches(
+        &self,
+        session_id: &str,
+        model_id: Option<&str>,
+    ) -> Vec<serde_json::Value> {
         let sessions = self.sessions.read().await;
-        match sessions.get(session_id) {
+        let now = Instant::now();
+        let held = sessions.get(session_id).filter(|session| {
+            session.lease().idle_at(now) <= self.ttl
+                && model_id.is_none_or(|id| id == session.lease().model_id())
+        });
+        match held {
             Some(session) => session
                 .patches()
                 .iter()
@@ -294,11 +341,19 @@ impl SessionManager {
         }
     }
 
-    /// Remove a patch from a session.
-    pub async fn remove_patch(&self, session_id: &str, name: &str) -> Result<usize, String> {
+    /// Remove a patch a session holds on `model_id`, or on whichever model it
+    /// is bound to when none is named.
+    pub async fn remove_patch(
+        &self,
+        session_id: &str,
+        model_id: Option<&str>,
+        name: &str,
+    ) -> Result<usize, String> {
         let mut sessions = self.sessions.write().await;
+        evict_expired_from(&mut sessions, self.ttl, Instant::now());
         let session = sessions
             .get_mut(session_id)
+            .filter(|session| model_id.is_none_or(|id| id == session.lease().model_id()))
             .ok_or_else(|| format!("session '{}' not found", session_id))?;
 
         let idx = session
@@ -313,6 +368,22 @@ impl SessionManager {
             .expect("a session with a matching patch has an overlay");
         overlay.remove_patch(idx);
         Ok(overlay.num_patches())
+    }
+
+    /// Refuse an edit for `model_id` when the live session `id` is bound to
+    /// another model, before the caller does the work the edit needs.
+    pub fn admit_edit_blocking(
+        &self,
+        id: &str,
+        model_id: &str,
+    ) -> Result<(), larql_vindex::VindexError> {
+        let sessions = self.sessions.blocking_read();
+        match sessions.get(id) {
+            Some(session) if session.lease().idle_at(Instant::now()) <= self.ttl => {
+                session.admit_edit_for(model_id)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Blocking write access to sessions map (for use in spawn_blocking).
@@ -460,4 +531,27 @@ fn patch_name(patch: &VindexPatch) -> String {
         .description
         .clone()
         .unwrap_or_else(|| PATCH_UNNAMED.to_string())
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn a_full_map_drops_its_longest_idle_session() {
+        let start = Instant::now();
+        let mut sessions = HashMap::new();
+        for (id, second) in [("old", 0), ("new", 1)] {
+            let at = start + Duration::from_secs(second);
+            let lease = SessionLease::new(id, "model", SessionClock::new(), at);
+            sessions.insert(id.to_string(), SessionState::bound(lease));
+        }
+        let dropped = Arc::clone(sessions["old"].lease());
+
+        make_room_in(&mut sessions, 3, start + Duration::from_secs(2));
+        assert_eq!(sessions.len(), 2, "there was room");
+        make_room_in(&mut sessions, 2, start + Duration::from_secs(2));
+        assert!(sessions.contains_key("new") && sessions.len() == 1);
+        assert!(!dropped.is_alive(), "a generation may still hold the lease");
+    }
 }

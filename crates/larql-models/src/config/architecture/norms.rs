@@ -1,7 +1,9 @@
 //! The [`Norms`] slice of [`super::ModelArchitecture`].
 
 use super::TensorKeys;
-use crate::config::{EmbeddingNorm, NormSpec, NormType, PostNormEps, QkNormScope};
+use crate::config::{
+    BlockForm, EmbeddingNorm, NormSpec, NormType, PostNormEps, QkNormScope, SublayerOrder,
+};
 
 /// Normalisation: kind, weight offsets, epsilons, placement and biases.
 pub trait Norms: TensorKeys {
@@ -28,6 +30,16 @@ pub trait Norms: TensorKeys {
     /// Uses `strip_suffix` rather than a `replace(".weight", ".bias")`:
     /// `replace` rewrites *every* occurrence, so a key that contained the
     /// substring earlier in its path would be silently mangled.
+    /// Whether every weighted norm site carries an additive bias
+    /// (`nn.LayerNorm`'s affine bias). `None` = unjudged, which is not "no
+    /// bias": a bias operand shipped under `None` or `Some(false)` fails
+    /// VINDEX3 operand closure, and `Some(true)` requires one beside every
+    /// norm weight. No config key states it, so a family that has one
+    /// says so.
+    fn norm_bias(&self) -> Option<bool> {
+        None
+    }
+
     fn norm_bias_of(&self, weight_key: &str) -> Option<String> {
         if self.norm_type() != NormType::LayerNorm {
             return None;
@@ -65,6 +77,24 @@ pub trait Norms: TensorKeys {
     /// (Gemma 2/3 style with 4 norms per layer) vs standard pre-norm only.
     fn has_post_norms(&self) -> bool {
         false
+    }
+
+    /// The block's program: whether the FFN reads the carrier before or
+    /// after the attention write, whether the norms act on the branches or
+    /// on the carrier itself, and whether a final norm runs at all.
+    ///
+    /// The branch order is a config fact (`use_parallel_residual`) and is
+    /// read here for every family; the others no config key states, so
+    /// a family whose block differs overrides this and says so. None of
+    /// them can be recovered from the tensors.
+    fn block_form(&self) -> BlockForm {
+        BlockForm {
+            order: match self.config().use_parallel_residual {
+                Some(true) => SublayerOrder::Parallel,
+                Some(false) | None => SublayerOrder::Sequential,
+            },
+            ..BlockForm::default()
+        }
     }
 
     /// Whether to apply parameter-free RMSNorm to V states before attention.

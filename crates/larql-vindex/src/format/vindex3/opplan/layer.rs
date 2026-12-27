@@ -1,7 +1,7 @@
 //! Layer attention, layer FFN and the per-layer plan.
 
 use super::super::graph::policy::AttentionSpan;
-use larql_models::config::ResidualTopology;
+use larql_models::config::{ResidualTopology, SublayerOrder};
 use serde::Serialize;
 
 #[allow(unused_imports)]
@@ -201,6 +201,12 @@ impl LayerFfn {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LayerPlan {
     pub layer: usize,
+    /// How the two branches read the carrier. Under
+    /// [`SublayerOrder::Parallel`] the FFN branch reads the carrier that
+    /// ENTERED the layer, not the one attention wrote. Serialised only
+    /// when it is not the sequential default.
+    #[serde(skip_serializing_if = "is_sequential")]
+    pub sublayer_order: SublayerOrder,
     /// The pre-block norm. On an attention-class layer this is
     /// `input_layernorm`; on a mixer-only layer it is the layer's single
     /// pre-mixer norm — same position in the program, one field.
@@ -245,6 +251,12 @@ pub struct LayerPlan {
     /// Normalises FFN output before its residual add (four-norm only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_ffn_norm: Option<NormOp>,
+    /// The two norms on the CARRIER, each applied after its site's
+    /// residual add: `h = norm(h + branch(h))`. Present only under
+    /// [`NormPlacement::PostResidual`](crate::format::vindex3::graph::NormPlacement),
+    /// where no branch norm exists at all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carrier_norms: Option<CarrierNormsOp>,
     /// A learned scalar `[1]` the whole layer output is multiplied by,
     /// after the FFN residual add (Gemma 4 `layer_scalar`). Present iff
     /// the layer ships the operand — an absent scalar is no multiply, not
@@ -289,23 +301,106 @@ pub struct LayerPlan {
     pub operands_present: usize,
 }
 
+fn is_sequential(order: &SublayerOrder) -> bool {
+    *order == SublayerOrder::Sequential
+}
+
+/// The norms a post-residual block applies to the carrier itself.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CarrierNormsOp {
+    /// After the attention write.
+    pub attention: NormOp,
+    /// After the FFN write.
+    pub ffn: NormOp,
+}
+
+impl LayerPlan {
+    /// What this block does that `h += attn(norm(h)); h += ffn(norm(h))`
+    /// does not, in words a refusal can use. `None` for every block whose
+    /// branches run in sequence and whose carrier is a plain sum of writes
+    /// — the shape a consumer that reads neither field assumes.
+    pub fn block_departure(&self) -> Option<&'static str> {
+        if self.carrier_norms.is_some() {
+            return Some("normalises the residual stream itself after each write");
+        }
+        match self.sublayer_order {
+            SublayerOrder::Sequential => None,
+            SublayerOrder::Parallel => {
+                Some("runs attention and the FFN in parallel on the carrier entering the layer")
+            }
+        }
+    }
+}
+
 /// Embedding lookup.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EmbeddingOp {
     pub table: OperandRef,
-    /// Weightless normalisation of the looked-up row. `None` = absent.
+    /// Normalisation of the looked-up row. `None` = absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub norm: Option<larql_models::config::EmbeddingNorm>,
+    /// The operands of a [`Self::norm`] that declares itself affine;
+    /// `None` = it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub norm_operands: Option<AffineOperands>,
     /// The embedding-scale operation. `None` = the op is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<f32>,
     pub vocab_size: usize,
+    /// `[hidden, embedding]`, applied to the scaled row before its position
+    /// row is added. `None` = the table is at the stack's width.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection: Option<OperandRef>,
+    /// The learned input position table added to every looked-up row,
+    /// AFTER its scale and norm: `h0[p] = embed(token[p]) + table[p]`.
+    /// Present iff the head surface declares an input position encoding.
+    /// Absent from the serialised op otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<PositionTableOp>,
+}
+
+impl EmbeddingOp {
+    /// Width of one row of the token table.
+    pub fn table_width(&self) -> usize {
+        self.table.shape[1]
+    }
+
+    /// Width of the residual stream the embedded row enters.
+    pub fn stream_width(&self) -> usize {
+        match &self.projection {
+            Some(projection) => projection.shape[0],
+            None => self.table_width(),
+        }
+    }
+}
+
+/// A norm's learned weight and bias.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AffineOperands {
+    pub weight: OperandRef,
+    pub bias: OperandRef,
+}
+
+/// A learned absolute position table and the encoding it implements.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PositionTableOp {
+    pub encoding: larql_models::config::InputPositionEncoding,
+    /// `[encoding.table_rows(), hidden]`.
+    pub table: OperandRef,
 }
 
 /// The output head.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OutputOp {
     pub projection: OperandRef,
+    /// `[embedding, hidden]`, applied to the normed carrier before
+    /// `projection`. `None` = the head reads the carrier directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_projection: Option<OperandRef>,
+    /// `[vocab]`, added to the logits. `None` = the op is absent. Closure
+    /// refuses it beside `multiplier` or `softcapping`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bias: Option<OperandRef>,
     /// The output-multiplier operation. `None` = the op is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multiplier: Option<f64>,

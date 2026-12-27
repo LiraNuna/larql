@@ -27,6 +27,7 @@ use larql_compute_metal::lowering::profile::{SingleEncoder, StageEncoders, Stage
 use larql_compute_metal::lowering::stack::{LayerLowering, StackScratch};
 use larql_compute_metal::lowering::DeviceBuffer;
 
+use super::resident::NormResident;
 use super::routed::FfnResident;
 use super::step::{read_u32, write_f32};
 use super::{LoweredSession, PROFILE_MAX_STAGE_RUNS};
@@ -78,9 +79,12 @@ fn routed_block_enabled() -> bool {
 }
 
 impl LoweredSession<'_> {
-    /// KV capacity in positions.
+    /// Positions this session can run: its KV capacity, or the learned
+    /// position table's rows when the plan has fewer.
     pub fn max_positions(&self) -> usize {
-        self.max_positions
+        self.position_table
+            .as_ref()
+            .map_or(self.max_positions, |t| t.rows().min(self.max_positions))
     }
 
     /// The next position `step` or `verify` will write.
@@ -100,6 +104,7 @@ impl LoweredSession<'_> {
         // A look-ahead step may be in flight or prepared for a position
         // this block is about to write.
         self.quiesce();
+        self.sound_routes()?;
         let t0 = self.position;
         if t0 + rows > self.max_positions {
             return Err(VindexError::Parse(format!(
@@ -108,7 +113,8 @@ impl LoweredSession<'_> {
                 self.max_positions
             )));
         }
-        if self.final_norm.is_none() || self.head.is_none() {
+        self.admit_encodable(rows)?;
+        if self.head.is_none() {
             return Err(VindexError::Parse("verify needs an output head".into()));
         }
         self.ensure_verify_scratch(rows);
@@ -118,8 +124,8 @@ impl LoweredSession<'_> {
         let v = self.verify.take().expect("allocated above");
 
         let mut h0 = Vec::with_capacity(rows * self.hidden);
-        for &t in tokens {
-            h0.extend(self.embed(t)?);
+        for (i, &token) in tokens.iter().enumerate() {
+            h0.extend(self.embed(token, t0 + i)?);
         }
         write_f32(&v.h_in, &h0)?;
 
@@ -198,6 +204,7 @@ impl LoweredSession<'_> {
             "crates/larql-cli/src/commands/primary/vindex3_cmd/lowered/verify.rs:verify",
         )
         .map_err(|detail| VindexError::Parse(format!("metal-lowered verify refused: {detail}")))?;
+        self.sound_routes()?;
         self.last_gpu_ms = larql_compute_metal::lowering::profile::gpu_span_ms(&cmd);
         if let (Some(samples), Some(ledger)) = (samples, self.verify_ledger.as_mut()) {
             if let Some(block) = samples.resolve() {
@@ -226,7 +233,7 @@ impl LoweredSession<'_> {
         scratch: &StackScratch<'_>,
         rows: usize,
     ) -> Result<(), String> {
-        let (Some((nw, eps, off)), Some(head)) = (&self.final_norm, &self.head) else {
+        let Some(head) = &self.head else {
             return Err("verify needs an output head".into());
         };
         let s = &v.slots;
@@ -236,8 +243,6 @@ impl LoweredSession<'_> {
         let shape = HeadShape {
             hidden: self.hidden,
             vocab: self.vocab,
-            norm_eps: *eps,
-            norm_weight_offset: *off,
             multiplier: self.head_multiplier,
             softcap: self.head_softcap,
         };
@@ -247,7 +252,7 @@ impl LoweredSession<'_> {
             &s[SLOT_LOGITS],
             &HeadWeights {
                 projection: head.as_lowered(),
-                norm_weight: nw,
+                norm: self.final_norm.as_ref().map(NormResident::as_lowered),
             },
             &HeadScratch {
                 normed: &s[SLOT_HEAD_NORMED],
@@ -274,6 +279,15 @@ impl LoweredSession<'_> {
         Ok(())
     }
 
+    /// Row `row` of the last verified block's logits.
+    #[cfg(test)]
+    pub(super) fn block_logits(&self, row: usize) -> Option<Vec<f32>> {
+        let block = self.verify.as_ref()?;
+        let logits = &block.slots[SLOT_LOGITS];
+        let all = self.gpu.lowering_readback(logits, (row + 1) * self.vocab)?;
+        Some(all[row * self.vocab..].to_vec())
+    }
+
     /// Continue as if only positions `..position` had ever been written:
     /// the next `step`/`verify` writes `position`. Moving backwards is the
     /// whole rewind (see the module docs); moving forwards is refused,
@@ -287,6 +301,9 @@ impl LoweredSession<'_> {
             )));
         }
         self.position = position;
+        // Every refused position lies past the written prefix, so it is
+        // dropped with the rest.
+        self.refused_routes = 0;
         // The device argmax word belongs to a dropped position.
         self.last_device_id = None;
         Ok(())

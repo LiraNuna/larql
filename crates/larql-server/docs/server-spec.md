@@ -89,11 +89,13 @@ larql serve "hf://chrishayuk/gemma-3-4b-it-vindex" [OPTIONS]
 | `--dir <DIR>` | Serve all .vindex directories in this folder | — |
 | `--model-alias <NAME>` | Another name the served model answers to in a request's `model` field, beside its declared id (exact, case-sensitive). `larql serve <name>` passes the name it was given. Single-model only | — |
 | `--no-infer` | Disable INFER endpoint (browse-only, reduces memory) | false |
-| `--cors` | Enable CORS for browser access | false |
-| `--max-concurrent <N>` | Max concurrent requests | 100 |
-| `--api-key <KEY>` | Require Bearer token auth (health exempt) | — |
+| `--cors` | Enable CORS for browser access, from any origin | false |
+| `--cors-origin <ORIGIN>` | Enable CORS for this origin only, e.g. `https://app.example.com` (repeatable). WebSocket upgrades that name another origin are then refused too. Conflicts with `--cors` | — |
+| `--allow-model-source <SOURCE>` | A source `POST /v1/runtime/model` may load from: a directory and what is in it, `hf://owner`, `hf://owner/repo`, or a registry name (repeatable). Without it any source is accepted | any |
+| `--max-concurrent <N>` | Max concurrent requests, over all routes and gRPC together. A request counts until the work it started has ended, also after a timeout or a disconnect; `/v1/health` is not counted | 100 |
+| `--api-key <KEY>` | Require Bearer token auth (health exempt). An empty key is refused | — |
 | `--insecure-public` | Allow a non-loopback `--host` without `--api-key` | false |
-| `--rate-limit <SPEC>` | Per-IP rate limit (e.g. `100/min`, `10/sec`) | — |
+| `--rate-limit <SPEC>` | Per-IP rate limit (e.g. `100/min`, `10/sec`). A value that is not a rate stops the start | — |
 | `--trust-forwarded-for` | Trust first `X-Forwarded-For` IP for rate limiting. Enable only behind a proxy that removes the header a client sends; a proxy that appends to it leaves the first entry under the client's control. | false |
 | `--client-ip-header <HEADER>` | Rate limit by the address in a header the proxy sets itself, e.g. `Fly-Client-IP`, `CF-Connecting-IP`, `X-Real-IP`. Conflicts with `--trust-forwarded-for`. | — |
 | `--cache-ttl <SECS>` | Cache TTL for DESCRIBE results (0 = disabled) | 0 |
@@ -789,6 +791,11 @@ Three further contracts:
   and does **not** consume the entry: a KV state under other weights
   would be garbage even when a shared tokenizer makes the id prefix
   coincide, and the rightful chain must still be able to claim it.
+- **Bound to one load of the model.** An id can name different weights
+  after an unload and a load, so the retained state also records the
+  prepared model that wrote it. Under any other, including a second load
+  of the same container, it is refused as `model_changed` and recovered
+  as below.
 - **Session-owned when the client asks.** A request carrying
   `X-Session-Id` binds a session that owns the retained state, so
   `DELETE /v1/sessions/{id}` frees it (§4.5).
@@ -1457,6 +1464,15 @@ Layer-by-layer streaming for DESCRIBE via `WS /v1/stream`:
 
 Edges include probe relation labels when available. Error messages: `{"type": "error", "message": "..."}`.
 
+`{"type": "cancel"}` ends a running `generate`:
+
+```
+← {"type": "done", "tokens": 5, "cancelled": true, "compute_stopped": false, "latency_ms": 80.1}
+```
+
+`compute_stopped: false` means no more tokens are sent, but the engine is still working through the
+abandoned generation. It keeps its `--max-concurrent` slot until it ends.
+
 ### 12.2 gRPC (implemented)
 
 All endpoints available over gRPC via tonic + prost. Enable with `--grpc-port`:
@@ -1478,7 +1494,12 @@ Cache-Control: public, max-age=86400
 ETag: "a1b2c3d4"
 ```
 
-Clients can send `If-None-Match` to receive `304 Not Modified` when the response hasn't changed. Combined with `--cache-ttl` for server-side caching.
+An answer read from a patched session's own overlay is sent `Cache-Control: private, no-store` instead, and
+every answer carries `Vary: x-session-id`, so a shared cache never serves one client's session to another.
+
+Clients can send `If-None-Match` to receive `304 Not Modified` when the response hasn't changed. Combined with `--cache-ttl` for server-side caching: the server's own cache drops every answer when a shared
+patch is applied or removed, an edge is inserted, or a model is unloaded. A CDN is not told, and may serve an answer
+from before the edit until its `max-age` runs out.
 
 ### 12.4 Decoupled Inference Protocol (implemented)
 

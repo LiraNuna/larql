@@ -397,6 +397,31 @@ pub const PLAN_SCHEMA: u32 = 6;
 /// value: inert at the uniform all-MoE stack, blocking for any real
 /// per-layer topology.
 ///
+/// **25** — GPT-Neo is represented, on GPT-2's primitives. `gpt_neo`
+/// resolves to its own family (topology spelled `num_layers` /
+/// `num_heads`); `attention_types` (expanded as `GPTNeoConfig` expands
+/// it) and `attention_layers` are its per-layer interleave, held to each
+/// other and to the built spans; `window_size` is the trailing window;
+/// `output_bias` is a new attention bias form (the output projection
+/// alone); `embed_dropout` / `resid_dropout` are dropouts and
+/// `gradient_checkpointing` is training-only. GPT-Neo checkpoints move
+/// from inadmissible (unknown family) to admissible; no other family's
+/// verdict moves.
+///
+/// **24** — the GPT-2 lineage is represented. A family with a learned
+/// position table that declares no rotary key resolves every layer to
+/// `PositionPolicy::None` (it was graded `Rope { theta: 10000 }` off the
+/// parser's default base) and states the table as the head surface's
+/// `input_position`; LayerNorm biases (`norm.bias`) and dense-FFN biases
+/// (`ffn.bias`) are surface declarations closure holds the operands to;
+/// `activation_function`, `n_positions` and `scale_attn_weights` are read
+/// and carried; `scale_attn_by_inverse_layer_idx`,
+/// `reorder_and_upcast_attn` and `add_cross_attention` are representable
+/// only as `false`; `n_ctx` is an alias of `n_positions`; GPT-2's `h.{L}`
+/// block list and `wpe` table are placed; and registered mask buffers are
+/// reported as excluded. GPT-2 checkpoints move from inadmissible to
+/// admissible; no other family's verdict moves.
+///
 /// **23** — linear rope scaling is represented and Gemma 3's interface
 /// spellings are read. `PositionPolicy::Linear` carries `rope_scaling =
 /// {linear, factor}` on the layers the architecture says it reaches
@@ -435,7 +460,36 @@ pub const PLAN_SCHEMA: u32 = 6;
 /// architectures, now block instead of passing silently into
 /// `GenericArch`'s Llama-shaped defaults. Measured on the conformance
 /// corpus: 15 of 42 declared `model_type` strings, across 30 checkpoints.
-pub const PLANNER_SEMANTICS_VERSION: u32 = 23;
+///
+/// **26** — GPT-1 and GPT-NeoX are represented. The block a family declares
+/// reaches the graph as a norm placement (`PostResidual`: norms on the
+/// carrier; `PreParallel`: both branches off the carrier entering the
+/// layer), a declared-absent final norm is a surface fact, and a fused
+/// projection interleaved per head splits by head. `afn`, `rotary_pct`,
+/// `rotary_emb_base` and `use_parallel_residual` are read and carried;
+/// `n_special` and `predict_special_tokens` are read by nothing upstream.
+/// Both families move from inadmissible to admissible; no other family's
+/// verdict moves.
+///
+/// **27** — OPT is represented. A learned position table may start past
+/// rows no position reads (`row_offset`), and the block switches
+/// (`do_layer_norm_before`, `_remove_final_layer_norm`, `enable_bias`) and
+/// `word_embed_proj_dim` are read and carried. BLOOM is represented: ALiBi
+/// is a position policy, an embedding norm may carry a weight and a bias,
+/// and `n_embed` spells the hidden width. GPT-J is represented: a rotary may
+/// turn adjacent pairs over a declared width (`rotary_dim`), a parallel
+/// block's branches may share one norm (`PreParallelShared`), an output head
+/// may carry a bias, and the keys a family's model never reads are metadata.
+/// All three move from inadmissible to admissible; no other family's verdict
+/// moves.
+///
+/// **28** — Gemma 1's `hidden_act: "gelu"` is read as the tanh form its
+/// authors run, and the surface records the word it replaced
+/// (`legacy_activation_word`). The original 2B and 7B move from inadmissible
+/// to admissible; `hidden_activation: "gelu"` is still refused. A token
+/// table narrower than the stack is represented, with the projection on each
+/// side of it (`projected_width`): OPT-350M becomes admissible.
+pub const PLANNER_SEMANTICS_VERSION: u32 = 28;
 
 /// Who judged a plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

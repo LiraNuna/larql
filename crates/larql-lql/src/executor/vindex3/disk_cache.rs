@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use larql_kv::CanonicalKvState;
+use larql_kv::PrefixContinuation;
 use larql_vindex::format::vindex3::opplan::exec::continuation::LayerContinuationGeometry;
 use larql_vindex::format::vindex3::opplan::exec::operands::RepresentationSource;
 use sha2::{Digest, Sha256};
@@ -371,7 +371,7 @@ impl DiskBaseCache {
         sim_bf16: bool,
         prompt_ids: &[u32],
         expected_geometry: &[LayerContinuationGeometry],
-    ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+    ) -> Option<(PrefixContinuation, Vec<Vec<f32>>)> {
         if layer == 0 {
             return None;
         }
@@ -386,7 +386,7 @@ impl DiskBaseCache {
         layer: usize,
         sim_bf16: bool,
         prompt_ids: &[u32],
-        kv: &CanonicalKvState,
+        kv: &PrefixContinuation,
         rows: &[Vec<f32>],
     ) {
         if layer == 0 {
@@ -711,7 +711,7 @@ fn decode_rows_matrix(bytes: &[u8], magic: &[u8; 8]) -> Option<Vec<Vec<f32>>> {
 }
 
 fn encode_dirty_prefix_kv(
-    kv: &CanonicalKvState,
+    kv: &PrefixContinuation,
     layer: usize,
     rows: &[Vec<f32>],
 ) -> Option<Vec<u8>> {
@@ -731,7 +731,7 @@ fn decode_dirty_prefix_kv(
     expected_geometry: &[LayerContinuationGeometry],
     expected_saved_layers: usize,
     expected_position: usize,
-) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+) -> Option<(PrefixContinuation, Vec<Vec<f32>>)> {
     if bytes.len() < 12 || &bytes[..8] != DIRTY_KV_MAGIC {
         return None;
     }
@@ -739,7 +739,7 @@ fn decode_dirty_prefix_kv(
     let kv_end = 12usize.checked_add(kv_len)?;
     let kv_slice = bytes.get(12..kv_end)?;
     let rows_slice = bytes.get(kv_end..)?;
-    let kv = CanonicalKvState::decode_prefix_layers(
+    let kv = PrefixContinuation::decode_prefix_layers(
         kv_slice,
         expected_geometry,
         expected_saved_layers,

@@ -20,9 +20,11 @@
 //! [`architecture`]'s header for why that ordering is load-bearing.
 
 pub mod activation;
+pub mod alibi;
 pub mod architecture;
 pub mod attention_gate;
 pub mod attention_sinks;
+pub mod block_form;
 pub mod conv_qkv_attn;
 pub mod experts;
 pub mod interleave;
@@ -41,20 +43,24 @@ pub mod rope;
 pub mod rope_types;
 pub mod shared_expert_gate;
 pub mod short_conv;
+pub mod source_layout;
 
 pub use activation::{
     ffn_shape_from_hf_name, ffn_shape_hf_name, hf_combine_name, Activation, ActivationDeclaration,
     FfnType, SITU_NAME,
 };
+pub use alibi::alibi_slope;
 pub use architecture::{
     default_position_policy_for_layer, prelude as architecture_prelude,
     score_scale_from_query_pre_attn_scalar, ArchitectureCore, Attention, Embeddings, FeedForward,
     LatentAttention, ModelArchitecture, Norms, Position, TensorKeys, UNSCALED_POSITION_DIVISOR,
+    UNSCALED_SCORES,
 };
 pub use attention_gate::{
     AttentionGateSpec, GateActivation, GateCombine, GateGranularity, GatePlacement, GateSource,
 };
 pub use attention_sinks::AttentionSinkSpec;
+pub use block_form::{BlockForm, FinalNorm, NormTarget, SublayerOrder};
 pub use conv_qkv_attn::{ConvQkvAttnGeometry, ConvQkvDialect, ConvQkvProvenance};
 pub use experts::{
     ExpertFormat, ExpertGatePolicy, ExpertRoutingPolicy, GateUpBranch, GateUpLayout,
@@ -78,17 +84,20 @@ pub use model_config::ModelConfig;
 pub use moe_router::MoeRouterKind;
 pub use norm::{EmbeddingNorm, NormSpec, NormType, ParameterFreeQkNorm, PostNormEps, QkNormScope};
 pub use position::{
-    mrope_axis_table, DeclaredRopeScaling, PositionPolicy, RotaryFrequencyBasis,
-    ROPE_PAIRING_INTERLEAVED,
+    mrope_axis_table, DeclaredRopeScaling, InputPositionEncoding, PositionPolicy,
+    RotaryFrequencyBasis, ROPE_PAIRING_INTERLEAVED,
 };
 pub use residual_topology::{HyperConnection, HyperConnectionWeights, ResidualTopology};
 pub use rope::{Llama3RopeScaling, RopeScaling, YarnRopeScaling};
 pub use rope_types::{
-    POSITION_EMBEDDING_TYPE_ROPE, ROPE_TYPE_DEFAULT, ROPE_TYPE_LINEAR, ROPE_TYPE_LLAMA3,
-    ROPE_TYPE_PROPORTIONAL, ROPE_TYPE_YARN,
+    is_supported_rope_type, POSITION_EMBEDDING_TYPE_ROPE, ROPE_TYPE_DEFAULT, ROPE_TYPE_LINEAR,
+    ROPE_TYPE_LLAMA3, ROPE_TYPE_PROPORTIONAL, ROPE_TYPE_YARN,
 };
 pub use shared_expert_gate::{SharedExpertGateSource, SharedExpertGateSpec};
 pub use short_conv::ShortConvGeometry;
+pub use source_layout::{
+    BufferKind, FusedOrder, FusedProjection, NonParameterBuffer, SourceLayout,
+};
 
 #[cfg(test)]
 mod kda_geometry_tests;

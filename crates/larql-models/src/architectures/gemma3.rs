@@ -7,8 +7,9 @@
 //! - Sliding window attention on most layers (every Nth layer is full)
 //! - rope_theta defaults to 1,000,000 (not in config.json, HF class default)
 //!
-//! Note: HuggingFace saves Gemma norm weights with the +1 offset already baked in,
-//! so norm_weight_offset is 0.0 (the saved weight IS the final multiplier).
+//! HF stores Gemma norm weights as the learned `w` of `1 + w`, so
+//! norm_weight_offset is 1.0. GGUF stores `1 + w`, and its loader takes the
+//! offset back off.
 
 use crate::config::{Activation, ModelArchitecture, ModelConfig, PostNormEps};
 use crate::detect::LayerBandSplit;
@@ -309,6 +310,16 @@ mod tests {
             post_norm_eps: None,
             attention_bias: None,
             qkv_bias: None,
+            declares_rotary: false,
+            use_parallel_residual: None,
+            do_layer_norm_before: None,
+            remove_final_layer_norm: None,
+            word_embed_proj_dim: None,
+            rotary_dim: None,
+            scale_attn_weights: None,
+            scale_attn_by_inverse_layer_idx: None,
+            reorder_and_upcast_attn: None,
+            add_cross_attention: None,
             mlp_bias: None,
             hidden_act: None,
             activation_situ_beta: None,

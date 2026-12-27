@@ -80,6 +80,23 @@ pub const METADATA_KEYS: &[&str] = &[
     "cache_implementation",
 ];
 
+/// Root sections addressed to another runtime altogether. Everything inside
+/// one configures that runtime's own exports, so ownership is by section:
+/// its leaves (`fp16`, `q4f16`) name nothing on their own.
+///
+/// `transformers.js_config` is read by transformers.js alone: which dtype
+/// its ONNX session keeps the K/V cache in, per exported file.
+const FOREIGN_RUNTIME_SECTIONS: &[&str] = &["transformers.js_config"];
+
+/// Whether a flattened config path lies inside a section only another
+/// runtime reads.
+pub fn in_foreign_runtime_section(path: &str) -> bool {
+    FOREIGN_RUNTIME_SECTIONS.iter().any(|section| {
+        path.strip_prefix(section)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
 /// Keys that parameterise *training* and are inert at inference. Each
 /// entry must name the training-time path it belongs to, because "we
 /// don't run that" is the entire justification for dropping it.
@@ -118,6 +135,15 @@ pub const TRAINING_ONLY_KEYS: &[&str] = &[
     // Dropout on a classification head this causal-LM config does not
     // have — and dropout is identity at inference regardless.
     "classifier_dropout",
+    // Activation recomputation during backprop (`GPTNeoConfig`'s legacy
+    // flag): a memory/compute trade of the training loop, never read by
+    // a forward pass.
+    "gradient_checkpointing",
+    // OPT's spelling of `initializer_range`, and the rate at which training
+    // skips whole layers (`OPTDecoder.forward` reads it under
+    // `self.training` alone).
+    "init_std",
+    "layerdrop",
 ];
 
 /// Redundant spellings: `alias → canonical`. An entry claims the same
@@ -149,6 +175,10 @@ pub const ALIAS_KEYS: &[(&str, &str)] = &[
     // corroborate it — `alias_contradicts_canonical` checks it the same
     // way it checks `full_attention_interval`.
     ("_sliding_window_pattern", "layer_types"),
+    // GPT-2's legacy context spelling (OpenAI's original `n_ctx`), which
+    // `GPT2Config` no longer reads; `n_positions` is the read spelling and
+    // the two must agree.
+    ("n_ctx", "n_positions"),
 ];
 
 /// Reviewed-and-safe-to-drop keys. Empty by design until a key has actually
@@ -333,6 +363,8 @@ pub const GENERATION_POLICY_KEYS: &[&str] = &[
     "return_dict_in_generate",
     "num_logits_to_keep",
     "use_cache",
+    // `use_cache` before transformers renamed it (GPT-2 XL still has it).
+    "output_past",
     // Legacy per-task default blocks (`task_specific_params.*`) and the
     // GPT-2-era sequence-classification head knobs, which describe a head
     // no text-generation container builds.
@@ -341,6 +373,29 @@ pub const GENERATION_POLICY_KEYS: &[&str] = &[
     "summary_activation",
     "summary_proj_to_labels",
     "summary_first_dropout",
+    // GPT-1's two leftovers from the original finetuning code: a count of
+    // task tokens appended to the vocabulary (the embedding table's own row
+    // count already includes any) and a switch for predicting them.
+    // `modeling_openai` and `configuration_openai` read neither.
+    "n_special",
+    "predict_special_tokens",
+    // Megatron's training-kernel switches, exported into every BLOOM config:
+    // which fused kernel training used, whether a layer returns its bias
+    // apart from its output for that kernel to add, and how many extra
+    // columns the training loop kept in its cached ALiBi table.
+    // `modeling_bloom` and `configuration_bloom` read none of them.
+    // `attention_softmax_in_fp32` names the precision of the attention
+    // softmax, which no executor here runs below f32.
+    "attention_softmax_in_fp32",
+    "bias_dropout_fusion",
+    "masked_softmax_fusion",
+    "offset_alibi",
+    "skip_bias_add",
+    "skip_bias_add_qkv",
+    // Text a pipeline prepends to a prompt before tokenising it (OPT ships
+    // `</s>`, which its tokenizer adds as the BOS). It names an input, not
+    // an operation on one.
+    "prefix",
 ];
 
 /// Regularisation rates. Dropout is the identity at inference — the
@@ -353,6 +408,9 @@ pub const DROPOUT_KEYS: &[&str] = &[
     "attn_pdrop",
     "embd_pdrop",
     "resid_pdrop",
+    // GPT-Neo's spellings of the embedding and residual dropouts.
+    "embed_dropout",
+    "resid_dropout",
     "summary_pdrop",
     "attention_dropout",
     "hidden_dropout",
@@ -361,6 +419,10 @@ pub const DROPOUT_KEYS: &[&str] = &[
     "classifier_dropout",
     "mlp_dropout",
     "conv_dropout",
+    // OPT: declared, and read by no module of `modeling_opt` at all.
+    "activation_dropout",
+    // OPT: the residual dropout on each branch's output.
+    "dropout",
     // MoE router noise, added to logits during training only.
     "input_jitter_noise",
     "router_jitter_noise",
@@ -445,6 +507,19 @@ pub const INERT_AT_VALUE: &[(&str, InertValue)] = &[
     // spans, an interface fact — and is classified by name as before (see
     // [`InertValue::speaks_for`]).
     ("use_bidirectional_attention", InertValue::Bool(false)),
+    // OPT: `true` is `nn.LayerNorm`'s own default, a weight and a bias at
+    // every site, which is what the graph builds and closure requires.
+    // `false` builds norms with neither.
+    ("layer_norm_elementwise_affine", InertValue::Bool(true)),
+    // BLOOM: `true` adds each branch to its NORM's output and not to the
+    // residual that entered it, a block no surface here can state.
+    (
+        "apply_residual_connection_post_layernorm",
+        InertValue::Bool(false),
+    ),
+    // BLOOM: `true` sums the output projections slice by slice, as
+    // `pretraining_tp` training ranks did, which rounds differently.
+    ("slow_but_exact", InertValue::Bool(false)),
 ];
 
 /// The inert value registered for this leaf, if any.

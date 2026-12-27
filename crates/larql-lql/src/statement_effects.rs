@@ -24,7 +24,7 @@ impl Statement {
             Statement::Extract { .. }
             | Statement::Compile { .. }
             | Statement::CompactInto { .. }
-            // Persists the MEMIT store into the bound vindex directory.
+            // Refuses today; a write into the bound vindex if it ever runs.
             | Statement::CompactMajor { .. }
             | Statement::SavePatch
             // Writes a .npy file and its sidecar.
@@ -33,7 +33,9 @@ impl Statement {
             | Statement::ExportSafetensors { .. }
             // Writes .npy file(s) and sidecar(s).
             | Statement::Capture { .. }
-            | Statement::CaptureMulti { .. } => true,
+            | Statement::CaptureMulti { .. }
+            // Writes a cache-row capture file.
+            | Statement::ExportCapture { .. } => true,
             Statement::Diff { into_patch, .. } => into_patch.is_some(),
             Statement::Trace { save, .. } => save.is_some(),
             Statement::Pipe { left, right } => left.writes_artifact() || right.writes_artifact(),
@@ -83,7 +85,20 @@ impl Statement {
             | Statement::ClearSoftPrompt
             | Statement::PatchUnit { .. }
             | Statement::ProjectOut { .. }
-            | Statement::Help { .. } => false,
+            | Statement::Help { .. }
+            | Statement::Let { .. }
+            | Statement::ShowPrompts
+            | Statement::ShowCaptures
+            | Statement::Attention { .. }
+            | Statement::Induction { .. }
+            | Statement::CaptureRows { .. }
+            | Statement::CaptureHeadOutput { .. }
+            | Statement::CaptureResidual { .. }
+            | Statement::CaptureSite { .. }
+            | Statement::PreviousToken { .. }
+            | Statement::CompareResidual { .. }
+            | Statement::Lens { .. }
+            | Statement::ImportCapture { .. } => false,
         }
     }
 }

@@ -7,13 +7,105 @@
 //! plan's declared [`LayerContinuationGeometry`] and fail closed on any
 //! mismatch or truncation without panicking.
 
-use larql_vindex::format::vindex3::opplan::exec::continuation::LayerContinuationGeometry;
-use larql_vindex::format::vindex3::opplan::exec::kv::KvState;
+use larql_vindex::format::vindex3::opplan::exec::continuation::{
+    LatentKvRows, LayerContinuationGeometry, RecurrentState,
+};
+use larql_vindex::format::vindex3::opplan::exec::kv::{
+    ContinuationError, KvState, LayerKvGeometry,
+};
+use larql_vindex::format::vindex3::opplan::exec::kv_view::KvView;
 use ndarray::Array2;
 
 use super::CanonicalKvState;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"LQKV0001";
+
+/// Cloneable, snapshot-capable continuation state for prefix-trie caching and
+/// frozen-prefix disk persistence (`--base-cache` / `--ref-cache`).
+///
+/// Wraps the canonical continuation provider inside `larql-kv` so callers
+/// outside the provider crate hold an opaque continuation type rather than
+/// naming a built-in provider directly (CONTINUATION-PLUGIN-1, C3).
+#[derive(Clone, Default)]
+pub struct PrefixContinuation(CanonicalKvState);
+
+impl PrefixContinuation {
+    pub fn new() -> Self {
+        Self(CanonicalKvState::new())
+    }
+
+    pub fn reset_layers_from(&mut self, start_layer: usize) {
+        self.0.reset_layers_from(start_layer);
+    }
+
+    pub fn encode_prefix_layers(&self, max_layers: usize) -> Option<Vec<u8>> {
+        self.0.encode_prefix_layers(max_layers)
+    }
+
+    pub fn decode_prefix_layers(
+        bytes: &[u8],
+        expected_geometry: &[LayerContinuationGeometry],
+        expected_saved_layers: usize,
+        expected_position: usize,
+    ) -> Option<Self> {
+        CanonicalKvState::decode_prefix_layers(
+            bytes,
+            expected_geometry,
+            expected_saved_layers,
+            expected_position,
+        )
+        .map(Self)
+    }
+}
+
+impl KvState for PrefixContinuation {
+    fn prepare(&mut self, layers: &[LayerKvGeometry]) {
+        self.0.prepare(layers);
+    }
+
+    fn prepare_continuation(
+        &mut self,
+        layers: &[LayerContinuationGeometry],
+    ) -> Result<(), ContinuationError> {
+        self.0.prepare_continuation(layers)
+    }
+
+    fn append(&mut self, layer: usize, key: Vec<f32>, value: Vec<f32>) {
+        self.0.append(layer, key, value);
+    }
+
+    fn rows(&self, layer: usize) -> KvView<'_> {
+        self.0.rows(layer)
+    }
+
+    fn prepare_layer(&mut self, layer: usize) {
+        self.0.prepare_layer(layer);
+    }
+
+    fn position(&self) -> usize {
+        self.0.position()
+    }
+
+    fn set_position(&mut self, position: usize) {
+        self.0.set_position(position);
+    }
+
+    fn invalidate(&mut self, reason: &str) {
+        self.0.invalidate(reason);
+    }
+
+    fn invalidated(&self) -> Option<&str> {
+        self.0.invalidated()
+    }
+
+    fn recurrent_state(&mut self, layer: usize) -> Result<&mut RecurrentState, ContinuationError> {
+        self.0.recurrent_state(layer)
+    }
+
+    fn latent_state(&mut self, layer: usize) -> Result<&mut LatentKvRows, ContinuationError> {
+        self.0.latent_state(layer)
+    }
+}
 
 impl CanonicalKvState {
     /// Encode layers `0..max_layers.min(num_layers)` of this continuation state into a

@@ -1,6 +1,7 @@
 //! The [`TensorKeys`] slice of [`super::ModelArchitecture`].
 
 use super::ArchitectureCore;
+use crate::config::SourceLayout;
 
 /// Checkpoint tensor names: where each weight of a layer lives.
 pub trait TensorKeys: ArchitectureCore {
@@ -54,6 +55,12 @@ pub trait TensorKeys: ArchitectureCore {
         !self.has_lm_head() || self.config().tie_word_embeddings != Some(false)
     }
 
+    /// Whether the output head adds a learned bias to each logit. No key
+    /// states it, and a head that ships one nothing declares is refused.
+    fn output_head_bias(&self) -> bool {
+        false
+    }
+
     /// Learned positional-embedding tensor key, when the architecture uses
     /// absolute learned position embeddings added to the token embedding at
     /// the input (GPT-2). Architectures that use rotary or no positional
@@ -61,6 +68,15 @@ pub trait TensorKeys: ArchitectureCore {
     /// `ModelWeights::position_embed`.
     fn position_embed_key(&self) -> Option<&str> {
         None
+    }
+
+    /// How this family STORES its projections, when that is not the
+    /// canonical `[out, in]` layout: input-major (`Conv1D`) modules, fused
+    /// projections to split, and registered buffers that are not operands.
+    /// Normalised once at the inventory boundary (see
+    /// [`SourceLayout`]); the default derives nothing.
+    fn source_layout(&self) -> SourceLayout {
+        SourceLayout::default()
     }
 
     /// Final norm weight key.

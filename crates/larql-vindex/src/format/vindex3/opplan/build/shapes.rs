@@ -114,6 +114,10 @@ pub(super) fn expected_shape(
         | OperandRole::PostAttentionNorm
         | OperandRole::PreFfnNorm
         | OperandRole::PostFfnNorm
+        | OperandRole::PreAttentionNormBias
+        | OperandRole::PostAttentionNormBias
+        | OperandRole::PreFfnNormBias
+        | OperandRole::PostFfnNormBias
         | OperandRole::PreExpertsNorm
         | OperandRole::PostDenseFfnNorm
         | OperandRole::PostExpertsNorm
@@ -231,6 +235,8 @@ pub(super) fn expected_shape(
         OperandRole::MlaOutputGate => Some(vec![mla?.num_heads * mla?.v_head_dim, hidden]),
         OperandRole::FfnGate | OperandRole::FfnUp => Some(vec![intermediate, hidden]),
         OperandRole::FfnDown => Some(vec![hidden, intermediate]),
+        OperandRole::FfnUpBias => Some(vec![intermediate]),
+        OperandRole::FfnDownBias => Some(vec![hidden]),
         // Linear(hidden -> q_heads) for per-head scalar gate, or
         // Linear(hidden -> q_heads*head_dim) for per-element gate.
         OperandRole::AttnOutputGate => match gate_granularity {

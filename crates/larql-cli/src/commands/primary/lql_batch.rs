@@ -11,7 +11,7 @@ use larql_lql::ast::OverlayKind;
 use larql_lql::operations::{
     CausalGranularity, OrthogonalGranularity, SeqKlTeacher, SolveHeadDeltaOptions,
 };
-use larql_lql::{run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
+use larql_lql::{run_batch_structured_json_in as run_batch_json_in, Session, EXIT_ERROR, EXIT_OK};
 use serde_json::{json, Value};
 
 use super::lql_batch_parse::{

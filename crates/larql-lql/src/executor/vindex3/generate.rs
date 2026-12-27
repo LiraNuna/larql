@@ -2,8 +2,10 @@
 //! run, so the tokens a capture is taken along are the tokens INFER prints.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use larql_inference::layer_graph::generate::detok::Detokenizer;
+use larql_inference::layer_graph::generate::{resolve_stop_ids, StopIdsError};
 use larql_inference::vindex3::{continue_session, LogitsSession, SessionGeneration, Vindex3Session};
 use larql_inference::{EosConfig, SamplingConfig};
 use larql_vindex::format::vindex3::knowledge::KnowledgeOverlay;
@@ -53,9 +55,52 @@ pub struct GreedyBatchReport {
     pub elapsed_ms: f64,
 }
 
+/// The tokens a generation stops before, and what a reader must know about them.
+pub(crate) struct DeclaredStops {
+    /// The stop ids alone. The decode loop compares ids and never a token's text, so a stop left as a string
+    /// would stop nothing.
+    pub(crate) eos: EosConfig,
+    /// Set where the container declares no stop, or one the loop cannot honour.
+    pub(crate) note: Option<String>,
+}
+
+/// The stops the container at `path` declares, as the ids its tokenizer gives them. A container that declares
+/// none generates the full count, and the note says so; a tokenizer that does not load is an error.
+pub(crate) fn declared_stops(path: &Path) -> Result<DeclaredStops, LqlError> {
+    let stops = match resolve_stop_ids(path) {
+        Ok(stops) => stops,
+        // Not the error's own text: it names the container's path, and a capture's provenance and a server's
+        // answer carry this note to clients that are not told where the container is.
+        Err(StopIdsError::NoStops { .. }) => {
+            return Ok(DeclaredStops {
+                eos: EosConfig::empty(),
+                note: Some(
+                    "note: generation runs to the full count: the container declares no \
+                     end-of-sequence token its tokenizer has"
+                        .into(),
+                ),
+            })
+        }
+        Err(e @ StopIdsError::Tokenizer { .. }) => {
+            return Err(LqlError::exec("failed to resolve the stop tokens", e))
+        }
+    };
+    let note = (!stops.unresolved.is_empty()).then(|| {
+        format!(
+            "note: declared stop(s) not honoured, because none is a single token of the tokenizer: {}",
+            stops.unresolved.join(", ")
+        )
+    });
+    let eos = stops
+        .ids
+        .into_iter()
+        .fold(EosConfig::empty(), EosConfig::with_eos_id);
+    Ok(DeclaredStops { eos, note })
+}
+
 /// Batch-prefill `prompt_ids` into a continuation (reusing any cached shared prefix and active
 /// soft-prompt prefix), then continue greedily for up to `max_new` tokens, stopping before a
-/// built-in stop token. Returns the generated ids and their decoded text.
+/// token of `eos`. Returns the generated ids and their decoded text.
 pub(crate) fn greedy_generate(
     runtime: &V3Runtime,
     overlay: &KnowledgeOverlay,
@@ -63,8 +108,10 @@ pub(crate) fn greedy_generate(
     tokenizer: &Tokenizer,
     prompt_ids: &[u32],
     max_new: usize,
+    eos: &EosConfig,
 ) -> Result<(SessionGeneration, String), LqlError> {
-    let (ops, _, cache_key) = prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+    let (ops, overrides, cache_key) = prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+    super::confirm_patched_weights_ran(overrides.as_ref())?;
     let soft_prompt = prepared_cache.soft_prompt();
     let (mut kv, prefill_logits): (Box<dyn KvState>, Vec<f32>) = if let Some(ref wkey) = cache_key
         .filter(|_| !prompt_ids.is_empty() && prefix_cache::plan_supports_prefix_cache(runtime))
@@ -100,7 +147,7 @@ pub(crate) fn greedy_generate(
         )
         .map_err(|e| LqlError::exec("v3 prefill failed", e))?
         .logits
-        .ok_or_else(|| LqlError::Execution("the component carries no output head".into()))?;
+        .ok_or_else(|| LqlError::Execution("v3 prefill produced no logits".into()))?;
         (kv, logits)
     };
     let mut session =
@@ -114,7 +161,7 @@ pub(crate) fn greedy_generate(
         prefill_logits,
         max_new,
         SamplingConfig::greedy(),
-        &EosConfig::builtin(),
+        eos,
         |id| text.push_str(&detok.push(id)),
     )
     .map_err(|e| LqlError::exec("v3 decode failed", e))?;

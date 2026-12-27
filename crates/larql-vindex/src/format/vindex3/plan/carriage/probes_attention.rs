@@ -2,6 +2,7 @@
 
 use super::super::super::graph::policy::AttentionLayerPolicy;
 use super::super::super::graph::Component;
+use larql_models::config::PositionPolicy;
 use serde_json::{json, Value};
 
 #[allow(unused_imports)]
@@ -30,6 +31,95 @@ pub(super) fn probe_partial_rotary_factor(
         layers_in_scope(component, ctx)?.filter_map(|l| l.position.rotary_fraction());
     let first = fractions.next()?;
     fractions.all(|f| f == first).then(|| json!(first))
+}
+
+/// The rotated share of each head (`rotary_pct`): the partial rotary's
+/// fraction, or all of it on a layer whose rotary is whole. No answer for
+/// a layer that does not rotate.
+pub(super) fn probe_rotary_pct(component: &Component, ctx: &ProbeContext<'_>) -> Option<Value> {
+    const WHOLE_HEAD: f64 = 1.0;
+    let mut shares = layers_in_scope(component, ctx)?.map(|l| {
+        l.position
+            .rope_theta()
+            .map(|_| l.position.rotary_fraction().unwrap_or(WHOLE_HEAD))
+    });
+    let first = shares.next()??;
+    shares.all(|s| s == Some(first)).then(|| json!(first))
+}
+
+/// The rotated width every layer carries (`rotary_dim`); no answer for a
+/// layer whose rotary is not the interleaved one that states a width.
+pub(super) fn probe_rotary_dim(component: &Component, ctx: &ProbeContext<'_>) -> Option<Value> {
+    let mut widths = layers_in_scope(component, ctx)?.map(|l| match l.position {
+        PositionPolicy::InterleavedRope { rotary_dim, .. } => Some(rotary_dim),
+        _ => None,
+    });
+    let first = widths.next()??;
+    widths.all(|w| w == Some(first)).then(|| json!(first))
+}
+
+/// Whether both branches read the carrier entering the layer
+/// (`use_parallel_residual`).
+pub(super) fn probe_parallel_residual(
+    component: &Component,
+    _ctx: &ProbeContext<'_>,
+) -> Option<Value> {
+    let placement = component.execution.as_ref()?.norm.placement?;
+    use super::super::super::graph::NormPlacement;
+    Some(json!(matches!(
+        placement,
+        NormPlacement::PreParallel | NormPlacement::PreParallelShared
+    )))
+}
+
+/// Whether each norm acts on its branch's input (`do_layer_norm_before`).
+/// No answer for a placement that is neither of the two the key chooses
+/// between.
+pub(super) fn probe_norms_before(component: &Component, _ctx: &ProbeContext<'_>) -> Option<Value> {
+    use super::super::super::graph::NormPlacement;
+    match component.execution.as_ref()?.norm.placement? {
+        NormPlacement::PreOnly => Some(json!(true)),
+        NormPlacement::PostResidual => Some(json!(false)),
+        _ => None,
+    }
+}
+
+/// Whether the stack ends without a norm (`_remove_final_layer_norm`). A
+/// stack that norms its carrier builds none whatever the key says, so there
+/// the declared value is inert and answers for itself.
+pub(super) fn probe_final_norm_removed(
+    component: &Component,
+    ctx: &ProbeContext<'_>,
+) -> Option<Value> {
+    use super::super::super::graph::NormPlacement;
+    let norm = &component.execution.as_ref()?.norm;
+    if norm.placement? == NormPlacement::PostResidual {
+        return Some(ctx.declared.clone());
+    }
+    Some(json!(
+        norm.final_site == larql_models::config::FinalNorm::Absent
+    ))
+}
+
+/// The width of the token table (`word_embed_proj_dim`): the declared
+/// projected width, or the stack's own when nothing is projected.
+pub(super) fn probe_embedding_width(
+    component: &Component,
+    _ctx: &ProbeContext<'_>,
+) -> Option<Value> {
+    let head = component.execution.as_ref()?.head.as_ref()?;
+    Some(json!(head.projected_width.unwrap_or(component.hidden_size)))
+}
+
+/// Whether every attention and FFN projection is biased (`enable_bias`);
+/// no answer when the two halves disagree.
+pub(super) fn probe_every_projection_biased(
+    component: &Component,
+    _ctx: &ProbeContext<'_>,
+) -> Option<Value> {
+    let surface = component.execution.as_ref()?;
+    let attention = surface.attention.as_ref()?.attention_bias?;
+    (surface.ffn.as_ref()?.bias? == attention).then(|| json!(attention))
 }
 
 /// Whether the component carries judged attention-output-gate semantics.
@@ -547,4 +637,72 @@ pub(super) fn probe_residual_in_fp32(
     _ctx: &ProbeContext<'_>,
 ) -> Option<Value> {
     Some(json!(component.execution.as_ref()?.residual_in_fp32?))
+}
+
+/// Whether the attention scales QK^T at all (`scale_attn_weights`).
+pub(super) fn probe_scales_scores(component: &Component, _ctx: &ProbeContext<'_>) -> Option<Value> {
+    let attention = component.execution.as_ref()?.attention.as_ref()?;
+    Some(json!(
+        attention.score_scale != larql_models::config::UNSCALED_SCORES
+    ))
+}
+
+/// The learned input position table's declared row count. A stack that
+/// rotates every layer and has no table (GPT-J) sizes nothing by it: there
+/// it is the serving bound `max_position_embeddings` is, and two
+/// checkpoints differing only here compute the same logits. The declared
+/// value then answers for itself.
+pub(super) fn probe_input_position_rows(
+    component: &Component,
+    ctx: &ProbeContext<'_>,
+) -> Option<Value> {
+    let head = component.execution.as_ref()?.head.as_ref()?;
+    if let Some(table) = head.input_position {
+        return Some(json!(table.max_positions()));
+    }
+    let layers = component.attention.as_ref()?;
+    let rotates = |l: &AttentionLayerPolicy| l.position.rope_theta().is_some();
+    (!layers.is_empty() && layers.iter().all(rotates)).then(|| ctx.declared.clone())
+}
+
+/// The built per-layer spans in GPT-Neo's vocabulary (`global` / `local`);
+/// `None` when a layer is neither, which then cannot agree with a GPT-Neo
+/// declaration.
+fn gpt_neo_words(component: &Component) -> Option<Vec<&'static str>> {
+    use super::super::super::graph::policy::AttentionSpan;
+    use larql_models::config::layer_types::{GPT_NEO_GLOBAL, GPT_NEO_LOCAL};
+    component
+        .attention
+        .as_ref()?
+        .iter()
+        .map(|l| match l.span {
+            Some(AttentionSpan::Full) => Some(GPT_NEO_GLOBAL),
+            Some(AttentionSpan::Sliding) => Some(GPT_NEO_LOCAL),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `attention_layers`, read back off the built spans.
+pub(super) fn probe_gpt_neo_attention_layers(
+    component: &Component,
+    _ctx: &ProbeContext<'_>,
+) -> Option<Value> {
+    Some(json!(gpt_neo_words(component)?))
+}
+
+/// `attention_types`: its expansion against the built spans. Agreement
+/// answers in the declaration's own run-length spelling; disagreement
+/// answers with the expansion the graph DID build, so the finding shows
+/// both sides.
+pub(super) fn probe_gpt_neo_attention_types(
+    component: &Component,
+    ctx: &ProbeContext<'_>,
+) -> Option<Value> {
+    let built = gpt_neo_words(component)?;
+    let declared = larql_models::config::layer_types::expand_attention_types(ctx.declared);
+    match declared {
+        Some(words) if words == built => Some(ctx.declared.clone()),
+        _ => Some(json!(built)),
+    }
 }

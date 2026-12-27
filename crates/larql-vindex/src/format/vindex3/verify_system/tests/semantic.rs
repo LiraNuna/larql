@@ -47,7 +47,7 @@ fn a_mutated_persisted_attention_window_is_caught() {
         .find(|c| c["id"] == "target")
         .unwrap();
     component["attention"][0]["window"] = serde_json::json!(32);
-    std::fs::write(&graph_path, graph.to_string()).unwrap();
+    crate::format::vindex3::fixtures::replace_graph(&graph_path, graph.to_string());
 
     let verification = verify_system(&system.named, system.container.path()).unwrap();
     assert!(!verification.verified);
@@ -95,7 +95,7 @@ fn a_mutated_persisted_attention_scale_is_caught() {
         .find(|c| c["id"] == "target")
         .unwrap();
     component["execution"]["attention"]["query_scale"] = serde_json::json!(1.0);
-    std::fs::write(&graph_path, graph.to_string()).unwrap();
+    crate::format::vindex3::fixtures::replace_graph(&graph_path, graph.to_string());
 
     let verification = verify_system(&system.named, system.container.path()).unwrap();
     assert!(!verification.verified);
@@ -148,7 +148,7 @@ fn link_two_reports_unmatchable_components_directly() {
     let plan = crate::format::vindex3::plan::plan_system(&system.named);
 
     let orphan_rows =
-        crate::format::vindex3::verify_system::semantic::resolved_vs_graph(&[], &plan.graph);
+        crate::format::vindex3::verify_system::semantic::resolved_vs_graph(&[], &plan.graph, None);
     assert!(orphan_rows
         .iter()
         .all(|c| !c.pass && c.subject.ends_with(".source_artifact")));
@@ -157,8 +157,11 @@ fn link_two_reports_unmatchable_components_directly() {
     for nested in &mut renamed[0].1.nested_components {
         nested.name = "camera".to_string();
     }
-    let rows =
-        crate::format::vindex3::verify_system::semantic::resolved_vs_graph(&renamed, &plan.graph);
+    let rows = crate::format::vindex3::verify_system::semantic::resolved_vs_graph(
+        &renamed,
+        &plan.graph,
+        None,
+    );
     let vision = rows
         .iter()
         .find(|c| c.subject == "vision.topology")

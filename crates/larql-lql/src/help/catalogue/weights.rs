@@ -94,8 +94,8 @@ pub(super) static REMOVE_DIRECTION: StatementHelp = StatementHelp {
     aliases: &["REMOVE INPUT DIRECTION"],
     group: HelpGroup::Weights,
     syntax: &[
-        "REMOVE DIRECTION \"<operand.json | vec.npy>\" FROM \"<tensor>\" {COLUMNS (<n>, <lo>..<hi>, ...) | HEAD <h> | HEADS (...)} SCALE <number> NUMERICS \"<profile>\";",
-        "REMOVE INPUT DIRECTION \"<operand.json | vec.npy>\" FROM \"<tensor>\" {ROWS (<n>, <lo>..<hi>, ...) | HEAD <h> | HEADS (...)} SCALE <number> NUMERICS \"<profile>\";",
+        "REMOVE DIRECTION \"<operand.json | vec.npy>\" FROM \"<tensor>\" {COLUMNS (<n>, ...) | HEAD <n> | HEADS (<n>, ...)} SCALE <number> NUMERICS \"<profile>\";",
+        "REMOVE INPUT DIRECTION \"<operand.json | vec.npy>\" FROM \"<tensor>\" {ROWS (<n>, ...) | HEAD <n> | HEADS (<n>, ...)} SCALE <number> NUMERICS \"<profile>\";",
     ],
     does: &[
         "Stages the removal of a direction from one stored BF16 matrix:",
@@ -212,9 +212,9 @@ pub(super) static PATCH_UNIT: StatementHelp = StatementHelp {
     aliases: &["PATCH HEAD", "PATCH COLUMN", "PATCH NEURON", "PATCH CHANNEL"],
     group: HelpGroup::Weights,
     syntax: &[
-        "PATCH {HEAD <h> | HEADS (<h>, ...)} AT LAYER <l> SCALE <number>;",
-        "PATCH {COLUMN <c> | COLUMNS (<c>, ...) | NEURON <c> | NEURONS (<c>, ...)} AT LAYER <l> SCALE <number>;",
-        "PATCH {CHANNEL <c> | CHANNELS (<c>, ...)} AT LAYER <l> SCALE <number>;",
+        "PATCH {HEAD <n> | HEADS (<n>, ...)} AT LAYER <layer> SCALE <number>;",
+        "PATCH {COLUMN <n> | COLUMNS (<n>, ...) | NEURON <n> | NEURONS (<n>, ...)} AT LAYER <layer> SCALE <number>;",
+        "PATCH {CHANNEL <n> | CHANNELS (<n>, ...)} AT LAYER <layer> SCALE <number>;",
     ],
     does: &[
         "Stages an exact BF16 counterfactual scaling/ablation op (W[:, c] <- RNE_bf16(scale * W[:, c]),",
@@ -253,7 +253,7 @@ pub(super) static PROJECT_OUT: StatementHelp = StatementHelp {
     aliases: &["NULLSPACE PROJECTION"],
     group: HelpGroup::Weights,
     syntax: &[
-        "PROJECT OUT [DELTA] {\"<tok_a>\" | ID <id_a>} - {\"<tok_b>\" | ID <id_b>} [ON | AT] LAYERS (<n>, <lo>..<hi>, ...) [TARGET {W2 | O_PROJ | CONV_OUT | ALL}] [SCALE <number>];",
+        "PROJECT OUT [DELTA] {\"<tok_a>\" | ID <id>} - {\"<tok_b>\" | ID <id>} [ON | AT] LAYERS (<n>, ...) [TARGET {W2 | O_PROJ | CONV_OUT | ALL}] [SCALE <number>];",
     ],
     does: &[
         "Stages an exact sandwich-norm-aware rank-1 nullspace projection removing the logit",

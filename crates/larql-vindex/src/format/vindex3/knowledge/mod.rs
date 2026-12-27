@@ -43,6 +43,7 @@
 //! conformance fixtures this rung gates on; lazy/memoised annotation
 //! for large containers is deliberately later, perf-shaped work.
 
+pub mod compose_target;
 pub mod external_overlay;
 mod external_overlay_io;
 pub mod install_snapshot;
@@ -66,6 +67,7 @@ mod top_token_search;
 #[cfg(test)]
 mod tests;
 
+pub use compose_target::{check_patch_compose_targets, compose_ffn, ComposeFfn};
 pub use external_overlay::{
     load_lora_overlay, load_safetensors_overlay, ExternalOverlaySummary, ExternalWeightOverlay,
 };
@@ -139,8 +141,12 @@ pub struct KnowledgeView {
     /// Largest dense FFN width — the browse surface's
     /// "intermediate size" (per-layer counts come from the gate rows).
     max_features: usize,
-    /// Role `embedding`: `[vocab, hidden]`.
+    /// Role `embedding`: `[vocab, hidden]`, each token as it enters the
+    /// stack.
     embedding: Array2<f32>,
+    /// `[vocab, hidden]`: what reads the stack back into tokens, when a
+    /// projection makes it differ from `embedding`.
+    readout: Option<Array2<f32>>,
     embed_scale: f32,
     vocab_size: usize,
     /// Lazily decoded vocabulary + probe indices for exact branch-and-bound
@@ -162,8 +168,20 @@ impl KnowledgeView {
                 "component carries no embedding op — role `embedding` is unbound".to_string(),
             )
         })?;
-        let hidden = embedding_op.table.shape[1];
-        let embedding = matrix(store, &embedding_op.table)?;
+        let hidden = embedding_op.stream_width();
+        let mut embedding = matrix(store, &embedding_op.table)?;
+        // A table of another width meets the stack through one projection
+        // on the way in and another on the way out.
+        let head_projection = plan
+            .output
+            .as_ref()
+            .and_then(|output| output.input_projection.as_ref());
+        let readout = head_projection
+            .map(|projection| Ok::<_, VindexError>(embedding.dot(&matrix(store, projection)?)))
+            .transpose()?;
+        if let Some(projection) = &embedding_op.projection {
+            embedding = embedding.dot(&matrix(store, projection)?.t());
+        }
         let embed_scale = embedding_op.scale.unwrap_or(1.0);
 
         let mut layers = Vec::with_capacity(plan.layers.len());
@@ -197,6 +215,7 @@ impl KnowledgeView {
             max_features,
             vocab_size: embedding_op.vocab_size,
             embedding,
+            readout,
             embed_scale,
             vocab_probes: std::cell::OnceCell::new(),
         })
@@ -247,7 +266,7 @@ impl KnowledgeView {
             return None;
         }
         annotate_feature(
-            &self.embedding,
+            self.readout(),
             &knowledge.down.column(feature).to_owned(),
             &self.tokenizer,
         )
@@ -286,7 +305,7 @@ impl KnowledgeView {
         let mut output = Vec::with_capacity(features.len());
         for batch in features.chunks(BATCH) {
             let selected = knowledge.down.select(Axis(1), batch);
-            let logits = self.embedding.dot(&selected);
+            let logits = self.readout().dot(&selected);
             let tokenizer = &self.tokenizer;
             let batch_metas: Vec<Option<FeatureMeta>> = (0..batch.len())
                 .into_par_iter()
@@ -310,7 +329,7 @@ impl KnowledgeView {
         // Capture only Sync pieces in the parallel closure (the cell
         // itself is not shareable across threads).
         let down = &knowledge.down;
-        let embedding = &self.embedding;
+        let embedding = self.readout();
         let tokenizer = &self.tokenizer;
         Some(knowledge.metas.get_or_init(|| {
             use rayon::prelude::*;
@@ -371,6 +390,11 @@ impl KnowledgeView {
             }
         }
         results
+    }
+
+    /// The rows a feature's output is ranked against.
+    fn readout(&self) -> &Array2<f32> {
+        self.readout.as_ref().unwrap_or(&self.embedding)
     }
 
     /// Role `embedding` with its scale — the entity/query vector

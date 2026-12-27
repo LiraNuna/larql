@@ -20,6 +20,7 @@
 
 pub mod accounting;
 pub mod address;
+mod alibi;
 pub mod attention_residual;
 pub mod attested_fidelity;
 pub mod backend;
@@ -37,15 +38,22 @@ pub mod dense_rows;
 pub mod device;
 pub mod device_refusal;
 pub mod down_input_capture;
+mod edge_rule;
 mod experts;
 pub mod ffn_restore;
 pub mod fidelity_carriage;
+pub mod fixed_edge;
 pub mod gated_delta;
 pub mod head_replay;
 pub mod hyper_connection;
 pub mod identity;
 pub mod intervene;
+pub mod intervene_expr;
+pub mod intervene_file;
 pub mod intervene_heads;
+pub mod intervene_points;
+pub mod intervene_rows;
+pub mod intervene_rows_file;
 pub mod intervene_short_conv;
 pub mod kda;
 #[cfg(all(feature = "gpu", target_os = "macos"))]
@@ -107,6 +115,7 @@ use rayon::prelude::*;
 
 mod attention_ops;
 mod batch_site;
+mod exit_demand;
 mod layer_exec;
 mod position_exits;
 pub(crate) mod position_logits;

@@ -111,6 +111,7 @@ impl Norms for MuseGlimmerArch {
         Some(EmbeddingNorm {
             kind: self.norm_type(),
             eps: self.norm_eps() as f64,
+            affine: false,
         })
     }
 }

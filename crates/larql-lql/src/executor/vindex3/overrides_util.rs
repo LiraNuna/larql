@@ -18,7 +18,7 @@ use crate::error::LqlError;
 /// - `Full`: full `[seq_len][hidden]` residual rows at layer `rl` (may still reuse a cached
 ///   prefix KV snapshot in `PrefixStateCache`).
 /// - `SuffixWithKv`: only the `prompt_ids[prefix_len..]` residual rows at layer `rl`, paired
-///   with the exact `CanonicalKvState` at `seq_len == prefix_len` already populated through
+///   with the exact `PrefixContinuation` at `seq_len == prefix_len` already populated through
 ///   layers `>= rl` (captured directly during Stage-1 prefix-trie execution).
 #[derive(Clone)]
 pub(crate) enum DlaResumeCheckpoint {
@@ -26,7 +26,7 @@ pub(crate) enum DlaResumeCheckpoint {
     SuffixWithKv {
         prefix_len: usize,
         suffix_rows: Vec<Vec<f32>>,
-        kv_at_prefix: Box<larql_kv::CanonicalKvState>,
+        kv_at_prefix: Box<larql_kv::PrefixContinuation>,
         emb_last: Option<Vec<f32>>,
         post_attn_last: Vec<Vec<f32>>,
         post_layer_last: Vec<Vec<f32>>,

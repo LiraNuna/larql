@@ -24,7 +24,7 @@
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use larql_lql::{run_batch_json_in, Session};
+use larql_lql::{run_batch_structured_json_in as run_batch_json_in, Session};
 use serde_json::{json, Value};
 
 use super::lql_batch::exec_probe;
@@ -108,7 +108,7 @@ fn rpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
 }
 
 pub fn run(args: ServeStdioArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let mut session = lql_session::session_with(args.representation_source.as_deref())?;
+    let mut session = lql_session::session_with(args.representation_source.as_deref(), None)?;
     let mut current_rep = args
         .representation_source
         .clone()

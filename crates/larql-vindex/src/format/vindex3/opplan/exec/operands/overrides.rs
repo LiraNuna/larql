@@ -1,10 +1,12 @@
 //! Logical edits and whole-operand replacements over a store's operands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::super::super::OperandRef;
+use super::super::prepared::PreparedOperands;
+use super::edit_identity::{EditHasher, EditIdentity};
 use super::{next_identity, OperandStore, RawOperand, DTYPE_BF16};
 use crate::error::VindexError;
 use crate::format::vindex3::represent::nvfp4_pack::DTYPE_NVFP4;
@@ -128,6 +130,8 @@ pub struct OperandOverrides {
     /// derived artefact — a [`PreparedOperands`](super::super::prepared::PreparedOperands)
     /// image — say whether it still describes these edits.
     generation: u64,
+    /// Computed when first asked for, and dropped by every mutation.
+    identity: OnceLock<EditIdentity>,
 }
 
 impl Default for OperandOverrides {
@@ -137,6 +141,7 @@ impl Default for OperandOverrides {
             replacements: BTreeMap::new(),
             id: next_identity(),
             generation: 0,
+            identity: OnceLock::new(),
         }
     }
 }
@@ -153,6 +158,7 @@ impl Clone for OperandOverrides {
             replacements: self.replacements.clone(),
             id: next_identity(),
             generation: self.generation,
+            identity: self.identity.clone(),
         }
     }
 }
@@ -172,13 +178,42 @@ impl OperandOverrides {
         (self.id, self.generation)
     }
 
+    /// What these edits are, by content: equal for equal edits in any set and
+    /// any process, where [`Self::version`] only says whether one set moved.
+    pub fn identity(&self) -> EditIdentity {
+        self.identity
+            .get_or_init(|| self.compute_identity())
+            .clone()
+    }
+
+    fn compute_identity(&self) -> EditIdentity {
+        let mut hasher = EditHasher::new();
+        let operands: BTreeSet<_> = self.edits.keys().chain(self.replacements.keys()).collect();
+        for operand in operands {
+            hasher.operand(&operand.0, &operand.1);
+            if let Some(r) = self.replacements.get(operand) {
+                hasher.replacement(r.label(), r.shape(), r.bytes());
+            }
+            for edit in self.edits.get(operand).into_iter().flatten() {
+                hasher.edit(edit);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Every mutation goes through here: what was derived is out of date.
+    fn touch(&mut self) {
+        self.generation += 1;
+        self.identity = OnceLock::new();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.edits.is_empty() && self.replacements.is_empty()
     }
 
     /// Record one edit for an operand; edits apply in insertion order.
     pub fn push(&mut self, operand: &OperandRef, edit: OperandEdit) {
-        self.generation += 1;
+        self.touch();
         self.edits.entry(key(operand)).or_default().push(edit);
     }
 
@@ -189,7 +224,7 @@ impl OperandOverrides {
     /// Install a completed immutable NVFP4 pack for sequential offline capture.
     /// Subsequent logical edits still apply after this replacement.
     pub(crate) fn replace_nvfp4(&mut self, operand: &OperandRef, region: WeightRegion) {
-        self.generation += 1;
+        self.touch();
         self.replacements.insert(
             key(operand),
             Replacement::Nvfp4Pack {
@@ -244,7 +279,7 @@ impl OperandOverrides {
                 operand.shape
             )));
         }
-        self.generation += 1;
+        self.touch();
         self.replacements.insert(
             key(operand),
             Replacement::Bf16(PatchedBf16 {
@@ -304,6 +339,24 @@ impl OperandOverrides {
             "patched weights were not executed: {} loaded from the container, not from the patched bytes",
             names.join(", ")
         )))
+    }
+
+    /// Count `prepared`'s reads as this set's: an execution over an image
+    /// prepared earlier reads no operand again. Refused unless the image was
+    /// compiled with exactly these edits.
+    pub fn credit_reads_of(&self, prepared: &PreparedOperands) -> Result<(), VindexError> {
+        let edits = (!self.is_empty()).then(|| self.identity());
+        if prepared.edits() != edits.as_ref() {
+            return Err(VindexError::Parse(
+                "this image was not prepared with these edits, so it cannot answer for them".into(),
+            ));
+        }
+        for replacement in self.replacements.values() {
+            if let Replacement::Bf16(patched) = replacement {
+                patched.read.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(())
     }
 
     /// The replacement standing on `operand`, checked against the shape execution asks for.

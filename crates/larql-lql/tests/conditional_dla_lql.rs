@@ -7,7 +7,7 @@ use std::path::Path;
 
 use larql_lql::ast::{Statement, ThresholdOp};
 use larql_lql::operations::{CaptureLayers, ConditionalDlaSpec, DlaTarget};
-use larql_lql::{parse, run_batch_json_in, Session};
+use larql_lql::{parse, run_batch_structured_json_in as run_batch_json_in, Session};
 use larql_vindex::format::vindex3::encode::checkpoint::encode_checkpoint;
 use larql_vindex::format::vindex3::fixtures::{lcg_values, norm_values, ShardBuilder};
 

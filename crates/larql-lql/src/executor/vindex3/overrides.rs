@@ -620,6 +620,34 @@ pub(crate) fn prepared_operands_for_session(
     cache: &PreparedCache,
 ) -> Result<SessionPrepared, LqlError> {
     let overrides = execution_overrides(runtime, overlay)?;
+    if runtime.residency().is_some() {
+        let ops = runtime
+            .prepared_image(overrides.as_ref())
+            .map_err(|e| LqlError::exec("prepare operands failed", e))?;
+        confirm_patched_weights_ran(overrides.as_ref())?;
+        let key = if overlay.has_vector_state() {
+            None
+        } else {
+            let mut patched_tensors: Vec<(String, String)> = match overlay.live_weights() {
+                Ok(Some(view)) => view
+                    .tensors()
+                    .iter()
+                    .map(|t| (t.tensor.clone(), t.sha256.clone()))
+                    .collect(),
+                Ok(None) => Vec::new(),
+                Err(refusal) => {
+                    return Err(LqlError::Execution(format!(
+                        "refused: stored-weight ops are pending in this session and cannot be executed, \
+                         and the stored weights will not be executed in their place: {refusal}"
+                    )));
+                }
+            };
+            patched_tensors.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            Some(PreparedCacheKey { patched_tensors })
+        };
+        return Ok((ops, overrides, key));
+    }
+
     if overlay.has_vector_state() {
         let source = match &overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
@@ -661,6 +689,10 @@ pub(crate) fn prepared_operands_for_session(
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
+            if let Some(ov) = overrides.as_ref() {
+                ov.credit_reads_of(base)
+                    .map_err(|e| LqlError::exec("confirm patched weights failed", e))?;
+            }
             return Ok((Arc::clone(base), overrides, Some(key)));
         }
         let ops = Arc::new(
@@ -681,6 +713,10 @@ pub(crate) fn prepared_operands_for_session(
     {
         let mut guard = cache.patched.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.as_ref().filter(|e| e.key == key) {
+            if let Some(ov) = overrides.as_ref() {
+                ov.credit_reads_of(&entry.operands)
+                    .map_err(|e| LqlError::exec("confirm patched weights failed", e))?;
+            }
             return Ok((Arc::clone(&entry.operands), overrides, Some(key)));
         }
         *guard = None;

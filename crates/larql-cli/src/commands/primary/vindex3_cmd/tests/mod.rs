@@ -9,6 +9,7 @@ mod exec_resume;
 mod execution_evidence;
 mod generate;
 mod instance_evidence;
+mod intervention_rows;
 mod lowerings;
 mod measure;
 mod model_names;
@@ -17,6 +18,7 @@ mod pending_output;
 mod prefill_dump;
 mod realizations;
 mod representation_source_default;
+mod requantised_notice;
 mod residency_admission;
 mod residency_faults;
 mod residency_record;
@@ -215,8 +217,30 @@ fn verify_round_trips_an_encoded_fixture() {
         artifacts: vec![dir.path().to_path_buf()],
         container: out,
         json: true,
+        capability: None,
     }))
     .expect("an untouched encode must verify");
+}
+
+/// The table output also lists what the source could not vouch for.
+#[test]
+fn verify_accepts_a_container_that_carries_a_file_the_source_cannot_check() {
+    let dir = fixture_dir(true);
+    let out = dir.path().join("container");
+    run(Vindex3Command::Encode(EncodeArgs {
+        capability: None,
+        artifacts: vec![dir.path().to_path_buf()],
+        output: out.clone(),
+    }))
+    .unwrap();
+    std::fs::write(out.join("tokenizer.json"), "{}").unwrap();
+    run(Vindex3Command::Verify(VerifyArgs {
+        artifacts: vec![dir.path().to_path_buf()],
+        container: out,
+        json: false,
+        capability: None,
+    }))
+    .expect("an uncompared sidecar is reported, not a failure");
 }
 
 #[test]
@@ -243,6 +267,7 @@ fn verify_exits_nonzero_on_a_corrupted_container() {
         artifacts: vec![dir.path().to_path_buf()],
         container: out,
         json: false,
+        capability: None,
     }))
     .unwrap_err();
     assert!(err.to_string().contains("NOT verified"), "{err}");
@@ -274,7 +299,7 @@ fn execution_complete_gate_passes_then_refuses_a_stripped_graph() {
     for component in graph["components"].as_array_mut().unwrap() {
         component.as_object_mut().unwrap().remove("execution");
     }
-    std::fs::write(&graph_path, graph.to_string()).unwrap();
+    larql_vindex::format::vindex3::fixtures::replace_graph(&graph_path, graph.to_string());
     let err = run(Vindex3Command::Inspect(inspect_args(&out))).unwrap_err();
     assert!(err.to_string().contains("not executable"), "{err}");
 }
@@ -352,11 +377,12 @@ fn verify_prints_semantic_failures_on_a_tampered_graph() {
     let mut graph: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&graph_path).unwrap()).unwrap();
     graph["components"][0]["hidden_size"] = serde_json::json!(9999);
-    std::fs::write(&graph_path, graph.to_string()).unwrap();
+    larql_vindex::format::vindex3::fixtures::replace_graph(&graph_path, graph.to_string());
     let err = run(Vindex3Command::Verify(VerifyArgs {
         artifacts: vec![dir.path().to_path_buf()],
         container: out,
         json: false,
+        capability: None,
     }))
     .unwrap_err();
     assert!(err.to_string().contains("NOT verified"), "{err}");
@@ -393,7 +419,7 @@ fn ops_refusals_and_bad_layer_exit_nonzero() {
     for component in graph["components"].as_array_mut().unwrap() {
         component.as_object_mut().unwrap().remove("execution");
     }
-    std::fs::write(&graph_path, graph.to_string()).unwrap();
+    larql_vindex::format::vindex3::fixtures::replace_graph(&graph_path, graph.to_string());
     let err = run(Vindex3Command::Ops(OpsArgs {
         container: out,
         component: "target".to_string(),

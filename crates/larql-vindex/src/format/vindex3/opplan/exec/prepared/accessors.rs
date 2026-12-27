@@ -2,7 +2,7 @@
 
 use super::super::super::{ComponentOpPlan, LayerAttention, LayerFfn, OutputOp};
 use super::super::accounting::ResidencyBudget;
-use super::super::backend::{NormCall, PlanBackend, ProjectCall};
+use super::super::backend::{PlanBackend, ProjectCall};
 use super::super::experts::FfnOperands;
 use super::super::lowering::{LoweringIdentity, LoweringRegistry};
 use super::super::operands::OperandSource;
@@ -10,6 +10,8 @@ use super::super::weights::LoadedWeight;
 use crate::error::VindexError;
 use larql_models::config::{HyperConnection, ResidualTopology};
 
+use super::head_bias::HeadBias;
+use super::width_projection::WidthProjection;
 #[allow(unused_imports)]
 use super::*;
 
@@ -309,14 +311,18 @@ impl PreparedOperands {
         final_hidden: &[f32],
     ) -> Result<Option<Vec<f32>>, VindexError> {
         match self.output() {
-            Some((output, weight)) => Ok(Some(backend.output_head(
-                weight.slice(),
-                output.projection.shape[0],
-                self.hidden(),
-                final_hidden,
-                output.multiplier,
-                output.softcapping,
-            )?)),
+            Some((output, weight)) => {
+                let read = self.project_for_head(backend, final_hidden)?;
+                let logits = backend.output_head(
+                    weight.slice(),
+                    output.projection.shape[0],
+                    self.head_width(),
+                    &read,
+                    output.multiplier,
+                    output.softcapping,
+                )?;
+                Ok(Some(HeadBias::apply(self.head_bias.as_ref(), logits)))
+            }
             None => Ok(None),
         }
     }
@@ -462,6 +468,34 @@ impl PreparedOperands {
             })
     }
 
+    /// Refuse token ids this image cannot embed, or positions it cannot encode,
+    /// before anything runs on them: `tokens` sit at `base` onwards.
+    pub(in super::super) fn admit_tokens(
+        &self,
+        tokens: &[u32],
+        base: usize,
+    ) -> Result<(), VindexError> {
+        let table = self.embed_table().ok_or_else(|| {
+            VindexError::Parse(
+                "this prepared image carries no embedding table — a layer-range slice \
+                 consumes hidden states, not token ids"
+                    .into(),
+            )
+        })?;
+        let rows = table.len().checked_div(self.token_width()).unwrap_or(0);
+        if let Some(token) = tokens.iter().find(|token| **token as usize >= rows) {
+            return Err(VindexError::Parse(format!(
+                "token id {token} is outside the embedding table"
+            )));
+        }
+        if let Some(rows) = self.input_position_rows() {
+            if tokens.len() > rows.saturating_sub(base) {
+                return Err(past_position_table(base.max(rows), rows));
+            }
+        }
+        Ok(())
+    }
+
     /// The declared embedding operation, including its scale and optional norm.
     /// Shared by local token execution and distributed coordinators.
     pub fn embed_token<B: PlanBackend + ?Sized>(
@@ -469,6 +503,7 @@ impl PreparedOperands {
         plan: &ComponentOpPlan,
         backend: &B,
         token: u32,
+        position: usize,
     ) -> Result<Vec<f32>, VindexError> {
         let embedding = plan
             .embedding
@@ -477,23 +512,87 @@ impl PreparedOperands {
         let table = self.embed_table().ok_or_else(|| {
             VindexError::Parse("this prepared image has no embedding table".into())
         })?;
-        let hidden = self.hidden();
-        if hidden == 0 || token as usize >= table.len() / hidden {
-            return Err(VindexError::Parse(format!(
-                "token id {token} is outside the embedding table"
-            )));
-        }
-        let mut row = backend.embed(table, hidden, token, embedding.scale);
-        if let Some(norm) = embedding.norm {
-            row = backend.norm(NormCall {
-                kind: norm.kind,
-                x: &row,
-                weight: &[],
-                weight_offset: 0.0,
-                eps: norm.eps,
-            });
-        }
+        self.admit_tokens(&[token], position)?;
+        let mut row = self.lookup_token(backend, table, token, embedding.scale)?;
+        self.add_input_position(backend, &mut row, position)?;
         Ok(row)
+    }
+
+    /// One token's row of `table` as it enters the stack, before its
+    /// position row: scaled, then normed, then projected to the stack's
+    /// width — each where the plan declares it.
+    pub(in super::super) fn lookup_token<B: PlanBackend + ?Sized>(
+        &self,
+        backend: &B,
+        table: &[f32],
+        token: u32,
+        scale: Option<f32>,
+    ) -> Result<Vec<f32>, VindexError> {
+        let mut row = backend.embed(table, self.token_width(), token, scale);
+        if let Some(norm) = &self.embedding_norm {
+            row = norm.apply(backend, &row);
+        }
+        match &self.input_projection {
+            Some(projection) => projection.apply(backend, &row),
+            None => Ok(row),
+        }
+    }
+
+    /// Width of one row of the token table.
+    fn token_width(&self) -> usize {
+        self.input_projection
+            .as_ref()
+            .map_or(self.hidden, WidthProjection::in_dim)
+    }
+
+    /// Width of the vector the output head reads.
+    fn head_width(&self) -> usize {
+        self.output_projection
+            .as_ref()
+            .map_or(self.hidden, WidthProjection::out_dim)
+    }
+
+    /// The normed carrier at the head's width.
+    fn project_for_head<'x, B: PlanBackend + ?Sized>(
+        &self,
+        backend: &B,
+        normed: &'x [f32],
+    ) -> Result<std::borrow::Cow<'x, [f32]>, VindexError> {
+        match &self.output_projection {
+            Some(projection) => Ok(projection.apply(backend, normed)?.into()),
+            None => Ok(normed.into()),
+        }
+    }
+
+    /// How many rows the learned input position table holds, when the plan
+    /// declares one (GPT-2, GPT-Neo): the first position with no encoding.
+    /// `None` on a plan without a position table.
+    pub fn input_position_rows(&self) -> Option<usize> {
+        let table = self.position_table.as_ref()?;
+        Some(table.len().checked_div(self.hidden()).unwrap_or(0))
+    }
+
+    /// Add the learned input position row for `position`, when the plan
+    /// declares a position table — after the embedding's scale and norm,
+    /// as `h0 = embed(token) + table[position]`. A position past the
+    /// table's last row refuses: it has no learned encoding, and wrapping
+    /// or clamping would run a different model.
+    pub(in super::super) fn add_input_position<B: PlanBackend + ?Sized>(
+        &self,
+        backend: &B,
+        row: &mut [f32],
+        position: usize,
+    ) -> Result<(), VindexError> {
+        let Some(table) = &self.position_table else {
+            return Ok(());
+        };
+        let hidden = self.hidden();
+        let rows = table.len().checked_div(hidden).unwrap_or(0);
+        if position >= rows {
+            return Err(past_position_table(position, rows));
+        }
+        backend.residual_add(row, &table[position * hidden..(position + 1) * hidden]);
+        Ok(())
     }
 
     /// PREC-DIAG-1 E0b: choose how every softmax layer of this image
@@ -568,14 +667,15 @@ impl PreparedOperands {
             .output
             .as_deref()
             .expect("normalization requires an output head");
-        backend.output_head(
+        let logits = backend.output_head(
             weight.slice(),
             op.projection.shape[0],
-            self.hidden,
-            &normalized,
+            self.head_width(),
+            &self.project_for_head(backend, &normalized)?,
             op.multiplier,
             op.softcapping,
-        )
+        )?;
+        Ok(HeadBias::apply(self.head_bias.as_ref(), logits))
     }
 
     /// Gather declared vocabulary rows from the output head in the exact
@@ -589,14 +689,17 @@ impl PreparedOperands {
             .output
             .as_deref()
             .ok_or_else(|| VindexError::Parse("prepared slice has no output head".into()))?;
-        SelectedOutputHead::gather(
+        // Refuses an id outside the vocabulary, so the bias has its row.
+        let mut selected = SelectedOutputHead::gather(
             weight.slice(),
             op.projection.shape[0],
-            self.hidden,
+            self.head_width(),
             token_ids,
             op.multiplier,
             op.softcapping,
-        )
+        )?;
+        selected.bias = self.head_bias.as_ref().and_then(|b| b.select(token_ids));
+        Ok(selected)
     }
 
     /// Read an already reduced carrier against a previously gathered output
@@ -610,20 +713,21 @@ impl PreparedOperands {
         carrier: &[f32],
         head: &SelectedOutputHead,
     ) -> Result<Vec<f32>, VindexError> {
-        if head.hidden != self.hidden {
+        if head.hidden != self.head_width() {
             return Err(VindexError::Parse(
                 "selected output head and prepared carrier widths differ".into(),
             ));
         }
         let normalized = self.normalize_carrier_for_readout(backend, carrier)?;
-        backend.output_head(
+        let logits = backend.output_head(
             head.projection.slice(),
             head.token_ids.len(),
-            self.hidden,
-            &normalized,
+            self.head_width(),
+            &self.project_for_head(backend, &normalized)?,
             head.multiplier,
             head.softcapping,
-        )
+        )?;
+        Ok(HeadBias::apply(head.bias.as_ref(), logits))
     }
 
     /// The exact prepared final-norm input to the output head, for a vocabulary
@@ -729,4 +833,12 @@ impl PreparedOperands {
     pub fn carries_attention_residual(&self) -> bool {
         self.attention_residual_block_size().is_some()
     }
+}
+
+/// The refusal of a position a learned position table has no row for.
+pub(in super::super) fn past_position_table(position: usize, rows: usize) -> VindexError {
+    VindexError::Parse(format!(
+        "position {position} is past the learned position table's {rows} rows — \
+         the model has no encoding for it"
+    ))
 }

@@ -154,7 +154,8 @@ pub enum ExecBackend {
     MetalNvfp4Ffn,
     /// VINDEX3-G6d: the plan lowered onto GPU-resident execution — the
     /// whole stack and head in one command buffer per token, KV resident,
-    /// host out of the dependency chain. All-NVFP4.
+    /// host out of the dependency chain. All-NVFP4, which is lossy: small
+    /// models can lose most of their top tokens to it.
     #[cfg(all(feature = "gpu", target_os = "macos"))]
     MetalLowered,
     /// Lowered execution, NVFP4 FFN with attention and head f16 — the
@@ -580,6 +581,12 @@ pub struct VerifyArgs {
     /// Print the full report as JSON instead of the summary.
     #[arg(long)]
     pub json: bool,
+
+    /// Judge admission on ONE capability's execution closure, for a
+    /// container written with the same `encode --capability`. Every
+    /// payload is still compared with the source.
+    #[arg(long, value_enum)]
+    pub capability: Option<EncodeCapability>,
 }
 
 #[derive(Args)]

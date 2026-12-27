@@ -1,12 +1,14 @@
 //! The f32 reference backend operations.
 
+use super::super::alibi::DistanceBias;
 use super::super::backend::{
     AttentionCall, AttentionStepCall, AttentionStepOut, GateCall, ProjectedQkv, QkNormCall,
 };
 use super::super::kernels::{
     gather_fused_half_mutated, linear_frequencies, llama3_frequencies, matvec, mrope_rotate, norm,
-    partial_rotary_frequencies, partial_rotary_slice, rope_rotate, rope_rotate_scaled, sigmoid,
-    softcap, softmax, softmax_with_sink, yarn_frequencies, FusedHalf, GateMutation,
+    partial_rotary_frequencies, partial_rotary_slice, rope_rotate, rope_rotate_adjacent,
+    rope_rotate_scaled, sigmoid, softcap, softmax, softmax_with_sink, yarn_frequencies, FusedHalf,
+    GateMutation,
 };
 use super::super::observe::{AttentionHeadRecord, UnpositionedQk};
 use crate::error::VindexError;
@@ -135,9 +137,11 @@ impl ReferenceBackend {
         // Biases belong to the projections: added before anything reads
         // the projected values (QK-norm, rope, the cache).
         if let Some(bias) = &call.bias {
-            add_in_place(&mut q, bias.q);
-            add_in_place(&mut k, bias.k);
-            add_in_place(&mut v, bias.v);
+            for (x, b) in [(&mut q, bias.q), (&mut k, bias.k), (&mut v, bias.v)] {
+                if let Some(b) = b {
+                    add_in_place(x, b);
+                }
+            }
         }
 
         Self::apply_qk_norm(call, &mut q, &mut k)?;
@@ -228,7 +232,15 @@ impl ReferenceBackend {
                      executable: no backend implements it"
                 )))
             }
-            PositionPolicy::None => {}
+            PositionPolicy::InterleavedRope { theta, rotary_dim } => {
+                let inv_freq: Vec<f64> = (0..rotary_dim / 2)
+                    .map(|i| theta.powf(-2.0 * i as f64 / rotary_dim as f64))
+                    .collect();
+                rope_rotate_adjacent(&mut q, head_dim, position, &inv_freq)?;
+                rope_rotate_adjacent(&mut k, head_dim, position, &inv_freq)?;
+            }
+            // ALiBi acts on the scores ([`DistanceBias`]), not on Q and K.
+            PositionPolicy::Alibi | PositionPolicy::None => {}
             // Partial rotary, transcribed: head-width basis is the full
             // rotate-half table with the top frequencies zero; rotary-width
             // basis rotates the prefix as its own block.
@@ -353,6 +365,7 @@ impl ReferenceBackend {
         for q_head in 0..call.num_q_heads {
             let kv_head = q_head / group;
             let q_slice = &query[q_head * head_dim..(q_head + 1) * head_dim];
+            let bias = DistanceBias::of_head(call.position, q_head, call.num_q_heads);
             let mut scores: Vec<f32> = (start..=position)
                 .map(|key_position| {
                     let k_slice =
@@ -365,7 +378,7 @@ impl ReferenceBackend {
                     if let Some(cap) = call.logit_softcapping {
                         score = softcap(score, cap);
                     }
-                    score
+                    bias.apply(score, position - key_position)
                 })
                 .collect();
             match &call.sinks {

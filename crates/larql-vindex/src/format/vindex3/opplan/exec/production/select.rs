@@ -165,11 +165,9 @@ impl ProductionBackend {
         head_out_capture: Option<&mut Vec<f32>>,
         weights_capture: Option<&mut Vec<f32>>,
     ) -> Result<Vec<f32>, VindexError> {
-        let head_dim = call.head_dim;
-        let q_rows = call.num_q_heads * head_dim;
         let mut kept: Vec<Vec<f32>> = Vec::new();
         let keep_dists = tap.is_some() || weights_capture.is_some();
-        let mut concat = aggregate_heads_keeping(
+        let concat = aggregate_heads_keeping(
             call,
             position,
             query,
@@ -189,6 +187,73 @@ impl ProductionBackend {
             }
             *dst = row;
         }
+        Self::finish_attention_capturing(
+            call,
+            position,
+            query,
+            &key_of,
+            &value_of,
+            concat,
+            &kept,
+            gate_input,
+            projected_gate,
+            tap,
+            head_intervene,
+            head_out_capture,
+        )
+    }
+
+    /// Everything after aggregation: the head records, any `ctx_h`
+    /// intervention, the gate and `o_proj`. Shared by the softmax step and
+    /// the edged step (GRAPH-EDGE-1), so an edge changes how `concat` is
+    /// formed and nothing after it.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn finish_attention<'k>(
+        call: &AttentionCall<'_>,
+        position: usize,
+        query: &[f32],
+        key_of: &impl Fn(usize) -> &'k [f32],
+        value_of: &impl Fn(usize) -> &'k [f32],
+        concat: Vec<f32>,
+        kept: &[Vec<f32>],
+        gate_input: &[f32],
+        projected_gate: Option<&[f32]>,
+        tap: Option<&mut dyn FnMut(AttentionHeadRecord<'_>)>,
+        head_intervene: Option<&mut super::super::backend::HeadIntervene<'_>>,
+    ) -> Result<Vec<f32>, VindexError> {
+        Self::finish_attention_capturing(
+            call,
+            position,
+            query,
+            key_of,
+            value_of,
+            concat,
+            kept,
+            gate_input,
+            projected_gate,
+            tap,
+            head_intervene,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_attention_capturing<'k>(
+        call: &AttentionCall<'_>,
+        position: usize,
+        query: &[f32],
+        key_of: &impl Fn(usize) -> &'k [f32],
+        value_of: &impl Fn(usize) -> &'k [f32],
+        mut concat: Vec<f32>,
+        kept: &[Vec<f32>],
+        gate_input: &[f32],
+        projected_gate: Option<&[f32]>,
+        tap: Option<&mut dyn FnMut(AttentionHeadRecord<'_>)>,
+        head_intervene: Option<&mut super::super::backend::HeadIntervene<'_>>,
+        head_out_capture: Option<&mut Vec<f32>>,
+    ) -> Result<Vec<f32>, VindexError> {
+        let head_dim = call.head_dim;
+        let q_rows = call.num_q_heads * head_dim;
 
         // The gate values, computed before anything multiplies the heads,
         // so a tap can carry each head's activated slice; the multiply
@@ -253,11 +318,11 @@ impl ProductionBackend {
                 source_start(call, position),
                 call.sinks.is_some(),
                 &concat,
-                &kept,
+                kept,
                 activated.as_deref(),
                 query,
-                &key_of,
-                &value_of,
+                key_of,
+                value_of,
             );
         }
 

@@ -8,7 +8,7 @@ use dense_rows::consuming_projector;
 use hyper_connection::{Bundle, Mutation};
 use kv::KvState;
 use kv_view::KvView;
-use larql_models::config::HyperConnection;
+use larql_models::config::{HyperConnection, SublayerOrder};
 use observe::{CarrierForm, CarrierTransition, HcSite};
 use prepared::{PreparedAttention, PreparedLayer};
 use std::borrow::Cow;
@@ -46,6 +46,9 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
     sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
     mutation: Mutation,
     mut taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
+    // Only the last position's output of this layer is read: every row
+    // still fills the continuation state, then the plane keeps one row.
+    last_row_only: bool,
 ) -> Result<LayerTrace, VindexError> {
     // ── Attention site: enter ──
     //
@@ -189,7 +192,7 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
     // attention block's output for every position, and the residual and
     // FFN below are shared — the operator changes what attention IS, not
     // what a decoder layer does around it.
-    let attn_out = match &prepared.attention {
+    let mut attn_out = match &prepared.attention {
         PreparedAttention::GatedDelta(ops) => {
             let Some((provider, layer_index)) = kv else {
                 return Err(VindexError::Parse(format!(
@@ -381,6 +384,8 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
                             }
                         }
                         out
+                    } else if last_row_only {
+                        backend.attention_last_row(call)?
                     } else {
                         backend.attention(call)?
                     };
@@ -434,6 +439,28 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
             }
         }
     };
+    // ── The exit row ──
+    //
+    // The layer's continuation state is complete: every row's K/V (or
+    // recurrence) is in the provider. From here on this layer only
+    // produces residuals, and the request reads the last one.
+    let base = if last_row_only {
+        let unread = inputs.len().saturating_sub(1);
+        exit_demand::keep_last(&mut attn_out);
+        if let Plane::Rows(rows) = h {
+            exit_demand::keep_last(rows);
+        }
+        base + unread
+    } else {
+        base
+    };
+    // A parallel block's FFN reads the plane entering the layer, so the
+    // rows still wanted are kept before the attention write lands on them.
+    let parallel_inputs: Option<Vec<Vec<f32>>> = match (layer.sublayer_order, &*h) {
+        (SublayerOrder::Sequential, _) => None,
+        (SublayerOrder::Parallel, Plane::Rows(rows)) => Some(rows.clone()),
+        (SublayerOrder::Parallel, _) => return Err(parallel_off_single_stream(index)),
+    };
     // The tail every position shares: post-norm and residual scaling,
     // then the site's update — the residual add on rows, stage five on
     // bundles.
@@ -459,6 +486,7 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
             site: HcSite::Attention,
             mutation,
             layer_scale: None,
+            carrier_norm: prepared.carrier_norms.as_ref().map(|n| &n.attention),
             base,
         },
         sink,
@@ -521,6 +549,10 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
         layer.declared_norm_eps,
         mutation,
     )?;
+    let ffn_branch_inputs = match parallel_inputs {
+        Some(entering) => Cow::Owned(entering),
+        None => ffn_branch_inputs,
+    };
     // The normed FFN inputs are computed once here (same values the
     // in-loop computation produced — one deterministic norm per row)
     // so the trace can carry the tap without a second norm pass.
@@ -625,6 +657,7 @@ pub(super) fn execute_layer<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
             site: HcSite::Ffn,
             mutation,
             layer_scale: prepared.layer_scale,
+            carrier_norm: prepared.carrier_norms.as_ref().map(|n| &n.ffn),
             base,
         },
         sink,

@@ -57,13 +57,21 @@ use super::attention_residual;
 use larql_models::config::{HyperConnection, HyperConnectionWeights};
 
 mod accessors;
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub(super) use accessors::past_position_table;
+#[cfg(all(feature = "gpu", target_os = "macos"))]
+pub(super) use position_table::rows_by_position;
 mod census;
+mod embedding_norm;
+mod head_bias;
 mod mixers;
 mod mla;
 mod observation;
+mod position_table;
 mod residual_sites;
 mod selection;
 mod system_clock;
+mod width_projection;
 pub use census::*;
 pub(super) use mixers::*;
 pub use mla::*;
@@ -250,6 +258,8 @@ impl ExecutionSlice {
 pub(super) struct PreparedNorm {
     op: NormOp,
     weight: Vec<f32>,
+    /// The declared bias; empty when the op carries none.
+    bias: Vec<f32>,
 }
 
 impl PreparedNorm {
@@ -257,6 +267,10 @@ impl PreparedNorm {
         Ok(Self {
             op: op.clone(),
             weight: store.load(&op.weight)?,
+            bias: match &op.bias {
+                Some(bias) => store.load(bias)?,
+                None => Vec::new(),
+            },
         })
     }
 
@@ -265,6 +279,7 @@ impl PreparedNorm {
             kind: self.op.kind,
             x,
             weight: &self.weight,
+            bias: &self.bias,
             weight_offset: self.op.weight_offset,
             eps: self.op.eps,
         })

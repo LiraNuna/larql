@@ -85,6 +85,7 @@ pub(super) const CLUSTER_KEYS: &[(SemanticCluster, &[&str])] = &[
             "long_mscale",
             "partial_rotary_factor",
             "rotary_pct",
+            "rotary_dim",
             "rotary_emb_base",
             "rope_interleave",
             "rope_local_base_freq",
@@ -127,6 +128,7 @@ pub(super) const CLUSTER_KEYS: &[(SemanticCluster, &[&str])] = &[
         &[
             "attention_bias",
             "qkv_bias",
+            "enable_bias",
             "use_bias",
             "bias",
             "clip_qkv",
@@ -203,6 +205,7 @@ pub(super) const CLUSTER_KEYS: &[(SemanticCluster, &[&str])] = &[
             "hidden_activation",
             "activation",
             "activation_function",
+            "afn",
             "swiglu_limit",
             // SiTU-GLU's two softcaps. Beside `hidden_act`, which is the
             // key that selects them: a fact and its parameters in
@@ -277,6 +280,8 @@ pub(super) const CLUSTER_KEYS: &[(SemanticCluster, &[&str])] = &[
         SemanticCluster::ResidualWiring,
         &[
             "use_parallel_residual",
+            "do_layer_norm_before",
+            "_remove_final_layer_norm",
             "attn_res_block_size",
             "output_attn_res_proj",
         ],
@@ -309,8 +314,11 @@ pub(super) const CLUSTER_KEYS: &[(SemanticCluster, &[&str])] = &[
             "max_position_embeddings",
             "n_head",
             "n_embd",
+            "n_embed",
             "n_layer",
             "n_inner",
+            "ffn_dim",
+            "word_embed_proj_dim",
             "qk_nope_head_dim",
             "qk_rope_head_dim",
             "v_head_dim",

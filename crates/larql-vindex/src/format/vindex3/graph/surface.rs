@@ -115,6 +115,14 @@ pub struct AttentionSurface {
     /// written before it, none of which could carry a Q/K/V-only bias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qkv_bias: Option<bool>,
+    /// Whether the output projection — and not Q/K/V — carries a bias
+    /// (GPT-Neo: unbiased `q/k/v_proj`, biased `out_proj`). `Some(true)`
+    /// requires the output-bias operand and refuses Q/K/V biases; it
+    /// contradicts `attention_bias` and `qkv_bias`, and closure refuses
+    /// either pairing rather than choosing. Additive within GRAPH_SCHEMA
+    /// 6: absent on every container written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bias: Option<bool>,
 }
 
 /// What the FFN op reads.
@@ -162,6 +170,22 @@ pub struct FfnSurface {
     /// the two may interleave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moe: Option<MoeSurface>,
+    /// Whether the dense FFN's up and down projections carry additive
+    /// biases (`nn.Linear`/`Conv1D` bias). `Some(true)` requires the up
+    /// and down bias operands; under `None` or `Some(false)` any FFN bias
+    /// operand fails closure by name. The executor adds the up bias before
+    /// the activation and the down bias after the down projection.
+    /// Additive within GRAPH_SCHEMA 6: absent on every container written
+    /// before it, none of which could carry an FFN bias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias: Option<bool>,
+    /// The checkpoint's own `hidden_act` word, when its family reads that
+    /// word as `activation` though the shared table does not (Gemma 1's
+    /// `gelu` is the tanh form). Nothing executes it: it records that the
+    /// activation above is an interpretation, and of what. Additive within
+    /// GRAPH_SCHEMA 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_activation_word: Option<String>,
 }
 
 /// The routed-FFN (mixture-of-experts) semantics of a component, lifted
@@ -315,6 +339,23 @@ pub struct NormSurface {
     /// placement is. `None` only for components with no decoder stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<super::roles::NormPlacement>,
+    /// Whether every weighted norm site — every layer site and the final
+    /// norm — carries an additive bias (LayerNorm's affine `bias`).
+    /// `Some(true)` requires a bias operand beside every norm weight;
+    /// under `None` or `Some(false)` any norm bias operand fails closure
+    /// by name. Additive within GRAPH_SCHEMA 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bias: Option<bool>,
+    /// Whether the stack ends in a norm. GPT-1's does not: its head reads
+    /// the last block's output. Declared by the family, because a missing
+    /// final norm and a lost one look the same in the operand estate; a
+    /// norm tensor shipped beside a declared absence fails closure.
+    #[serde(default, skip_serializing_if = "final_norm_present")]
+    pub final_site: larql_models::config::FinalNorm,
+}
+
+fn final_norm_present(site: &larql_models::config::FinalNorm) -> bool {
+    *site == larql_models::config::FinalNorm::Present
 }
 
 /// What embedding lookup and the output head read. Present iff the
@@ -345,6 +386,29 @@ pub struct HeadSurface {
     /// surface alone, with no re-interpretation of the source checkpoint.
     #[serde(default)]
     pub head_reuses_embedding: bool,
+    /// Whether the head adds a learned bias to each logit (GPT-J). Written
+    /// only when it does. A reader that predates the field expects the head
+    /// object to hold one tensor, finds two and refuses the container.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bias: bool,
+    /// Width of the token table and of the head when it is not the stack's
+    /// own (OPT-350M: 512 against 1024). Each is then joined to the stack by
+    /// a learned projection, which closure requires; without the
+    /// declaration closure refuses one. Written only when set. A reader that
+    /// predates it does not know the projections' object kinds and fails to
+    /// parse the graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projected_width: Option<usize>,
+    /// How position enters at the input: a learned absolute table whose
+    /// row `p` is added to the token embedding at position `p` (GPT-2's
+    /// `wpe`). `None` = nothing is added at the input — which is a claim,
+    /// checked by closure: a component owning a position-embedding object
+    /// with no declaration here is refused, and a declaration with no
+    /// object is refused. Never folded into the per-layer position
+    /// policy, which states what each layer's attention rotates (nothing,
+    /// on this lineage). Additive within GRAPH_SCHEMA 6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_position: Option<larql_models::config::InputPositionEncoding>,
 }
 
 /// The complete per-component execution surface.

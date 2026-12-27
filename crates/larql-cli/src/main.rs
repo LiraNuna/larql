@@ -36,7 +36,7 @@ use commands::primary::*;
 use commands::query::*;
 
 #[derive(Parser)]
-#[command(name = "larql", version, about = help_layout::TAGLINE)]
+#[command(name = "larql", version = env!("LARQL_VERSION_LINE"), about = help_layout::TAGLINE)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -307,6 +307,11 @@ struct ChatArgs {
     #[arg(long)]
     raw: bool,
 
+    /// VINDEX3 only: skip checking the container's segments against the
+    /// hashes in its index, as in `larql run`.
+    #[arg(long)]
+    no_verify: bool,
+
     /// Route FFN to a remote larql-server.
     #[arg(long, value_name = "URL")]
     ffn: Option<String>,
@@ -328,6 +333,7 @@ impl From<ChatArgs> for run_cmd::RunArgs {
             prompt: None,
             max_tokens: c.max_tokens,
             raw: c.raw,
+            no_verify: c.no_verify,
             top: 1,
             kv_cache: run_cmd::KvCacheKind::Standard,
             context_window: 0,
@@ -384,6 +390,7 @@ const LQL_FAILURE_EXIT: i32 = 1;
 enum LqlOutputFormat {
     Text,
     Json,
+    Jsonl,
 }
 
 #[derive(clap::Args)]
@@ -400,8 +407,16 @@ struct LqlArgs {
     #[arg(long)]
     representation_source: Option<String>,
 
-    /// Output format for batch execution: `text` (default human-readable lines) or `json`
-    /// (structured JSON document with typed payloads for DLA, DIFF DLA, INFER, OVERLAY, and EXPORT).
+    /// Keep a VINDEX3 container's prepared weights in memory between statements, in at most this many
+    /// bytes. Results do not change; a model that does not fit is refused. Off unless given here or in
+    /// `LARQL_LQL_RESIDENT_MEMORY`.
+    #[arg(long, value_name = "BYTES")]
+    resident_memory: Option<String>,
+
+    /// Output format for batch execution: `text` (default human-readable lines), `json`
+    /// (structured JSON document with typed payloads for DLA, DIFF DLA, INFER, OVERLAY, and EXPORT),
+    /// or `jsonl` (upstream one-JSON-object-per-statement records for INFER, COMPARE RESIDUAL,
+    /// PREVIOUS TOKEN, and LENS).
     #[arg(long, value_enum, default_value_t = LqlOutputFormat::Text)]
     format: LqlOutputFormat,
 
@@ -554,7 +569,7 @@ fn real_main() -> i32 {
         Commands::Filter(args) => filter_cmd::run(args),
 
         // ── LQL ──
-        Commands::Repl => match lql_session::session_with(None) {
+        Commands::Repl => match lql_session::session_with(None, None) {
             Ok(session) => {
                 larql_lql::run_repl_in(session);
                 Ok(())
@@ -562,7 +577,9 @@ fn real_main() -> i32 {
             Err(e) => Err(e.into()),
         },
         Commands::Lql(args) => {
-            let effective_format = if args.json || args.prompts_jsonl.is_some() {
+            let effective_format = if args.prompts_jsonl.is_some()
+                || (args.json && args.format == LqlOutputFormat::Text)
+            {
                 LqlOutputFormat::Json
             } else {
                 args.format
@@ -571,7 +588,7 @@ fn real_main() -> i32 {
                 let msg =
                     "missing LQL statement (pass a statement string or --prompts-jsonl <FILE>)";
                 match effective_format {
-                    LqlOutputFormat::Text => eprintln!("Error: {msg}"),
+                    LqlOutputFormat::Text | LqlOutputFormat::Jsonl => eprintln!("Error: {msg}"),
                     LqlOutputFormat::Json => {
                         println!(
                             "{}",
@@ -587,13 +604,15 @@ fn real_main() -> i32 {
                 }
                 return LQL_FAILURE_EXIT;
             }
-            let mut session = match lql_session::session_with(args.representation_source.as_deref())
-            {
+            let mut session = match lql_session::session_with(
+                args.representation_source.as_deref(),
+                args.resident_memory.as_deref(),
+            ) {
                 Ok(session) => session,
                 Err(e) => {
                     // A usage error in the command itself: the same status as a statement that failed.
                     match effective_format {
-                        LqlOutputFormat::Text => println!("Error: {e}"),
+                        LqlOutputFormat::Text | LqlOutputFormat::Jsonl => println!("Error: {e}"),
                         LqlOutputFormat::Json => {
                             println!(
                                 "{}",
@@ -640,12 +659,19 @@ fn real_main() -> i32 {
                     return outcome.exit_code();
                 }
                 LqlOutputFormat::Json => {
-                    let outcome = larql_lql::run_batch_json_in(&mut session, stmt);
+                    let outcome = larql_lql::run_batch_structured_json_in(&mut session, stmt);
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&outcome.to_json_value())
                             .expect("serialize LQL JSON output")
                     );
+                    return outcome.exit_code();
+                }
+                LqlOutputFormat::Jsonl => {
+                    let outcome = larql_lql::run_batch_json_in(&mut session, stmt);
+                    for line in &outcome.lines {
+                        println!("{line}");
+                    }
                     return outcome.exit_code();
                 }
             }

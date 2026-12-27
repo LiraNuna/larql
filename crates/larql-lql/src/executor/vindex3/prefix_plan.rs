@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use larql_kv::CanonicalKvState;
+use larql_kv::PrefixContinuation;
 use larql_vindex::format::vindex3::opplan::exec::continuation::plan_continuation_geometry;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
@@ -179,7 +179,7 @@ impl Session {
 }
 
 impl PreparedCache {
-    /// Look up a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot from
+    /// Look up a frozen `0..dirty_layer` `(PrefixContinuation, layer_input_rows)` snapshot from
     /// RAM first, falling back to `--base-cache` / `--ref-cache` on disk and warming RAM on hit.
     pub(crate) fn get_dirty_prefix_kv(
         &self,
@@ -188,7 +188,7 @@ impl PreparedCache {
         layer: usize,
         sim_bf16: bool,
         tokens: &[u32],
-    ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+    ) -> Option<(PrefixContinuation, Vec<Vec<f32>>)> {
         if let Some(hit) = self
             .prefix()
             .get_dirty_prefix_kv(prefix_fp, layer, sim_bf16, tokens)
@@ -214,7 +214,7 @@ impl PreparedCache {
         Some((kv, rows))
     }
 
-    /// Persist a frozen `0..dirty_layer` `(CanonicalKvState, layer_input_rows)` snapshot into
+    /// Persist a frozen `0..dirty_layer` `(PrefixContinuation, layer_input_rows)` snapshot into
     /// both session RAM and persistent `--base-cache` / `--ref-cache` on disk.
     pub(crate) fn put_dirty_prefix_kv(
         &self,
@@ -222,7 +222,7 @@ impl PreparedCache {
         layer: usize,
         sim_bf16: bool,
         tokens: Vec<u32>,
-        kv: CanonicalKvState,
+        kv: PrefixContinuation,
         layer_input_rows: Vec<Vec<f32>>,
     ) {
         if let Ok(guard) = self.disk_cache().lock() {
@@ -235,7 +235,7 @@ impl PreparedCache {
     }
 }
 
-/// Prefill `prompt_ids` into a `CanonicalKvState` while sharing frozen `0..dirty_layer`
+/// Prefill `prompt_ids` into a `PrefixContinuation` while sharing frozen `0..dirty_layer`
 /// continuation state + residual inputs across checkpoints with identical `prefix_fp`
 /// (backed by both RAM and persistent `--base-cache` / `--ref-cache` on disk).
 #[allow(clippy::too_many_arguments)]
@@ -247,7 +247,7 @@ pub(crate) fn prefill_with_dirty_layer_cache(
     dirty_layer: usize,
     sim_bf16: bool,
     prompt_ids: &[u32],
-) -> Result<(CanonicalKvState, Vec<f32>, bool), LqlError> {
+) -> Result<(PrefixContinuation, Vec<f32>, bool), LqlError> {
     if let Some((mut kv, rows)) = prepared_cache.get_dirty_prefix_kv(
         runtime.plan(),
         prefix_fp,
@@ -276,7 +276,7 @@ pub(crate) fn prefill_with_dirty_layer_cache(
         return Ok((kv, logits, true));
     }
 
-    let mut kv = CanonicalKvState::new();
+    let mut kv = PrefixContinuation::new();
     let req = BatchTapRequest {
         layer_inputs: std::collections::BTreeSet::from([dirty_layer]),
         ..Default::default()
@@ -310,7 +310,7 @@ pub(crate) fn prefill_with_dirty_layer_cache(
     Ok((kv, logits, false))
 }
 
-/// Acquire a resumed-layer (`start_layer > 0`) `CanonicalKvState` at the deepest cached or
+/// Acquire a resumed-layer (`start_layer > 0`) `PrefixContinuation` at the deepest cached or
 /// planned LCP prefix along `prompt_ids`, so warm-disk `layer_L` resume stacks with batch
 /// prefix-trie sharing across `start_layer..num_layers` — AND optionally captures/stitches
 /// `layer_inputs[cap_l]` along internal LCP split points so cold `--ref-cache` upgrades
@@ -331,7 +331,7 @@ pub(crate) fn acquire_resumed_prefix_state(
     let (mut cur_len, mut kv) =
         match cache.find_longest_resumed_prefix(key, start_layer, prompt_ids, limit) {
             Some((p, st)) => (p, st),
-            None => (0, CanonicalKvState::new()),
+            None => (0, PrefixContinuation::new()),
         };
     let mut prefix_rows: Option<Vec<Vec<f32>>> = if cur_len > 0 {
         capture_layer.and_then(|(pc, cap_l, cap_fp)| {

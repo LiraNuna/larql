@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use larql_inference::vindex3::PlaneEvent;
-use larql_kv::CanonicalKvState;
+use larql_kv::PrefixContinuation;
 use larql_vindex::format::vindex3::opplan::exec::operands::OperandSource;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
@@ -587,11 +587,11 @@ pub(super) fn capture_prompts_batch_for_swiglu(
     let prefix_branched_prompts = AtomicUsize::new(0);
     let plan = runtime.plan();
 
-    // 1. Run each shared-prefix cluster: prefill common prefix ONCE into `CanonicalKvState` (skipping
+    // 1. Run each shared-prefix cluster: prefill common prefix ONCE into `PrefixContinuation` (skipping
     // `lm_head` and tapping `layer_inputs[layer]` so branched prompts persist to `--ref-cache`!).
     for (plen, members) in branch_clusters {
         let prefix_ids = &jobs[members[0]].prompt_ids[..plen];
-        let mut shared_kv = CanonicalKvState::new();
+        let mut shared_kv = PrefixContinuation::new();
         if let Some(embeds) = soft_prompt_embeds {
             prefill_prepared_embeds(plan, ops, embeds, runtime.backend(), &mut shared_kv)
                 .map_err(|e| LqlError::exec("fit_swiglu prefix-branch soft-prompt failed", e))?;
@@ -713,7 +713,7 @@ fn capture_suffix_from_kv(
     ops: &PreparedOperands,
     prepared_cache: &super::PreparedCache,
     state_fp: Option<&str>,
-    shared_kv: &CanonicalKvState,
+    shared_kv: &PrefixContinuation,
     prefix_rows: Option<&[Vec<f32>]>,
     full_ids: &[u32],
     suffix_ids: &[u32],

@@ -207,56 +207,61 @@ fn execute_json_statement(
                 top,
                 generate,
                 route: None,
+                analysis,
                 ..
-            } => match generate {
-                None => {
-                    let pred = session.predict(prompt, top.unwrap_or(5) as usize)?;
-                    let top_rows: Vec<Value> = pred
-                        .top
-                        .iter()
-                        .map(|p| {
-                            json!({
-                                "token_id": p.token_id,
-                                "token": p.token,
-                                "probability": p.probability,
-                            })
-                        })
-                        .collect();
-                    let knn = pred.knn_override.as_ref().map(|k| {
-                        json!({
-                            "token": k.token,
-                            "cosine": k.cosine,
-                            "layer": k.layer,
-                        })
-                    });
-                    return Ok(json!({
-                        "ok": true,
-                        "statement": "INFER",
-                        "data": {
-                            "mode": "predict",
-                            "prompt_ids": pred.prompt_ids,
-                            "top": top_rows,
-                            "knn_override": knn,
-                            "elapsed_ms": pred.elapsed_ms,
-                        },
-                    }));
+            } if analysis.is_empty() => {
+                if let Some(text) = session.prompt_text(prompt)? {
+                    match generate {
+                        None => {
+                            let pred = session.predict(&text, top.unwrap_or(5) as usize)?;
+                            let top_rows: Vec<Value> = pred
+                                .top
+                                .iter()
+                                .map(|p| {
+                                    json!({
+                                        "token_id": p.token_id,
+                                        "token": p.token,
+                                        "probability": p.probability,
+                                    })
+                                })
+                                .collect();
+                            let knn = pred.knn_override.as_ref().map(|k| {
+                                json!({
+                                    "token": k.token,
+                                    "cosine": k.cosine,
+                                    "layer": k.layer,
+                                })
+                            });
+                            return Ok(json!({
+                                "ok": true,
+                                "statement": "INFER",
+                                "data": {
+                                    "mode": "predict",
+                                    "prompt_ids": pred.prompt_ids,
+                                    "top": top_rows,
+                                    "knn_override": knn,
+                                    "elapsed_ms": pred.elapsed_ms,
+                                },
+                            }));
+                        }
+                        Some(n) => {
+                            let gen = session.generate(&text, *n as usize)?;
+                            return Ok(json!({
+                                "ok": true,
+                                "statement": "INFER",
+                                "data": {
+                                    "mode": "generate",
+                                    "prompt_ids": gen.prompt_ids,
+                                    "prompt_len": gen.prompt_len,
+                                    "token_ids": gen.token_ids,
+                                    "text": gen.text,
+                                    "elapsed_ms": gen.elapsed_ms,
+                                },
+                            }));
+                        }
+                    }
                 }
-                Some(n) => {
-                    let gen = session.generate(prompt, *n as usize)?;
-                    return Ok(json!({
-                        "ok": true,
-                        "statement": "INFER",
-                        "data": {
-                            "mode": "generate",
-                            "prompt_ids": gen.prompt_ids,
-                            "prompt_len": gen.prompt_len,
-                            "token_ids": gen.token_ids,
-                            "text": gen.text,
-                            "elapsed_ms": gen.elapsed_ms,
-                        },
-                    }));
-                }
-            },
+            }
             Statement::ExportSafetensors {
                 output,
                 base_checkpoint,

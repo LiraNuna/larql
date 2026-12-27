@@ -6,15 +6,16 @@ use super::super::super::encode::segment::SegmentTensor;
 use super::super::super::graph::surface::MoeSurface;
 use super::super::super::graph::{LogicalObject, NormPlacement, ObjectKind, OperandRole};
 use super::super::{
-    AttentionOp, AttentionResidualExitOp, AttentionResidualLayerOp, AttnResSiteOp, ComponentOpPlan,
-    EmbeddingOp, ExpertBank, FfnOp, GateOp, GatedDeltaOp, HcSiteOp, HybridFfnOp,
-    HyperConnectionHeadOp, HyperConnectionLayerOp, KdaOp, KdaOutputGate, LatentBranchOp,
-    LatentNormOp, LayerAttention, LayerFfn, LayerPlan, Mamba2Op, MlaOp, MlaQueryProjection, NormOp,
-    OperandRef, OutputOp, PackedProjection, QkNormOp, RoutedFfnOp, SharedExpertBranchGateOp,
-    SharedExpertOp, ShortConvOp, SinkOp,
+    AffineOperands, AttentionOp, AttentionResidualExitOp, AttentionResidualLayerOp, AttnResSiteOp,
+    CarrierNormsOp, ComponentOpPlan, EmbeddingOp, ExpertBank, FfnOp, GateOp, GatedDeltaOp,
+    HcSiteOp, HybridFfnOp, HyperConnectionHeadOp, HyperConnectionLayerOp, KdaOp, KdaOutputGate,
+    LatentBranchOp, LatentNormOp, LayerAttention, LayerFfn, LayerPlan, Mamba2Op, MlaOp,
+    MlaQueryProjection, NormOp, OperandRef, OutputOp, PackedProjection, PositionTableOp, QkNormOp,
+    RoutedFfnOp, SharedExpertBranchGateOp, SharedExpertOp, ShortConvOp, SinkOp,
 };
 use larql_models::config::ExpertFormat;
 use larql_models::config::MoeRouterKind;
+use larql_models::config::SublayerOrder;
 use std::collections::BTreeMap;
 
 use super::super::super::graph::component::Component;
@@ -46,8 +47,9 @@ pub(super) struct ClosedComponent<'a> {
     pub(super) inter_for: &'a dyn Fn(usize) -> Option<usize>,
     pub(super) vocab: Option<usize>,
     pub(super) embedding_tensor: Option<(String, SegmentTensor)>,
-    pub(super) final_norm_tensor: Option<(String, SegmentTensor)>,
-    pub(super) head_tensor: Option<(String, SegmentTensor)>,
+    pub(super) final_norm_tensor: Option<(String, SegmentTensor, Option<SegmentTensor>)>,
+    pub(super) input: InputOperands,
+    pub(super) head_tensor: Option<(String, SegmentTensor, Option<SegmentTensor>)>,
     pub(super) hc_head_tensors: Option<(String, SegmentTensor, SegmentTensor, SegmentTensor)>,
     pub(super) attn_res_exit_tensors: Option<(String, SegmentTensor, SegmentTensor)>,
 }
@@ -73,6 +75,7 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
         vocab,
         embedding_tensor,
         final_norm_tensor,
+        input,
         head_tensor,
         hc_head_tensors,
         attn_res_exit_tensors,
@@ -92,6 +95,7 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
             eps: spec.eps,
             weight_offset: spec.weight_offset,
             weight: operand(object, tensor),
+            bias: None,
         };
 
     let stack_id = tables
@@ -102,6 +106,14 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
     for layer in 0..component.num_layers {
         let slot = &by_layer[&layer];
         let get = |role: OperandRole| &slot[&role];
+        // A trunk norm site: its weight, and the bias beside it when the
+        // surface declares one (closure required it then).
+        let trunk_norm = |spec: larql_models::config::NormSpec, role: OperandRole| NormOp {
+            bias: super::roles::norm_bias_role(role)
+                .and_then(|b| slot.get(&b))
+                .map(|t| operand(&stack_id, t)),
+            ..norm_op(spec, &stack_id, get(role))
+        };
         let policy = &attention_table[layer];
         let geometry = layer_geometry(layer);
         // A mixer-only layer, on operand evidence: the fused five-way
@@ -120,6 +132,8 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
             layers.push(LayerPlan {
                 declared_norm_eps: surface.norm.pre.eps,
                 layer,
+                sublayer_order: SublayerOrder::Sequential,
+                carrier_norms: None,
                 pre_attention_norm: Some(norm_op(
                     surface.norm.pre,
                     &stack_id,
@@ -174,6 +188,8 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
             layers.push(LayerPlan {
                 declared_norm_eps: surface.norm.pre.eps,
                 layer,
+                sublayer_order: SublayerOrder::Sequential,
+                carrier_norms: None,
                 pre_attention_norm: Some(norm_op(
                     surface.norm.pre,
                     &stack_id,
@@ -218,9 +234,10 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
         // under `attention_bias` — `qkv_bias` is Qwen2's unbiased `o_proj`.
         let all_four = attn.and_then(|a| a.attention_bias) == Some(true);
         let qkv_only = attn.and_then(|a| a.qkv_bias) == Some(true);
+        let output_only = attn.and_then(|a| a.output_bias) == Some(true);
         let bias = |role: OperandRole| {
             let declared = match role {
-                OperandRole::AttnOBias => all_four,
+                OperandRole::AttnOBias => all_four || output_only,
                 _ => all_four || qkv_only,
             };
             declared.then(|| operand(&stack_id, get(role)))
@@ -244,20 +261,16 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
         // means the site does not exist, and the operand is not there to
         // be fetched — a post-norm stack ships neither.
         let pre_attn_role = match placement {
-            NormPlacement::PostOnly => None,
+            NormPlacement::PostOnly | NormPlacement::PostResidual => None,
             _ => Some(OperandRole::PreAttentionNorm),
         };
         let (post_attention_norm, pre_ffn_role, post_ffn_norm) = match placement {
             NormPlacement::PrePost => {
                 let spec = post_norm.expect("PrePost resolves or returns above");
                 (
-                    Some(norm_op(
-                        spec,
-                        &stack_id,
-                        get(OperandRole::PostAttentionNorm),
-                    )),
+                    Some(trunk_norm(spec, OperandRole::PostAttentionNorm)),
                     Some(OperandRole::PreFfnNorm),
-                    Some(norm_op(spec, &stack_id, get(OperandRole::PostFfnNorm))),
+                    Some(trunk_norm(spec, OperandRole::PostFfnNorm)),
                 )
             }
             // Both wrap norms, no pre-FFN norm: each sublayer reads the
@@ -265,13 +278,9 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
             NormPlacement::PostOnly => {
                 let spec = post_norm.expect("PostOnly resolves or returns above");
                 (
-                    Some(norm_op(
-                        spec,
-                        &stack_id,
-                        get(OperandRole::PostAttentionNorm),
-                    )),
+                    Some(trunk_norm(spec, OperandRole::PostAttentionNorm)),
                     None,
-                    Some(norm_op(spec, &stack_id, get(OperandRole::PostFfnNorm))),
+                    Some(trunk_norm(spec, OperandRole::PostFfnNorm)),
                 )
             }
             NormPlacement::PreOnly => {
@@ -282,10 +291,26 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
                 };
                 (None, Some(pre_ffn), None)
             }
+            NormPlacement::PreParallel => (None, Some(OperandRole::PostAttentionNorm), None),
+            // Both branches read the one pre-attention norm.
+            NormPlacement::PreParallelShared => (None, Some(OperandRole::PreAttentionNorm), None),
+            // No branch norm at all; the carrier's two are built below.
+            NormPlacement::PostResidual => (None, None, None),
             NormPlacement::PreMixer => panic!(
                 "layer {layer} carries transformer operands under a mixer-only norm \
                  placement; closure should have refused this before the plan was built"
             ),
+        };
+        // The same two operands a pre-norm stack ships, on the carrier.
+        let carrier_norms = (placement == NormPlacement::PostResidual).then(|| CarrierNormsOp {
+            attention: trunk_norm(surface.norm.pre, OperandRole::PreAttentionNorm),
+            ffn: trunk_norm(surface.norm.pre, OperandRole::PostAttentionNorm),
+        });
+        let sublayer_order = match placement {
+            NormPlacement::PreParallel | NormPlacement::PreParallelShared => {
+                SublayerOrder::Parallel
+            }
+            _ => SublayerOrder::Sequential,
         };
         let bank_slot = bank_by_layer.get(&layer);
         let bank_id = tables
@@ -305,6 +330,12 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
             gate: gated_ffn.then(|| operand(&stack_id, get(OperandRole::FfnGate))),
             up: operand(&stack_id, get(OperandRole::FfnUp)),
             down: operand(&stack_id, get(OperandRole::FfnDown)),
+            up_bias: slot
+                .get(&OperandRole::FfnUpBias)
+                .map(|t| operand(&stack_id, t)),
+            down_bias: slot
+                .get(&OperandRole::FfnDownBias)
+                .map(|t| operand(&stack_id, t)),
         };
         let ffn = match (ffn_moe, bank_slot) {
             // A declared-dense prefix layer plans dense even if stray bank
@@ -479,8 +510,7 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
         layers.push(LayerPlan {
             declared_norm_eps: surface.norm.pre.eps,
             layer,
-            pre_attention_norm: pre_attn_role
-                .map(|role| norm_op(surface.norm.pre, &stack_id, get(role))),
+            pre_attention_norm: pre_attn_role.map(|role| trunk_norm(surface.norm.pre, role)),
             // Which attention-class operator this layer runs, decided on
             // OPERAND EVIDENCE: a layer holding the fused q|k|v projection
             // of a recurrence is a DeltaNet layer, whatever else is
@@ -720,9 +750,11 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
             // Absent under post-norm placement: the FFN reads the raw
             // residual there, and `post_ffn_norm` carries the site that
             // does exist.
-            pre_ffn_norm: pre_ffn_role.map(|role| norm_op(surface.norm.pre, &stack_id, get(role))),
+            pre_ffn_norm: pre_ffn_role.map(|role| trunk_norm(surface.norm.pre, role)),
             ffn: Some(ffn),
             post_ffn_norm,
+            carrier_norms,
+            sublayer_order,
             layer_scale,
             hyper_connection: hyper_connection_sites,
             attention_residual: attention_residual_sites,
@@ -732,6 +764,10 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
         });
     }
 
+    let head_projection = input
+        .projections
+        .as_ref()
+        .map(|p| operand(&p.output.0, &p.output.1));
     let plan = ComponentOpPlan {
         component: component.id.clone(),
         residual_topology: surface.residual_topology,
@@ -753,12 +789,30 @@ pub(super) fn construct_plan(c: ClosedComponent<'_>) -> ComponentOpPlan {
             norm: surface.head.as_ref().and_then(|h| h.embedding_norm),
             scale: surface.head.as_ref().and_then(|h| h.embed_scale),
             vocab_size: vocab.unwrap_or(0),
+            projection: input
+                .projections
+                .as_ref()
+                .map(|p| operand(&p.input.0, &p.input.1)),
+            norm_operands: input.norm.map(|(object, weight, bias)| AffineOperands {
+                weight: operand(&object, &weight),
+                bias: operand(&object, &bias),
+            }),
+            position: input
+                .position
+                .map(|(encoding, object, tensor)| PositionTableOp {
+                    encoding,
+                    table: operand(&object, &tensor),
+                }),
         }),
         layers,
-        final_norm: final_norm_tensor
-            .map(|(object, tensor)| norm_op(surface.norm.final_norm, &object, &tensor)),
-        output: head_tensor.map(|(object, tensor)| OutputOp {
+        final_norm: final_norm_tensor.map(|(object, weight, bias)| NormOp {
+            bias: bias.map(|b| operand(&object, &b)),
+            ..norm_op(surface.norm.final_norm, &object, &weight)
+        }),
+        output: head_tensor.map(|(object, tensor, bias)| OutputOp {
             projection: operand(&object, &tensor),
+            input_projection: head_projection,
+            bias: bias.map(|b| operand(&object, &b)),
             multiplier: surface.head.as_ref().and_then(|h| h.output_multiplier),
             softcapping: surface
                 .head

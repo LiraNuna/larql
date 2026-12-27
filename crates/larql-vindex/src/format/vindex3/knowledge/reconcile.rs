@@ -129,6 +129,14 @@ impl DenseFfnLayerView {
         let layer_plan = plan.layers.get(layer).ok_or_else(|| {
             VindexError::Parse(format!("layer {layer} is outside the component plan"))
         })?;
+        // The attribution reads the carrier the attention write left as
+        // this FFN's input, which is what neither departure means.
+        if let Some(departure) = layer_plan.block_departure() {
+            return Err(VindexError::Parse(format!(
+                "dense FFN reconciliation reads sequential pre-norm blocks, and layer {layer} \
+                 {departure}"
+            )));
+        }
         let Some(LayerFfn::Dense(op)) = &layer_plan.ffn else {
             return Err(VindexError::Parse(format!(
                 "layer {layer} is not an eligible dense FFN"
@@ -333,8 +341,8 @@ impl DenseFfnLayerView {
 fn plan_hidden(plan: &ComponentOpPlan) -> Result<usize, VindexError> {
     plan.embedding
         .as_ref()
-        .and_then(|embedding| embedding.table.shape.get(1))
-        .copied()
+        .filter(|embedding| embedding.table.shape.len() == 2)
+        .map(|embedding| embedding.stream_width())
         .ok_or_else(|| {
             VindexError::Parse("plan embedding does not declare hidden size".to_string())
         })

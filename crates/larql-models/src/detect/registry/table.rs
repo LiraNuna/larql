@@ -3,9 +3,11 @@
 //! architecture is built, and what it supports.
 
 use crate::architectures::bitnet::BitnetArch;
+use crate::architectures::bloom::BloomArch;
 use crate::architectures::deepseek::DeepSeekArch;
 use crate::architectures::deepseek_v4::DeepSeekV4Arch;
 use crate::architectures::exaone4::Exaone4Arch;
+use crate::architectures::gemma1::Gemma1Arch;
 use crate::architectures::gemma2::{Gemma2Arch, GEMMA2_LAYER_BANDS};
 use crate::architectures::gemma3::{Gemma3Arch, GEMMA3_LAYER_BANDS};
 use crate::architectures::gemma4::{Gemma4Arch, GEMMA4_LAYER_BANDS};
@@ -13,8 +15,11 @@ use crate::architectures::gemma_gguf::{gemma4_gguf_config, GEMMA_GGUF_KEY_REPLAC
 use crate::architectures::glm5::GlmMoeDsaArch;
 use crate::architectures::glm5_next::Glm5NextArch;
 use crate::architectures::gpt2::{Gpt2Arch, GPT2_LAYER_BANDS};
+use crate::architectures::gpt_neo::GptNeoArch;
+use crate::architectures::gpt_neox::GptNeoxArch;
 use crate::architectures::gpt_oss::GptOssArch;
-use crate::architectures::granite::GraniteArch;
+use crate::architectures::gptj::{GptJArch, GPTJ_UNREAD_KEYS};
+use crate::architectures::granite::{granite_gguf_config, GraniteArch};
 use crate::architectures::kimi::KimiLinearArch;
 use crate::architectures::kimi_k3::KimiK3Arch;
 use crate::architectures::lfm2::Lfm2Arch;
@@ -26,6 +31,8 @@ use crate::architectures::mixtral::{MixtralArch, MIXTRAL_LAYER_BANDS};
 use crate::architectures::muse_glimmer::MuseGlimmerArch;
 use crate::architectures::olmo2::Olmo2Arch;
 use crate::architectures::olmoe::OlmoeArch;
+use crate::architectures::openai_gpt::OpenAiGptArch;
+use crate::architectures::opt::OptArch;
 use crate::architectures::qwen::{QwenArch, QWEN_LAYER_BANDS};
 use crate::architectures::starcoder2::StarCoder2Arch;
 use crate::architectures::tinymodel::TinyModelArch;
@@ -59,6 +66,10 @@ const GEMMA1_CONFIG_DEFAULTS: ConfigDefaults = ConfigDefaults {
     num_attention_heads: Some(16),
     num_key_value_heads: Some(16),
     intermediate_size: IntermediateSize::Required,
+    layer_count_key: None,
+    head_count_key: None,
+    tokenizer_adds_bos: None,
+    unread_keys: &[],
 };
 
 /// `transformers` `Gemma2Config` class defaults.
@@ -68,6 +79,10 @@ const GEMMA2_CONFIG_DEFAULTS: ConfigDefaults = ConfigDefaults {
     num_attention_heads: Some(8),
     num_key_value_heads: Some(4),
     intermediate_size: IntermediateSize::Required,
+    layer_count_key: None,
+    head_count_key: None,
+    tokenizer_adds_bos: None,
+    unread_keys: &[],
 };
 
 /// `transformers` `Gemma3TextConfig` class defaults; Gemma 4 inherits them.
@@ -111,8 +126,7 @@ pub static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
         layer_bands: GEMMA3_LAYER_BANDS,
         chat_format: Some(ChatFormat::GemmaTurns),
     },
-    // Gemma 1 is served by the Gemma 2 architecture but keeps the llama
-    // two-norm layout in GGUF, so it is its own row: same constructor, none
+    // Gemma 1 has the llama two-norm layout, in GGUF too, so it takes none
     // of the Gemma 2+ GGUF key rewrites.
     ArchitectureEntry {
         model_type: "gemma",
@@ -120,7 +134,7 @@ pub static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
         attention_kind: AttentionKind::Standard,
         quant_formats: STANDARD_QUANT_FORMATS,
         components: &[],
-        construct: |c, _| Box::new(Gemma2Arch::from_config(c)),
+        construct: |c, _| Box::new(Gemma1Arch::from_config(c)),
         config_defaults: GEMMA1_CONFIG_DEFAULTS,
         gguf: GgufTranslation::NONE,
         layer_bands: &[],
@@ -167,7 +181,7 @@ pub static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
         components: &[],
         construct: |c, _| Box::new(Olmo2Arch::from_config(c)),
         config_defaults: ConfigDefaults::STANDARD,
-        gguf: GgufTranslation::NONE,
+        gguf: GgufTranslation::POST_NORM,
         layer_bands: &[],
         chat_format: None,
     },
@@ -216,7 +230,7 @@ pub static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
         components: &[],
         construct: |c, _| Box::new(Exaone4Arch::from_config(c)),
         config_defaults: ConfigDefaults::STANDARD,
-        gguf: GgufTranslation::NONE,
+        gguf: GgufTranslation::POST_NORM,
         layer_bands: &[],
         chat_format: None,
     },
@@ -289,10 +303,120 @@ pub static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
         construct: |c, _| Box::new(Gpt2Arch::from_config(c)),
         config_defaults: ConfigDefaults {
             intermediate_size: IntermediateSize::HiddenMultiple(GPT2_FFN_HIDDEN_MULTIPLE),
+            // `GPT2Tokenizer`: `add_bos_token` defaults to `False`.
+            tokenizer_adds_bos: Some(false),
             ..ConfigDefaults::STANDARD
         },
         gguf: GgufTranslation::NONE,
         layer_bands: GPT2_LAYER_BANDS,
+        chat_format: None,
+    },
+    ArchitectureEntry {
+        model_type: "gpt_neo",
+        patterns: &[ModelTypeMatch::Exact("gpt_neo")],
+        attention_kind: AttentionKind::Standard,
+        quant_formats: STANDARD_QUANT_FORMATS,
+        components: &[],
+        construct: |c, _| Box::new(GptNeoArch::from_config(c)),
+        // `GPTNeoConfig`: `intermediate_size: None` means `4 * hidden_size`
+        // (`GPTNeoMLP` is built at that width), and the topology is spelled
+        // `num_layers` / `num_heads`.
+        config_defaults: ConfigDefaults {
+            intermediate_size: IntermediateSize::HiddenMultiple(GPT2_FFN_HIDDEN_MULTIPLE),
+            layer_count_key: Some("num_layers"),
+            head_count_key: Some("num_heads"),
+            // GPT-Neo ships GPT-2's tokenizer class.
+            tokenizer_adds_bos: Some(false),
+            ..ConfigDefaults::STANDARD
+        },
+        gguf: GgufTranslation::NONE,
+        layer_bands: &[],
+        chat_format: None,
+    },
+    ArchitectureEntry {
+        model_type: "gpt_neox",
+        patterns: &[ModelTypeMatch::Exact("gpt_neox")],
+        attention_kind: AttentionKind::Standard,
+        quant_formats: STANDARD_QUANT_FORMATS,
+        components: &[],
+        construct: |c, _| Box::new(GptNeoxArch::from_config(c)),
+        config_defaults: ConfigDefaults {
+            // `GPTNeoXTokenizerFast`: `add_bos_token` defaults to `False`.
+            tokenizer_adds_bos: Some(false),
+            ..ConfigDefaults::STANDARD
+        },
+        gguf: GgufTranslation::NONE,
+        layer_bands: &[],
+        chat_format: None,
+    },
+    ArchitectureEntry {
+        model_type: "openai-gpt",
+        patterns: &[ModelTypeMatch::Exact("openai-gpt")],
+        attention_kind: AttentionKind::Standard,
+        quant_formats: STANDARD_QUANT_FORMATS,
+        components: &[],
+        construct: |c, _| Box::new(OpenAiGptArch::from_config(c)),
+        config_defaults: ConfigDefaults {
+            // `MLP(4 * n_embd)`; no config key states it.
+            intermediate_size: IntermediateSize::HiddenMultiple(GPT2_FFN_HIDDEN_MULTIPLE),
+            // `OpenAIGPTTokenizer` has no BOS token at all.
+            tokenizer_adds_bos: Some(false),
+            ..ConfigDefaults::STANDARD
+        },
+        gguf: GgufTranslation::NONE,
+        layer_bands: &[],
+        chat_format: None,
+    },
+    ArchitectureEntry {
+        model_type: "opt",
+        patterns: &[ModelTypeMatch::Exact("opt")],
+        attention_kind: AttentionKind::Standard,
+        quant_formats: STANDARD_QUANT_FORMATS,
+        components: &[],
+        construct: |c, _| Box::new(OptArch::from_config(c)),
+        // OPT's tokenizer prepends `</s>`, its declared BOS, so the prompt
+        // rule every other family is served by is the right one here.
+        config_defaults: ConfigDefaults::STANDARD,
+        gguf: GgufTranslation::NONE,
+        layer_bands: &[],
+        chat_format: None,
+    },
+    ArchitectureEntry {
+        model_type: "bloom",
+        patterns: &[ModelTypeMatch::Exact("bloom")],
+        attention_kind: AttentionKind::Standard,
+        quant_formats: STANDARD_QUANT_FORMATS,
+        components: &[],
+        construct: |c, _| Box::new(BloomArch::from_config(c)),
+        config_defaults: ConfigDefaults {
+            // `BloomMLP` is `4 * hidden_size` wide and reads no key; the
+            // released configs write `n_inner: null`.
+            intermediate_size: IntermediateSize::HiddenMultiple(4),
+            // The tokenizer's post-processor adds nothing, although the
+            // config declares a BOS id.
+            tokenizer_adds_bos: Some(false),
+            ..ConfigDefaults::STANDARD
+        },
+        gguf: GgufTranslation::NONE,
+        layer_bands: &[],
+        chat_format: None,
+    },
+    ArchitectureEntry {
+        model_type: "gptj",
+        patterns: &[ModelTypeMatch::Exact("gptj")],
+        attention_kind: AttentionKind::Standard,
+        quant_formats: STANDARD_QUANT_FORMATS,
+        components: &[],
+        construct: |c, _| Box::new(GptJArch::from_config(c)),
+        config_defaults: ConfigDefaults {
+            intermediate_size: IntermediateSize::HiddenMultiple(4),
+            // GPT-J's tokenizer is `GPT2Tokenizer`.
+            tokenizer_adds_bos: Some(false),
+            unread_keys: GPTJ_UNREAD_KEYS,
+            ..ConfigDefaults::STANDARD
+        },
+        gguf: GgufTranslation::NONE,
+        layer_bands: &[],
         chat_format: None,
     },
     ArchitectureEntry {
@@ -489,7 +613,10 @@ pub static ARCHITECTURE_REGISTRY: &[ArchitectureEntry] = &[
         components: &[],
         construct: |c, _| Box::new(GraniteArch::from_config(c)),
         config_defaults: ConfigDefaults::STANDARD,
-        gguf: GgufTranslation::NONE,
+        gguf: GgufTranslation {
+            config: Some(granite_gguf_config),
+            ..GgufTranslation::NONE
+        },
         layer_bands: &[],
         chat_format: None,
     },

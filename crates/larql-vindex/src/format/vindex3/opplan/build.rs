@@ -35,14 +35,18 @@ use super::super::graph::surface::LinearAttentionSurface;
 #[cfg(test)]
 use larql_models::config::MoeRouterKind;
 
+mod block_form;
 mod closures;
 mod construct;
+mod head_objects;
 mod layer_closure;
 mod roles;
 mod shapes;
 pub(super) use absent::*;
+use block_form::block_form_defects;
 use closures::*;
 use construct::*;
+use head_objects::*;
 use layer_closure::*;
 use roles::*;
 use shapes::*;
@@ -174,34 +178,6 @@ const ATTN_RES_EXIT_WITHOUT_DECLARATION: &str =
 /// Build the operation plan for `component_id` from a container's
 /// inspection plus its segment tables. I/O failures are hard errors;
 /// every semantic shortfall is a [`ClosureDefect`].
-/// Whether the surface declares `layer` routed: `None` when the surface
-/// carries no MoE judgment at all, `Some(false)` inside the dense prefix
-/// the surface names (`dense_prefix_layers`), `Some(true)` otherwise.
-/// The one derivation both the closure pass and the plan construction
-/// read, so they cannot disagree about which layers are routed.
-fn declared_routed(moe: Option<&MoeSurface>, layer: usize) -> Option<bool> {
-    moe.map(|m| m.dense_prefix_layers.is_none_or(|prefix| layer >= prefix))
-}
-
-/// The tensor `name` is a stream of, when it is one: a name that extends
-/// another tensor's whole name by one dot-separated segment.
-///
-/// This is the only thing the closure pass says about streams stored
-/// apart. It does not name the stream, does not resolve a codec and does
-/// not decide what the suffix means — it decides that the tensor is
-/// ACCOUNTED FOR by its base rather than left without a fate, which is the
-/// closure question and the whole of it. What the suffix must be is the
-/// codec's declaration, checked where the registry lives (the operand
-/// store's stream binding), so a name that looks like a stream and is not
-/// one fails there by name rather than being classified here by guess.
-fn auxiliary_stream_of<'a>(name: &str, names: &BTreeSet<&'a str>) -> Option<&'a str> {
-    let (base, suffix) = name.rsplit_once('.')?;
-    if suffix.is_empty() {
-        return None;
-    }
-    names.get(base).copied()
-}
-
 pub fn plan_component_ops(
     inspection: &SystemInspection,
     root: &Path,
@@ -299,7 +275,11 @@ pub fn plan_component_ops(
     // executable-but-unfounded program this refuses. Returning no plan
     // means no unjudged epsilon is ever written into one.
     let post_norm: Option<larql_models::config::NormSpec> = match placement {
-        NormPlacement::PreOnly | NormPlacement::PreMixer => None,
+        NormPlacement::PreOnly
+        | NormPlacement::PreMixer
+        | NormPlacement::PreParallel
+        | NormPlacement::PreParallelShared
+        | NormPlacement::PostResidual => None,
         // A post-norm stack runs TWO norms whose epsilon nothing else
         // supplies, exactly as a four-norm stack does — and it has no
         // pre-norm site to borrow from, so the requirement is if anything
@@ -343,6 +323,10 @@ pub fn plan_component_ops(
             ObjectKind::DecoderStack
                 | ObjectKind::ExpertBank
                 | ObjectKind::Embedding
+                | ObjectKind::PositionEmbedding
+                | ObjectKind::EmbeddingNorm
+                | ObjectKind::InputProjection
+                | ObjectKind::OutputProjection
                 | ObjectKind::FinalNorm
                 | ObjectKind::OutputHead
                 | ObjectKind::HyperConnectionHead
@@ -387,14 +371,7 @@ pub fn plan_component_ops(
             f.moe
                 .is_none_or(|m| m.hybrid || m.dense_prefix_layers.unwrap_or(0) > 0)
         });
-    if attn.is_some_and(|a| a.attention_bias == Some(true) && a.qkv_bias == Some(true)) {
-        defects.push(ClosureDefect::ContradictoryDeclaration {
-            component: component.id.clone(),
-            detail: "`attention_bias` (Q/K/V and output biased) and `qkv_bias` (Q/K/V only, \
-                     output unbiased) are both declared true"
-                .to_string(),
-        });
-    }
+    bias_contradictions(attn, &component.id, &mut defects);
     // Closure check for declared operation surfaces.
     for (runs, present, fact) in [
         (attends, attn.is_some(), "attention surface"),
@@ -662,6 +639,8 @@ pub fn plan_component_ops(
         &mut defects,
     );
 
+    block_form_defects(surface, component, placement, &tables, &mut defects);
+
     // ── Single-tensor objects ──
     let single = |kind: ObjectKind,
                   expected: Option<Vec<usize>>,
@@ -689,35 +668,35 @@ pub fn plan_component_ops(
     };
 
     let vocab = surface.head.as_ref().map(|h| h.vocab_size);
+    // The token table's and the head's width: the stack's, unless the head
+    // surface declares a projection on each side.
+    let head_width = surface
+        .head
+        .as_ref()
+        .and_then(|h| h.projected_width)
+        .unwrap_or(hidden);
     let embedding_tensor = single(
         ObjectKind::Embedding,
-        vocab.map(|v| vec![v, hidden]),
+        vocab.map(|v| vec![v, head_width]),
         &mut defects,
     );
-    let final_norm_tensor = single(ObjectKind::FinalNorm, Some(vec![hidden]), &mut defects);
-    // No standalone `OutputHead` object is placed for a checkpoint that
-    // ships no separate `lm_head`-named tensor group at all — the near-
-    // universal tied-embeddings convention, not a missing object. Reusing
-    // the embedding object's own tensor reference is judged here, from
-    // `surface.head_reuses_embedding` alone (see [`ModelArchitecture::
-    // output_head_reuses_embedding`](larql_models::config::ModelArchitecture::output_head_reuses_embedding)):
-    // the container never gets a second copy of the matrix, and a
-    // checkpoint that explicitly declared `tie_word_embeddings: false`
-    // and still has no head tensor stays `None` here — a lost tensor, not
-    // a tied one, so it must not silently reuse the embedding.
-    let head_tensor = single(
-        ObjectKind::OutputHead,
-        vocab.map(|v| vec![v, hidden]),
+    // The final norm: one weight, plus its bias when the surface declares
+    // norm biases — told apart by leaf name, since the object binds both.
+    let final_norm_tensor = match surface.norm.bias {
+        Some(true) => final_norm_with_bias(&tables, hidden, &mut defects),
+        _ => single(ObjectKind::FinalNorm, Some(vec![hidden]), &mut defects)
+            .map(|(object, weight)| (object, weight, None)),
+    };
+    // What the head surface declares between the token lookup and layer 0.
+    let input = input_operands(surface, &tables, &component.id, hidden, &mut defects);
+    let head_tensor = output_head(
+        surface.head.as_ref(),
+        &tables,
+        &component.id,
+        head_width,
+        embedding_tensor.as_ref(),
         &mut defects,
-    )
-    .or_else(|| {
-        surface
-            .head
-            .as_ref()
-            .is_some_and(|h| h.head_reuses_embedding)
-            .then(|| embedding_tensor.clone())
-            .flatten()
-    });
+    );
     // The primary text model generates: a declared vocabulary with no head
     // (no tensor, no declared embedding reuse) is a closure defect here,
     // not a refusal first met at scoring time (#743).
@@ -787,6 +766,7 @@ pub fn plan_component_ops(
         vocab,
         embedding_tensor,
         final_norm_tensor,
+        input,
         head_tensor,
         hc_head_tensors,
         attn_res_exit_tensors,

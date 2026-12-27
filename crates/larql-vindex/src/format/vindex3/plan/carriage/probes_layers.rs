@@ -101,6 +101,32 @@ pub(super) fn probe_activation(component: &Component, ctx: &ProbeContext<'_>) ->
     serde_json::to_value(activation).ok()
 }
 
+/// `hidden_act`, answered in the checkpoint's word when the surface records
+/// that its family reads that word as the activation that runs. Only this
+/// key: `hidden_activation` was introduced to state the activation
+/// literally, and `transformers` releases disagree on whether it is read, so
+/// a word there that is not what runs stays a disagreement.
+pub(super) fn probe_hidden_act(component: &Component, ctx: &ProbeContext<'_>) -> Option<Value> {
+    let ffn = component.execution.as_ref()?.ffn.as_ref();
+    let word = ffn.and_then(|ffn| ffn.legacy_activation_word.as_deref());
+    if word.is_some() && word == ctx.declared.as_str() {
+        return Some(json!(word));
+    }
+    probe_activation(component, ctx)
+}
+
+/// GPT-1's `afn`, answered in the checkpoint's word when its own table
+/// maps that word to the activation that runs.
+pub(super) fn probe_afn(component: &Component, ctx: &ProbeContext<'_>) -> Option<Value> {
+    let activation = component.execution.as_ref()?.ffn.as_ref()?.activation;
+    match ctx.declared.as_str() {
+        Some(word) if larql_models::config::Activation::from_afn_name(word) == Some(activation) => {
+            Some(json!(word))
+        }
+        _ => serde_json::to_value(activation).ok(),
+    }
+}
+
 /// The FFN shape that runs, in the checkpoint's own word when that word
 /// names it (`swiglu` for a gated SiLU FFN); the schema's word for the
 /// shape otherwise, so a disagreement reads as one — `geglu` declared on
@@ -666,6 +692,10 @@ pub(super) fn probe_use_sandwich_norm(
     match component.execution.as_ref()?.norm.placement? {
         NormPlacement::PrePost => Some(json!(true)),
         NormPlacement::PreOnly => Some(json!(false)),
-        NormPlacement::PostOnly | NormPlacement::PreMixer => None,
+        NormPlacement::PostOnly
+        | NormPlacement::PostResidual
+        | NormPlacement::PreParallel
+        | NormPlacement::PreParallelShared
+        | NormPlacement::PreMixer => None,
     }
 }

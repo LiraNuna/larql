@@ -19,10 +19,12 @@ mod config_io;
 mod parser;
 pub mod registry;
 
+pub(crate) use config_io::MAX_NUM_HIDDEN_LAYERS;
 use config_io::{
     config_path, read_config_json, require_config_fields, CONFIG_FILE_NAME, CONFIG_KEY_TEXT_CONFIG,
 };
 use parser::parse_model_config;
+pub(crate) use registry::{gguf_qk_row_layout, GgufQkRowLayout};
 
 pub use registry::{
     find_architecture, find_gguf_architecture, find_layer_band_split, gguf_model_type,
@@ -86,6 +88,12 @@ pub fn detect_architecture_validated(
 ) -> Result<Box<dyn ModelArchitecture>, ModelError> {
     let arch = detect_architecture(model_dir)?;
     validate_detected_architecture(arch)
+}
+
+/// The keys `model_type`'s config class stores and its model never reads
+/// ([`registry::ConfigDefaults::unread_keys`]).
+pub(crate) fn keys_family_never_reads(model_type: &str) -> &'static [&'static str] {
+    find_architecture(model_type).map_or(&[], |entry| entry.config_defaults.unread_keys)
 }
 
 /// Detect architecture from an already-parsed `config.json` value.

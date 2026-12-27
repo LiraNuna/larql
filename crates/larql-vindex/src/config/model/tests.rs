@@ -118,6 +118,31 @@ fn model_config_persists_every_forward_affecting_field() {
         // 4.1 3B/8B/30B included) declares `false`, so no vindex-served
         // model needs this today.
         "mlp_bias",
+        // GPT-2's lineage. `declares_rotary` is a parse-time fact whose
+        // only consumer is the position policy of a family with a learned
+        // table, which a reload without it answers as GPT-2's truth (no
+        // rotation). The four attention switches were ignored by this
+        // path before they were read at all; VINDEX3 carries
+        // `scale_attn_weights` through the score scale and refuses the
+        // other three unless they are `false`.
+        "declares_rotary",
+        // GPT-NeoX's branch order. No legacy forward pass runs two
+        // branches off one carrier, and this path extracts nothing from a
+        // NeoX checkpoint (its fused `query_key_value` has no key here).
+        "use_parallel_residual",
+        // OPT's block switches and embedding width. The first two reach
+        // VINDEX3 as the block form, the third is refused unless it equals
+        // `hidden_size`; no legacy forward pass runs an OPT block.
+        "do_layer_norm_before",
+        "remove_final_layer_norm",
+        "word_embed_proj_dim",
+        // GPT-J's rotated width. It reaches VINDEX3 as the layer's position
+        // policy; no legacy forward pass rotates adjacent pairs.
+        "rotary_dim",
+        "scale_attn_weights",
+        "scale_attn_by_inverse_layer_idx",
+        "reorder_and_upcast_attn",
+        "add_cross_attention",
         // Hybrid linear-attention + multi-token-prediction geometry
         // (Qwen3.5/Kimi-Linear-style — R2/Kimi-Linear rung,
         // docs/k3-funnel.md). No forward pass anywhere in this crate,
@@ -198,6 +223,14 @@ fn model_config_persists_every_forward_affecting_field() {
         "mtp_use_dedicated_embeddings",
         "mrope_interleaved",
         "mrope_section",
+        // LFM3 ShortConv and sandwich-norm switches: VINDEX1/2 cannot
+        // execute ShortConv mixers or 4-norm sandwich LFM3 stacks, so a
+        // legacy container cannot mis-serve them. They reach VINDEX3
+        // directly through `ExecutionSurface.short_conv` and
+        // `ExecutionSurface.norm.placement`.
+        "conv_l_cache",
+        "conv_bias",
+        "use_sandwich_norm",
     ];
 
     let src = include_str!("../../../../larql-models/src/config/model_config.rs");

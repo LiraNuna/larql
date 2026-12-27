@@ -192,6 +192,10 @@ impl<T: PlanBackend + Send + ?Sized> PlanBackend for std::sync::Arc<T> {
         (**self).identity()
     }
 
+    fn identity_covers_settings(&self) -> bool {
+        (**self).identity_covers_settings()
+    }
+
     fn dispatch_stats(&self) -> Option<DispatchStats> {
         (**self).dispatch_stats()
     }
@@ -252,6 +256,10 @@ impl<T: PlanBackend + Send + ?Sized> PlanBackend for std::sync::Arc<T> {
         (**self).attention_observed(call, want_head_out, want_weights)
     }
 
+    fn attention_last_row(&self, call: AttentionCall<'_>) -> Result<AttentionOut, VindexError> {
+        (**self).attention_last_row(call)
+    }
+
     fn attention_step(&self, call: AttentionStepCall<'_>) -> Result<AttentionStepOut, VindexError> {
         (**self).attention_step(call)
     }
@@ -288,6 +296,19 @@ impl<T: PlanBackend + Send + ?Sized> PlanBackend for std::sync::Arc<T> {
         head_intervene: &mut HeadIntervene<'_>,
     ) -> Result<AttentionStepOut, VindexError> {
         (**self).attention_step_intervened(call, tap, head_intervene)
+    }
+
+    fn serves_fixed_edge(&self) -> bool {
+        (**self).serves_fixed_edge()
+    }
+
+    fn attention_step_edged(
+        &self,
+        call: AttentionStepCall<'_>,
+        edges: &[super::super::fixed_edge::ResolvedEdge],
+        head_intervene: Option<&mut HeadIntervene<'_>>,
+    ) -> Result<(AttentionStepOut, Vec<super::super::fixed_edge::EdgeFiring>), VindexError> {
+        (**self).attention_step_edged(call, edges, head_intervene)
     }
 
     fn ffn(&self, call: FfnCall<'_>) -> Result<Vec<f32>, VindexError> {

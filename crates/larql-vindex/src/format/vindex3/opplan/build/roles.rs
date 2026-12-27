@@ -67,6 +67,9 @@ pub(super) fn required_roles(ops: &LayerOps) -> Vec<OperandRole> {
         vec![OperandRole::PostAttentionNorm]
     } else if ops.placement == NormPlacement::PreOnly && ops.pre_ffn_explicit {
         vec![OperandRole::PreAttentionNorm, OperandRole::PreFfnNorm]
+    } else if ops.placement == NormPlacement::PreParallelShared {
+        // One norm, read by both branches.
+        vec![OperandRole::PreAttentionNorm]
     } else {
         vec![
             OperandRole::PreAttentionNorm,
@@ -199,7 +202,11 @@ pub(super) fn required_roles(ops: &LayerOps) -> Vec<OperandRole> {
         }
         // The FFN reads the raw residual; only its output is normed.
         NormPlacement::PostOnly => roles.push(OperandRole::PostFfnNorm),
-        NormPlacement::PreOnly | NormPlacement::PreMixer => {}
+        NormPlacement::PreOnly
+        | NormPlacement::PreParallel
+        | NormPlacement::PreParallelShared
+        | NormPlacement::PostResidual
+        | NormPlacement::PreMixer => {}
     }
     if ops.output_gate {
         roles.push(OperandRole::AttnOutputGate);
@@ -211,7 +218,7 @@ pub(super) fn required_roles(ops: &LayerOps) -> Vec<OperandRole> {
             OperandRole::AttnVBias,
         ]);
     }
-    if ops.attention_bias {
+    if ops.attention_bias || ops.output_bias {
         roles.push(OperandRole::AttnOBias);
     }
     if ops.sinks {
@@ -290,6 +297,10 @@ pub(super) fn required_roles(ops: &LayerOps) -> Vec<OperandRole> {
         if ops.gated_ffn {
             roles.push(OperandRole::FfnGate);
         }
+        if ops.ffn_bias {
+            roles.push(OperandRole::FfnUpBias);
+            roles.push(OperandRole::FfnDownBias);
+        }
     }
     if ops.hybrid {
         roles.extend([
@@ -298,5 +309,23 @@ pub(super) fn required_roles(ops: &LayerOps) -> Vec<OperandRole> {
             OperandRole::PostExpertsNorm,
         ]);
     }
+    // A declared norm bias sits beside EVERY trunk norm weight the layer
+    // requires — derived from the weights required above, so the two
+    // sets cannot disagree about which sites exist.
+    if ops.norm_bias {
+        let biases: Vec<OperandRole> = roles.iter().filter_map(|r| norm_bias_role(*r)).collect();
+        roles.extend(biases);
+    }
     roles
+}
+
+/// The bias role paired with a trunk norm weight role, if it has one.
+pub(super) fn norm_bias_role(weight: OperandRole) -> Option<OperandRole> {
+    match weight {
+        OperandRole::PreAttentionNorm => Some(OperandRole::PreAttentionNormBias),
+        OperandRole::PostAttentionNorm => Some(OperandRole::PostAttentionNormBias),
+        OperandRole::PreFfnNorm => Some(OperandRole::PreFfnNormBias),
+        OperandRole::PostFfnNorm => Some(OperandRole::PostFfnNormBias),
+        _ => None,
+    }
 }

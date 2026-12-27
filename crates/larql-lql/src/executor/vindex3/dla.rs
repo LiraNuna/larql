@@ -415,10 +415,11 @@ pub(super) fn compute_dla_on_ids(
         None => u_diff,
     };
 
+    let last_pos = soft_prompt.map_or(0, |sp| sp.n_soft) + prompt_ids.len().saturating_sub(1);
     let h_emb_fallback = if trav.h_emb.is_none() {
         prompt_ids
             .last()
-            .and_then(|&tid| ops.embed_token(plan, runtime.backend(), tid).ok())
+            .and_then(|&tid| ops.embed_token(plan, runtime.backend(), tid, last_pos).ok())
     } else {
         None
     };

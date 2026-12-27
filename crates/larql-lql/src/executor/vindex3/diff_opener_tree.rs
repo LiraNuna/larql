@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use larql_inference::vindex3::{LogitsSession, Vindex3Session};
-use larql_kv::CanonicalKvState;
+use larql_kv::PrefixContinuation;
 use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
@@ -518,7 +518,7 @@ fn build_opener_tree(
                         prompt_ids,
                         dl,
                     ) {
-                        let mut dummy_kv = CanonicalKvState::new();
+                        let mut dummy_kv = PrefixContinuation::new();
                         let out = prefill_prepared_observed_resumed(
                             runtime.plan(),
                             ops,
@@ -600,7 +600,7 @@ fn build_opener_tree(
 fn expand_tree_node(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
-    kv: &CanonicalKvState,
+    kv: &PrefixContinuation,
     logits: &[f32],
     prefix: &mut Vec<u32>,
     prefix_prob: f64,
@@ -655,8 +655,8 @@ fn prefill_canonical(
     ops: &PreparedOperands,
     soft_prompt: Option<&SoftPromptState>,
     prompt_ids: &[u32],
-) -> Result<(CanonicalKvState, Vec<f32>), LqlError> {
-    let mut kv = CanonicalKvState::new();
+) -> Result<(PrefixContinuation, Vec<f32>), LqlError> {
+    let mut kv = PrefixContinuation::new();
     if let Some(sp) = soft_prompt {
         prefill_prepared_embeds(runtime.plan(), ops, &sp.embeds, runtime.backend(), &mut kv)
             .map_err(|e| LqlError::exec("diff_opener_tree soft-prompt prefill failed", e))?;

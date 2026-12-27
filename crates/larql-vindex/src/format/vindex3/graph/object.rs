@@ -11,6 +11,25 @@ use serde::{Deserialize, Serialize};
 pub enum ObjectKind {
     /// Token embedding table.
     Embedding,
+    /// A learned absolute position table (`wpe`), whose row `p` is added to
+    /// the token embedding at position `p` — the operand of the head
+    /// surface's `input_position` declaration. Its own object rather than
+    /// a second tensor inside [`Self::Embedding`]: the two tables are
+    /// different operations (a token lookup and a position lookup), and an
+    /// embedding object holding both would leave the op plan to tell them
+    /// apart by name.
+    PositionEmbedding,
+    /// The weight and bias of the norm between the token table and the
+    /// first layer (BLOOM's `word_embeddings_layernorm`) — the operands of
+    /// a head surface whose `embedding_norm` is `affine`.
+    EmbeddingNorm,
+    /// `[hidden, embedding]`: takes a token row to the stack's width
+    /// (OPT's `project_in`). Present iff the head surface declares a
+    /// `projected_width`.
+    InputProjection,
+    /// `[embedding, hidden]`: takes the stack's output to the head's width
+    /// (OPT's `project_out`). Present iff `InputProjection` is.
+    OutputProjection,
     /// The per-layer transformer stack (attention + FFN + norms).
     DecoderStack,
     /// The final norm before the output head.
@@ -71,6 +90,10 @@ impl ObjectKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Embedding => "embedding",
+            Self::PositionEmbedding => "position_embedding",
+            Self::EmbeddingNorm => "embedding_norm",
+            Self::InputProjection => "input_projection",
+            Self::OutputProjection => "output_projection",
             Self::DecoderStack => "decoder_stack",
             Self::FinalNorm => "final_norm",
             Self::OutputHead => "output_head",
@@ -145,14 +168,18 @@ impl SourceBinding {
     }
 }
 
-/// The object owning `source_name`: among every binding of every object
-/// that covers the name, the one with the **longest** prefix wins. This is
+/// The object owning `source_name` of `artifact`: among every binding of
+/// every object into that artifact that covers the name, the one with the
+/// **longest** prefix wins. The artifact is part of the question because two
+/// checkpoints in one system routinely spell the same tensor name, and a
+/// deeper binding into one says nothing about the other's bytes. This is
 /// the single membership rule of the graph — it lets an expert bank bound
 /// at `model.layers.3.mlp.experts` carve its tensors out of a stack bound
 /// at `model.layers` with no exclusion lists, and it is what encode, verify
 /// and the operand tables all consult so none can disagree.
 pub fn most_specific_owner<'a>(
     objects: impl IntoIterator<Item = &'a LogicalObject>,
+    artifact: &str,
     source_name: &str,
 ) -> Option<&'a LogicalObject> {
     objects
@@ -161,7 +188,7 @@ pub fn most_specific_owner<'a>(
             object
                 .source_bindings
                 .iter()
-                .filter(|b| b.covers(source_name))
+                .filter(|b| b.artifact == artifact && b.covers(source_name))
                 .map(|b| b.tensor_prefix.len())
                 .max()
                 .map(|depth| (depth, object))

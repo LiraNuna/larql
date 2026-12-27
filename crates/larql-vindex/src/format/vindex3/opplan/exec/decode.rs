@@ -28,6 +28,7 @@ use std::borrow::Cow;
 use super::address::CarrierAddress;
 use super::attention_residual::{self, BoundaryPhase};
 use super::backend::PlanBackend;
+use super::batch_site::{carrier_norm_off_single_stream, parallel_off_single_stream};
 use super::continuation_registry::BoxedContinuation;
 use super::hyper_connection::{self, Bundle, Mutation, SiteReduction};
 use super::intervene::{Firing, Intervention};
@@ -39,13 +40,15 @@ use super::observe::{
     HcSite, HcSiteRecord, HistoryWriteMode, StepEvent, StepObserver,
 };
 use super::prepared::{
-    PreparedAttentionResidual, PreparedAttnResSite, PreparedHcSite, PreparedOperands,
+    PreparedAttentionResidual, PreparedAttnResSite, PreparedHcSite, PreparedNorm, PreparedOperands,
 };
 use crate::error::VindexError;
-use larql_models::config::HyperConnection;
+use larql_models::config::{HyperConnection, SublayerOrder};
 
 use super::super::ComponentOpPlan;
 
+mod heads;
+mod points;
 mod run;
 mod steps;
 
@@ -62,6 +65,9 @@ enum OperandsSlot<'a> {
     /// arm is a one-shot session that can afford the indirection.
     Owned(Box<PreparedOperands>),
     Borrowed(&'a PreparedOperands),
+    /// An image a runtime keeps between sessions and may replace while this
+    /// one runs: the session holds it alive until it ends.
+    Shared(std::sync::Arc<PreparedOperands>),
 }
 
 impl OperandsSlot<'_> {
@@ -69,6 +75,7 @@ impl OperandsSlot<'_> {
         match self {
             OperandsSlot::Owned(ops) => ops,
             OperandsSlot::Borrowed(ops) => ops,
+            OperandsSlot::Shared(ops) => ops,
         }
     }
 }
@@ -183,6 +190,11 @@ pub(super) struct StepRun {
     pub(super) head_firings: Vec<HeadFiring>,
     /// Every ShortConv channel intervention that fired on this step.
     pub(super) short_conv_firings: Vec<ShortConvFiring>,
+    /// Every head executed as a fixed edge on this step (GRAPH-EDGE-1).
+    pub(super) edge_firings: Vec<super::fixed_edge::EdgeFiring>,
+    /// Every value-row intervention that fired on this step
+    /// (V3-INTERVENE-3). Empty on the production step.
+    pub(super) cache_row_firings: Vec<super::intervene_rows::CacheRowFiring>,
     /// The `[hidden]` vector the exit reduced to, before the final norm.
     #[cfg(test)]
     pub(super) exit: Option<Vec<f32>>,
@@ -201,6 +213,9 @@ pub struct DecodeSession<'a, B: PlanBackend> {
     /// Set when a failed block advance could not be put back. The session
     /// then refuses every step, whether or not the provider records it.
     fault: Option<String>,
+    /// The token that entered each position this session stepped, `None`
+    /// where an external row entered instead; read by conditional edges.
+    history: Vec<Option<u32>>,
 }
 
 impl<'a, B: PlanBackend> DecodeSession<'a, B> {}
@@ -228,6 +243,10 @@ struct SiteContext<'i> {
     /// a component that declares one, so the write record can carry
     /// what happens to its `after` before the layer boundary.
     layer_scale: Option<f32>,
+    /// The norm that replaces the carrier after this site's write, on a
+    /// post-residual layer. Applied by [`leave_site`], after an
+    /// intervention on the written carrier.
+    carrier_norm: Option<&'i PreparedNorm>,
 }
 
 /// Enter one site: produce the `[hidden]` vector the branch consumes.
@@ -270,6 +289,21 @@ fn enter_site(
              disagree; preparation should have refused the image"
                 .to_string(),
         )),
+    }
+}
+
+/// The FFN branch's input on a parallel block: the carrier as it entered
+/// the layer. `None` on a sequential one, whose FFN reads the carrier the
+/// attention write left.
+fn parallel_branch_input(
+    order: SublayerOrder,
+    carrier: &Carrier,
+    layer: usize,
+) -> Result<Option<Vec<f32>>, VindexError> {
+    match (order, carrier) {
+        (SublayerOrder::Sequential, _) => Ok(None),
+        (SublayerOrder::Parallel, Carrier::Single(h)) => Ok(Some(h.clone())),
+        (SublayerOrder::Parallel, _) => Err(parallel_off_single_stream(layer)),
     }
 }
 
@@ -458,6 +492,9 @@ fn leave_site<B: PlanBackend + ?Sized>(
     context: SiteContext<'_>,
     observer: &mut dyn StepObserver,
 ) -> Result<(), VindexError> {
+    if context.carrier_norm.is_some() && !matches!(carrier, Carrier::Single(_)) {
+        return Err(carrier_norm_off_single_stream(context.layer));
+    }
     // The attention-residual write, and it is NOT always an add: a
     // boundary reset this prefix, and then the branch's output BECOMES
     // the prefix rather than being added to one. `History::write` is one
@@ -551,6 +588,7 @@ fn leave_site<B: PlanBackend + ?Sized>(
                 }
                 _ => Cow::Borrowed(delta.as_slice()),
             };
+            let normalised = context.carrier_norm.map(|norm| norm.apply(backend, h));
             // V3-OBS-1: the write, borrowed where it landed. Values
             // first, then the structural event that closes it.
             observer.carrier_write(CarrierWriteRecord {
@@ -560,7 +598,17 @@ fn leave_site<B: PlanBackend + ?Sized>(
                 delta: &delta,
                 after: h.as_slice(),
                 layer_scale: context.layer_scale,
+                normalised: normalised.as_deref(),
             });
+            if let Some(normalised) = normalised {
+                *h = normalised;
+                name(
+                    observer,
+                    &context,
+                    CarrierForm::Single,
+                    CarrierTransition::Normalise { site: context.site },
+                );
+            }
             observer.event(StepEvent::CarrierWrite {
                 layer: context.layer,
                 site: context.site,

@@ -3,7 +3,10 @@
 //! The base vindex is always readonly. All mutations go through a patch overlay.
 //! INSERT/DELETE/UPDATE auto-start an anonymous patch session if none is active.
 
+mod attention;
 mod backend;
+mod binding_policy;
+mod clause_refusal;
 pub(crate) mod compact;
 mod extract_hint;
 mod facts;
@@ -20,6 +23,7 @@ pub(crate) mod query;
 mod relation_resolver;
 mod remote;
 mod remove_refusal;
+mod report;
 mod trace;
 pub(crate) mod tuning;
 mod verify;
@@ -33,6 +37,7 @@ use std::path::PathBuf;
 use crate::ast::*;
 use crate::capability::CapabilityProfile;
 use crate::error::LqlError;
+use clause_refusal::{refuse_clauses, ANYWHERE};
 
 pub mod balance_trace;
 pub mod install_fault;
@@ -111,6 +116,14 @@ pub struct Session {
     pub(crate) ref_cache_dir: Option<PathBuf>,
     /// Optional per-layer `bf16` residual rounding emulation (`--sim-bf16`) for fragility audits.
     pub(crate) sim_bf16: bool,
+    /// See [`Self::set_resident_memory`].
+    pub(crate) resident_memory: Option<u64>,
+    /// Prompts `LET` named. Kept across `USE`: a prompt is text or ids, checked when it runs.
+    pub(crate) prompts: std::collections::BTreeMap<String, attention::NamedPrompt>,
+    /// Cached-row captures by name. Dropped by `USE`: rows belong to the model they came from.
+    pub(crate) captures: std::collections::BTreeMap<String, attention::NamedCapture>,
+    /// The statement's structured record, for `larql lql --json`. See [`report`].
+    pub(crate) reports: report::Reports,
 }
 
 /// Where a VINDEX3 execution representation may come from, as the session's binding policy.
@@ -151,6 +164,10 @@ impl Session {
             base_cache_dir: None,
             ref_cache_dir: None,
             sim_bf16: false,
+            resident_memory: None,
+            prompts: std::collections::BTreeMap::new(),
+            captures: std::collections::BTreeMap::new(),
+            reports: report::Reports::default(),
         }
     }
 
@@ -267,7 +284,11 @@ impl Session {
             base_cache_dir: _,
             ref_cache_dir: _,
             sim_bf16: _,
+            resident_memory: _,
+            prompts: _,
+            reports: _,
             // Reset: everything the previous binding's statements built.
+            captures,
             patch_recording,
             auto_patch,
             decoy_residual_cache,
@@ -287,33 +308,7 @@ impl Session {
         self.epoch = epoch;
         self.mutations_since_minor = mutations_since_minor;
         self.mutations_since_major = mutations_since_major;
-    }
-
-    /// Choose where a VINDEX3 container bound by a LATER `USE` may take its execution representation from.
-    ///
-    /// The default, [`RepresentationSource::Stored`], executes the stored weights: the loader manufactures
-    /// nothing. [`RepresentationSource::Auto`] lets the CPU loader quantise a matrix whose stored image does
-    /// not fit the host's cache, which is faster on large models and changes the arithmetic, and so the
-    /// logits. It is a performance choice the embedding program makes explicitly. A container already bound
-    /// keeps the source it was bound under.
-    pub fn set_representation_source(&mut self, source: RepresentationSource) {
-        self.representation_source = source;
-    }
-
-    /// The tensors of the bound VINDEX3 container that were quantised at load so far, by name: the operands
-    /// this session does not execute from their stored bytes. `None` without a VINDEX3 binding. Empty under
-    /// [`RepresentationSource::Stored`]. Operands load when first needed, so ask after the statement whose
-    /// execution is in question.
-    pub fn runtime_quantised_tensors(&self) -> Option<Vec<String>> {
-        match &self.backend {
-            Backend::Vindex3 { runtime, .. } => Some(runtime.store().runtime_quantised_tensors()),
-            _ => None,
-        }
-    }
-
-    /// The source a later `USE` will bind a VINDEX3 container under.
-    pub fn representation_source(&self) -> RepresentationSource {
-        self.representation_source
+        self.captures = captures;
     }
 
     /// Sets (or, with `None`, removes) the hook `USE` asks about a literal
@@ -442,13 +437,14 @@ impl Session {
                 nearest,
                 order,
                 limit,
-            } => match source {
-                SelectSource::Edges => {
-                    self.exec_select(fields, conditions, nearest.as_ref(), order.as_ref(), *limit)
-                }
-                SelectSource::Features => self.exec_select_features(conditions, *limit),
-                SelectSource::Entities => self.exec_select_entities(conditions, *limit),
-            },
+            } => self.exec_select_from(
+                source,
+                fields,
+                conditions,
+                nearest.as_ref(),
+                order.as_ref(),
+                *limit,
+            ),
             Statement::Explain {
                 prompt,
                 mode,
@@ -459,10 +455,30 @@ impl Session {
                 relations_only,
                 with_attention,
             } => match mode {
-                ExplainMode::Walk => self.exec_explain(prompt, layers.as_ref(), *verbose),
-                ExplainMode::Infer => {
-                    self.exec_infer_trace(prompt, *top, *band, *relations_only, *with_attention)
+                ExplainMode::Walk => {
+                    refuse_clauses(
+                        "EXPLAIN WALK",
+                        ANYWHERE,
+                        &[("WITH ATTENTION", *with_attention)],
+                    )?;
+                    self.exec_explain(
+                        prompt,
+                        layers.as_ref(),
+                        *band,
+                        *verbose,
+                        *top,
+                        *relations_only,
+                    )
                 }
+                ExplainMode::Infer => self.exec_infer_trace(
+                    prompt,
+                    *top,
+                    layers.as_ref(),
+                    *band,
+                    *verbose,
+                    *relations_only,
+                    *with_attention,
+                ),
             },
             Statement::ShowRelations {
                 layer,
@@ -618,7 +634,27 @@ impl Session {
                 compare,
                 route,
                 generate,
-            } => self.exec_infer(prompt, *top, *compare, route.as_ref(), *generate),
+                analysis,
+            } => match self.prompt_text(prompt)? {
+                Some(text) if analysis.is_empty() && !self.reports.enabled() => {
+                    self.exec_infer(&text, *top, *compare, route.as_ref(), *generate)
+                }
+                // A token prompt alone prints INFER's default top 5.
+                _ => {
+                    refuse_clauses(
+                        "INFER",
+                        "where INFER steps the prompt token by token (PROBE, WATCH, SCORE, WITH, \
+                         a TOKENS prompt, or --json)",
+                        &[("COMPARE", *compare), ("ROUTE VERIFY", route.is_some())],
+                    )?;
+                    self.exec_infer_stepped(
+                        prompt,
+                        top.or_else(|| analysis.is_empty().then_some(5)),
+                        *generate,
+                        analysis,
+                    )
+                }
+            },
             // DELETE and UPDATE open the auto-patch themselves, once the
             // WHERE clause is validated and has matched something: a
             // refused or no-op statement leaves the session as it was.
@@ -693,6 +729,65 @@ impl Session {
             Statement::ShowPatches => self.exec_show_patches(),
             Statement::RemovePatch { path } => self.exec_remove_patch(path),
             Statement::Help { topic } => crate::help::help_lines(topic.as_deref()),
+            // ── Attention ──
+            Statement::Let { name, source } => self.exec_let(name, source),
+            Statement::ShowPrompts => self.exec_show_prompts(),
+            Statement::ShowCaptures => self.exec_show_captures(),
+            Statement::Attention {
+                prompt,
+                heads,
+                position,
+                top,
+                edits,
+            } => self.exec_attention(prompt, heads, *position, *top, edits),
+            Statement::Induction { prompt, top } => self.exec_induction(prompt, *top),
+            Statement::CaptureRows {
+                kind,
+                prompt,
+                positions,
+                heads,
+                name,
+            } => self.exec_capture_rows(*kind, prompt, positions, heads, name),
+            Statement::CaptureHeadOutput {
+                prompt,
+                positions,
+                heads,
+                name,
+            } => self.exec_capture_head_output(prompt, positions, heads, name),
+            Statement::CaptureResidual {
+                site,
+                prompt,
+                positions,
+                layers,
+                name,
+            } => self.exec_capture_residual(*site, prompt, positions, layers, name),
+            Statement::CaptureSite {
+                target,
+                prompts,
+                name,
+            } => self.exec_capture_site(target, prompts, name),
+            Statement::PreviousToken {
+                prompt,
+                position,
+                top,
+            } => self.exec_previous_token(prompt, *position, *top),
+            Statement::CompareResidual {
+                a,
+                b,
+                positions,
+                layers,
+                sites,
+                heads,
+            } => self.exec_compare_residual(a, b, *positions, layers, sites, heads),
+            Statement::Lens {
+                prompt,
+                position,
+                layers,
+                probes,
+                top,
+            } => self.exec_lens(prompt, *position, layers, probes, *top),
+            Statement::ExportCapture { name, output } => self.exec_export_capture(name, output),
+            Statement::ImportCapture { name, input } => self.exec_import_capture(name, input),
             // ── Trace commands ──
             Statement::Trace {
                 prompt,

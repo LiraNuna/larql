@@ -8,11 +8,30 @@ use crate::config::{
     default_position_policy_for_layer, ModelArchitecture, ModelConfig, PositionPolicy,
     POSITION_EMBEDDING_TYPE_ROPE,
 };
+use crate::loading::gguf::GgufFile;
 use crate::multimodal::{MultiModalProtocol, PlaceholderProtocol, PrecomputedScaling, TokenBudget};
 
 /// The one `model_type` in this family whose rotary embedding is
 /// conditional. See [`GraniteArch::position_policy_for_layer`].
 const GRANITE_MOE_HYBRID: &str = "granitemoehybrid";
+
+/// Granite's four scalar multipliers: `(gguf suffix, hf key)`. On the family's
+/// row, not in the shared table, because `logit_scale` divides the logits here
+/// and multiplies them on other architectures.
+const GRANITE_GGUF_SCALES: &[(&str, &str)] = &[
+    ("embedding_scale", "embedding_multiplier"),
+    ("residual_scale", "residual_multiplier"),
+    ("attention.scale", "attention_multiplier"),
+    ("logit_scale", "logits_scaling"),
+];
+
+pub(crate) fn granite_gguf_config(gguf: &GgufFile, config: &mut serde_json::Value) {
+    for (gguf_key, hf_key) in GRANITE_GGUF_SCALES {
+        if let Some(scale) = gguf.arch_f64(gguf_key) {
+            config[*hf_key] = serde_json::json!(scale);
+        }
+    }
+}
 
 /// Multi-modal contract for Granite Vision models.
 pub struct GraniteVisionMultiModal;
@@ -322,6 +341,16 @@ mod tests {
             post_norm_eps: None,
             attention_bias: None,
             qkv_bias: None,
+            declares_rotary: false,
+            use_parallel_residual: None,
+            do_layer_norm_before: None,
+            remove_final_layer_norm: None,
+            word_embed_proj_dim: None,
+            rotary_dim: None,
+            scale_attn_weights: None,
+            scale_attn_by_inverse_layer_idx: None,
+            reorder_and_upcast_attn: None,
+            add_cross_attention: None,
             mlp_bias: None,
             hidden_act: None,
             activation_situ_beta: None,

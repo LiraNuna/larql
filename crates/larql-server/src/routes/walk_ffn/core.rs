@@ -12,8 +12,6 @@
 //! fixture. This file is excluded from per-file coverage gating in
 //! `coverage-policy.json` until a MoE-shard test fixture lands.
 
-use larql_vindex::PatchOverrides;
-
 use crate::error::ServerError;
 use crate::state::LoadedModel;
 
@@ -87,7 +85,7 @@ pub(crate) fn run_full_output_core(
             }
             let proxy = Q4kProxy {
                 arch,
-                index: patched.base(),
+                index: crate::state::base_only(&patched, "walk-ffn on a quantised vindex")?,
             };
 
             // Run the full FFN forward which returns h_post_ffn (residual already added).
@@ -96,42 +94,13 @@ pub(crate) fn run_full_output_core(
                 larql_inference::forward::run_ffn(weights, &x, layer, &proxy, false);
             let h1 = &h_post_ffn_dense - &x;
 
-            // Build router weights from model vectors.
-            fn get_vec(
-                vectors: &std::collections::HashMap<String, Vec<f32>>,
-                k: Option<String>,
-            ) -> &[f32] {
-                k.and_then(|k| vectors.get(&k))
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[])
-            }
-
-            let router_proj_key = arch.moe_router_key(layer).ok_or_else(|| {
-                ServerError::BadRequest(format!("layer {layer}: no MoE router weights"))
-            })?;
-            let router_proj = weights
-                .vectors
-                .get(&router_proj_key)
+            // The router every other remote-expert path uses, so an
+            // architecture whose routing rule it does not compute is refused.
+            let router = larql_inference::vindex::build_moe_router_weights(weights, arch, layer)
+                .map_err(|e| ServerError::BadRequest(e.to_string()))?
                 .ok_or_else(|| {
-                    ServerError::BadRequest(format!("layer {layer}: router_proj not in vectors"))
-                })?
-                .as_slice();
-
-            let router = larql_inference::ffn::MoeRouterWeights {
-                router_proj,
-                router_scale: get_vec(&weights.vectors, arch.moe_router_scale_key(layer)),
-                router_per_expert_scale: get_vec(
-                    &weights.vectors,
-                    arch.moe_router_per_expert_scale_key(layer),
-                ),
-                router_norm: get_vec(&weights.vectors, arch.moe_router_norm_key(layer)),
-                router_norm_parameter_free: arch.moe_router_norm_parameter_free(),
-                router_input_scalar: arch.moe_router_input_scalar().unwrap_or(1.0),
-                pre_experts_norm: get_vec(&weights.vectors, arch.moe_pre_experts_norm_key(layer)),
-                post_experts_norm: get_vec(&weights.vectors, arch.moe_post_experts_norm_key(layer)),
-                num_experts: arch.num_experts(),
-                top_k: arch.num_experts_per_token(),
-            };
+                    ServerError::BadRequest(format!("layer {layer}: no MoE router weights"))
+                })?;
 
             // Remote expert dispatch — returns the expert-block contribution
             // (same shape as x).
@@ -224,8 +193,6 @@ pub(crate) fn run_full_output_core(
     let x = Array2::from_shape_vec((seq_len, hidden), req.residual.clone())
         .map_err(|e| ServerError::Internal(format!("reshape residual: {e}")))?;
 
-    let use_l2_cache = seq_len == 1;
-
     let mut entries = Vec::with_capacity(scan_layers.len());
     for &layer in scan_layers {
         if layer >= model.config.num_layers {
@@ -235,34 +202,13 @@ pub(crate) fn run_full_output_core(
             )));
         }
 
-        let l2_key = if use_l2_cache
-            && !(*patched).has_overrides_at(layer)
-            && req.top_k > 0
-            && patched.gate_vectors_at(layer).is_some()
-        {
-            let x_1d = x.row(0).to_owned();
-            let hits = patched.gate_knn(layer, &x_1d, req.top_k);
-            let feat_ids: Vec<usize> = hits.iter().map(|(f, _)| *f).collect();
-            let key = crate::ffn_l2_cache::FfnL2Cache::key(&feat_ids);
-            if let Some(cached) = model.ffn_l2_cache.get(layer, key) {
-                entries.push(FfnEntry {
-                    layer,
-                    output: (*cached).clone(),
-                });
-                continue;
-            }
-            Some(key)
-        } else {
-            None
-        };
-
         let layer_t0 = std::time::Instant::now();
         let out = if let Some(ref wf) = walk_ffn {
             wf.forward(layer, &x)
         } else {
             larql_inference::vindex::kquant_ffn_forward_layer(
                 &*weights.arch,
-                patched.base(),
+                crate::state::base_only(&patched, "walk-ffn on a quantised vindex")?,
                 layer,
                 &x,
             )
@@ -272,10 +218,6 @@ pub(crate) fn run_full_output_core(
 
         let output: Vec<f32> = out.into_iter().collect();
         debug_assert_eq!(output.len(), seq_len * hidden);
-
-        if let Some(key) = l2_key {
-            model.ffn_l2_cache.insert(layer, key, output.clone());
-        }
 
         entries.push(FfnEntry { layer, output });
     }

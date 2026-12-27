@@ -268,6 +268,7 @@ pub fn surface_from_resolved(
             sinks: execution.attention_sinks,
             attention_bias: execution.attention_bias,
             qkv_bias: execution.qkv_bias,
+            output_bias: execution.attention_output_bias,
         }),
         ffn: has_ffn.then(|| FfnSurface {
             intermediate_size: dense_ffn_width,
@@ -300,6 +301,8 @@ pub fn surface_from_resolved(
                     }
                 },
             }),
+            bias: execution.ffn_bias,
+            legacy_activation_word: execution.legacy_activation_word.clone(),
         }),
         norm: NormSurface {
             pre: execution.norm_pre,
@@ -308,6 +311,8 @@ pub fn surface_from_resolved(
             // From operand evidence via `attach_stack_evidence`, once the
             // builder knows the component's stack object.
             placement: None,
+            bias: execution.norm_bias,
+            final_site: execution.block_form.final_norm,
         },
         // Attached by the builder once it knows the component's objects.
         head: None,
@@ -360,11 +365,21 @@ pub fn attach_stack_evidence(
                 }
                 _ => false,
             });
+    let form = inventory
+        .resolved
+        .execution
+        .as_ref()
+        .map(|e| e.block_form)
+        .unwrap_or_default();
     let evidence = if mixer_only {
         super::super::roles::mixer_norm_placement_evidence(relative.iter().map(String::as_str))
+    } else if form.shared_branch_norm {
+        super::super::roles::shared_norm_placement_evidence(relative.iter().map(String::as_str))
     } else {
         super::super::roles::norm_placement_evidence(relative.iter().map(String::as_str))
     };
+    let evidence =
+        evidence.and_then(|found| super::super::roles::declared_norm_placement(found, &form));
     match evidence {
         Ok(placement) => {
             surface.norm.placement = Some(placement);
@@ -423,5 +438,8 @@ pub fn head_from_resolved(inventory: &ArchitectureInventory) -> Result<HeadSurfa
         output_multiplier: execution.output_multiplier,
         final_logit_softcapping: execution.final_logit_softcapping,
         head_reuses_embedding: execution.head_reuses_embedding,
+        bias: execution.head_bias,
+        projected_width: execution.projected_embedding_width,
+        input_position: execution.input_position,
     })
 }

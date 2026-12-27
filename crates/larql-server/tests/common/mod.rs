@@ -22,7 +22,6 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use larql_server::cache::DescribeCache;
-use larql_server::ffn_l2_cache::FfnL2Cache;
 use larql_server::session::SessionManager;
 use larql_server::state::{AppState, LoadedModel};
 use larql_vindex::{
@@ -154,7 +153,6 @@ pub fn model_functional(id: &str) -> Arc<LoadedModel> {
         bitnet_model: std::sync::OnceLock::new(),
         bitnet_init: std::sync::Mutex::new(()),
         probe_labels: std::collections::HashMap::new(),
-        ffn_l2_cache: larql_server::ffn_l2_cache::FfnL2Cache::new(1),
         layer_latency_tracker: std::sync::Arc::new(
             larql_server::metrics::LayerLatencyTracker::new(),
         ),
@@ -199,7 +197,6 @@ pub fn model_infer_enabled(id: &str) -> Arc<LoadedModel> {
         bitnet_model: std::sync::OnceLock::new(),
         bitnet_init: std::sync::Mutex::new(()),
         probe_labels: std::collections::HashMap::new(),
-        ffn_l2_cache: larql_server::ffn_l2_cache::FfnL2Cache::new(1),
         layer_latency_tracker: std::sync::Arc::new(
             larql_server::metrics::LayerLatencyTracker::new(),
         ),
@@ -285,7 +282,6 @@ impl ModelBuilder {
             bitnet_model: std::sync::OnceLock::new(),
             bitnet_init: std::sync::Mutex::new(()),
             probe_labels: self.probe_labels,
-            ffn_l2_cache: FfnL2Cache::new(1),
             layer_latency_tracker: std::sync::Arc::new(
                 larql_server::metrics::LayerLatencyTracker::new(),
             ),
@@ -375,7 +371,6 @@ pub fn model_with_real_weights_and_labels(
         bitnet_model: std::sync::OnceLock::new(),
         bitnet_init: std::sync::Mutex::new(()),
         probe_labels,
-        ffn_l2_cache: FfnL2Cache::new(1),
         layer_latency_tracker: std::sync::Arc::new(
             larql_server::metrics::LayerLatencyTracker::new(),
         ),
@@ -405,9 +400,16 @@ pub fn model_with_real_weights_and_labels(
 pub fn model_with_q4k_weights(
     id: &str,
 ) -> (Arc<LoadedModel>, synthetic_q4k_vindex::SyntheticQ4kVindex) {
+    model_from_q4k_fixture(id, synthetic_q4k_vindex::build())
+}
+
+/// Load a Q4K fixture the caller built, wired as [`model_with_q4k_weights`].
+pub fn model_from_q4k_fixture(
+    id: &str,
+    fixture: synthetic_q4k_vindex::SyntheticQ4kVindex,
+) -> (Arc<LoadedModel>, synthetic_q4k_vindex::SyntheticQ4kVindex) {
     use larql_vindex::{SilentLoadCallbacks, VectorIndex};
 
-    let fixture = synthetic_q4k_vindex::build();
     let mut cb = SilentLoadCallbacks;
     let mut index =
         VectorIndex::load_vindex(&fixture.dir, &mut cb).expect("load synthetic Q4K vindex");
@@ -457,7 +459,6 @@ pub fn model_with_q4k_weights(
         bitnet_model: std::sync::OnceLock::new(),
         bitnet_init: std::sync::Mutex::new(()),
         probe_labels: HashMap::new(),
-        ffn_l2_cache: FfnL2Cache::new(1),
         layer_latency_tracker: std::sync::Arc::new(
             larql_server::metrics::LayerLatencyTracker::new(),
         ),

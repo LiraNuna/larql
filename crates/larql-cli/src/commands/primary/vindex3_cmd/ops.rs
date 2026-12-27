@@ -39,6 +39,32 @@ pub(super) fn run_ops(args: OpsArgs) -> Result<(), Box<dyn std::error::Error>> {
                 embedding.vocab_size,
                 scalar(embedding.scale)
             );
+            if let Some(norm) = &embedding.norm {
+                println!(
+                    "embedding norm: {:?} eps {}{}",
+                    norm.kind,
+                    norm.eps,
+                    if norm.affine {
+                        ", with weight and bias"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if let Some(projection) = &embedding.projection {
+                println!(
+                    "embedding projection: {} to {} from {}",
+                    embedding.table_width(),
+                    embedding.stream_width(),
+                    projection.object
+                );
+            }
+            if let Some(position) = &embedding.position {
+                println!(
+                    "input position: {:?} from {}",
+                    position.encoding, position.table.object
+                );
+            }
         }
         match args.layer {
             Some(layer) => match plan.layers.iter().find(|l| l.layer == layer) {
@@ -130,8 +156,13 @@ pub(super) fn run_ops(args: OpsArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(output) = &plan.output {
             println!(
-                "output: {} multiplier {}{}",
+                "output: {}{} multiplier {}{}",
                 output.projection.object,
+                match (&output.input_projection, &output.bias) {
+                    (Some(_), _) => " after a projection of its input",
+                    (None, Some(_)) => " +bias",
+                    (None, None) => "",
+                },
                 scalar(output.multiplier),
                 output
                     .softcapping
@@ -194,6 +225,12 @@ fn print_layer(component: &str, layer: &LayerPlan) {
         LayerAttention::ShortConv(op) => print_short_conv(op),
     }
     println!("  residual");
+    if let Some(op) = &layer.carrier_norms {
+        norm(&op.attention, "residual");
+    }
+    if layer.sublayer_order == larql_models::config::SublayerOrder::Parallel {
+        println!("  (parallel: the FFN reads the residual entering the layer)");
+    }
     if let Some(op) = &layer.post_attention_norm {
         norm(op, "post_attention");
     }
@@ -262,6 +299,9 @@ fn print_layer(component: &str, layer: &LayerPlan) {
     // A mixer-only layer has one residual add, printed after its mixer.
     if layer.ffn.is_some() {
         println!("  residual");
+    }
+    if let Some(op) = &layer.carrier_norms {
+        norm(&op.ffn, "residual");
     }
     if let Some(scale) = &layer.layer_scale {
         println!("  × layer_scale {}/{}", scale.object, scale.tensor);

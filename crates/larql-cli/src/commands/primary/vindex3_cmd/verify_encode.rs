@@ -22,8 +22,11 @@ pub(super) fn run_verify(args: VerifyArgs) -> Result<(), Box<dyn std::error::Err
         }
         named.push((artifact_name(path), load_artifact(path)?));
     }
-    let verification =
-        larql_vindex::format::vindex3::verify_system::verify_system(&named, &args.container)?;
+    let verification = larql_vindex::format::vindex3::verify_system::verify_system_for(
+        &named,
+        &args.container,
+        args.capability.map(Into::into),
+    )?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&verification)?);
     } else {
@@ -57,6 +60,12 @@ pub(super) fn run_verify(args: VerifyArgs) -> Result<(), Box<dyn std::error::Err
                     check.detail.clone()
                 },
             );
+        }
+        if !verification.not_compared.is_empty() {
+            println!("not compared with the source:");
+            for item in &verification.not_compared {
+                println!("  {item}");
+            }
         }
     }
     if verification.verified {

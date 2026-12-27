@@ -276,7 +276,7 @@ pub(super) fn forward_final_hidden_capturing_with_tap(
     let run_with_taps = |prefix_len: usize,
                          prefix_rows: Option<Vec<Vec<f32>>>,
                          kv: &mut dyn KvState,
-                         kv_before_suffix: Option<larql_kv::CanonicalKvState>,
+                         kv_before_suffix: Option<larql_kv::PrefixContinuation>,
                          do_ephemeral: Option<usize>|
      -> Result<ForwardTapOut, LqlError> {
         let sink_limit = want_layer
@@ -484,7 +484,7 @@ pub(super) fn forward_final_hidden_resumed_upgrading_with_tap(
     let run_resumed_with_taps = |kv: &mut dyn KvState,
                                  prefix_len: usize,
                                  prefix_rows: Option<Vec<Vec<f32>>>,
-                                 kv_before_suffix: Option<larql_kv::CanonicalKvState>,
+                                 kv_before_suffix: Option<larql_kv::PrefixContinuation>,
                                  do_upgrade: Option<(usize, &str)>,
                                  do_ephemeral: Option<usize>|
      -> Result<ForwardTapOut, LqlError> {
@@ -664,7 +664,7 @@ fn build_suffix_ephemeral_ckpt(
     prefix_len: usize,
     suffix_rows: &[Vec<f32>],
     prompt_len: usize,
-    kv_at_prefix: Option<larql_kv::CanonicalKvState>,
+    kv_at_prefix: Option<larql_kv::PrefixContinuation>,
     emb_last: Option<&Vec<f32>>,
     post_attn: &[Option<Vec<f32>>],
     post_layer: &[Option<Vec<f32>>],

@@ -2,6 +2,7 @@
 
 use crate::executor::Session;
 use crate::parser;
+use crate::statement_split::{batch_statements, strip_comments};
 
 use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
@@ -218,17 +219,8 @@ pub fn run_batch_outcome_in(session: &mut Session, input: &str) -> BatchOutcome 
     let mut outcome = BatchOutcome::default();
 
     // Split on semicolons, handling strings
-    for stmt_text in split_statements(input) {
-        // Strip leading comment lines so "-- comment\nSTATS;" isn't skipped
-        let trimmed: String = stmt_text
-            .lines()
-            .filter(|l| !l.trim().starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let trimmed = trimmed.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    for trimmed in batch_statements(input) {
+        let trimmed = trimmed.as_str();
         match parser::parse(trimmed) {
             Ok(stmt) if outcome.errors > 0 && stmt.writes_artifact() => {
                 outcome.lines.push(format!(
@@ -262,7 +254,7 @@ const REFUSAL_LABEL_CHARS: usize = 60;
 
 /// The statement as written, shortened, for a refusal message. The whole
 /// text rather than its keyword, so a pipe names its writing half too.
-fn statement_label(statement: &str) -> String {
+pub(crate) fn statement_label(statement: &str) -> String {
     let flat = statement
         .trim_end_matches(';')
         .split_whitespace()
@@ -334,7 +326,14 @@ pub(crate) fn classify_input(line: &str, buf: &mut String) -> LineAction {
     }
     buf.push_str(line);
 
-    let trimmed_stmt = buf.trim();
+    // Judged without comments: a `;` inside one ends nothing, and a comment
+    // after the `;` does not keep the statement open.
+    let code = strip_comments(buf);
+    let trimmed_stmt = code.trim();
+    if trimmed_stmt.is_empty() {
+        buf.clear();
+        return LineAction::Skip;
+    }
     if !trimmed_stmt.ends_with(';')
         && !trimmed_stmt.to_uppercase().starts_with("STATS")
         && !trimmed_stmt.to_uppercase().starts_with("SHOW MODELS")
@@ -399,7 +398,6 @@ pub(crate) fn split_statements(input: &str) -> Vec<String> {
 
     stmts
 }
-
 /// The REPL's own commands, which are not LQL statements.
 const META_COMMANDS: &str = "
 REPL commands (no semicolon):
@@ -420,46 +418,6 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ── Statement splitting ──
-
-    #[test]
-    fn split_single_statement() {
-        let stmts = split_statements("STATS;");
-        assert_eq!(stmts.len(), 1);
-        assert_eq!(stmts[0].trim(), "STATS;");
-    }
-
-    #[test]
-    fn split_multiple_statements() {
-        let stmts = split_statements("STATS; SHOW MODELS;");
-        assert_eq!(stmts.len(), 2);
-    }
-
-    #[test]
-    fn split_preserves_strings_with_semicolons() {
-        let stmts = split_statements(r#"WALK "hello; world" TOP 5;"#);
-        assert_eq!(stmts.len(), 1);
-        assert!(stmts[0].contains("hello; world"));
-    }
-
-    #[test]
-    fn split_multiline() {
-        let stmts = split_statements("STATS;\nSHOW MODELS;\nSHOW LAYERS;");
-        assert_eq!(stmts.len(), 3);
-    }
-
-    #[test]
-    fn split_empty_input() {
-        let stmts = split_statements("");
-        assert!(stmts.is_empty());
-    }
-
-    #[test]
-    fn split_trailing_text_without_semicolon() {
-        let stmts = split_statements("STATS; SHOW MODELS");
-        assert_eq!(stmts.len(), 2);
-    }
 
     // ── Completeness check ──
 
@@ -556,27 +514,6 @@ mod tests {
         let result = run_batch("-- header\nSHOW MODELS;\n-- trailer\n").unwrap();
         assert!(!result.is_empty());
         assert!(!result.iter().any(|l| l.contains("header")));
-    }
-
-    // ── String / quote handling in split_statements ──────────────────
-
-    #[test]
-    fn split_preserves_single_quoted_strings() {
-        let stmts = split_statements(r#"WALK 'hello; world' TOP 5;"#);
-        assert_eq!(stmts.len(), 1);
-        assert!(stmts[0].contains("hello; world"));
-    }
-
-    #[test]
-    fn split_handles_double_then_single_quotes() {
-        let stmts = split_statements(r#"A "x;" B 'y;' C;"#);
-        assert_eq!(stmts.len(), 1);
-    }
-
-    #[test]
-    fn split_two_statements_each_with_quoted_semicolon() {
-        let stmts = split_statements(r#"A "x;y"; B 'p;q';"#);
-        assert_eq!(stmts.len(), 2);
     }
 
     // ── Help banner ──────────────────────────────────────────────
@@ -731,6 +668,24 @@ mod tests {
         let mut buf2 = String::new();
         assert!(matches!(
             classify_input("StAtS", &mut buf2),
+            LineAction::Execute(_)
+        ));
+    }
+
+    #[test]
+    fn classify_judges_completeness_without_comments() {
+        let mut buf = String::new();
+        assert_eq!(
+            classify_input("-- just a note;", &mut buf),
+            LineAction::Skip
+        );
+        assert!(buf.is_empty(), "a comment alone starts no statement");
+        assert_eq!(
+            classify_input("SELECT * -- every column;", &mut buf),
+            LineAction::NeedMore
+        );
+        assert!(matches!(
+            classify_input("FROM EDGES; -- done", &mut buf),
             LineAction::Execute(_)
         ));
     }

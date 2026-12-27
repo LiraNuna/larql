@@ -55,6 +55,7 @@ mod window;
 pub use codec::{CodecFactory, CodecKvState};
 pub use codec_recent::{CodecRecentFactory, CodecRecentKvState};
 pub use registry::{shipped_continuations, CanonicalFactory};
+pub use snapshot::PrefixContinuation;
 pub use window::{WindowFactory, WindowKvState};
 
 #[cfg(test)]

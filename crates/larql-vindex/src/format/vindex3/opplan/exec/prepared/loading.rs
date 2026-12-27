@@ -7,6 +7,7 @@ use super::super::experts::FfnOperands;
 use super::super::operands::OperandSource;
 use super::super::weights::load_weight;
 use super::super::AttentionOperands;
+use super::width_projection::WidthProjection;
 use crate::error::VindexError;
 use crate::format::vindex3::opplan::planned::Operation;
 use larql_models::config::ResidualTopology;
@@ -146,6 +147,7 @@ impl PreparedOperands {
         replace_only_layer: Option<usize>,
     ) -> Result<Self, VindexError> {
         let stamp = store.stamp();
+        let edits = store.edits();
         let whole = slice.is_whole_stack();
         // **Select before any operand is loaded.** Every planned operand
         // this slice executes is resolved against the registry, admitted,
@@ -158,7 +160,7 @@ impl PreparedOperands {
                 plan.component
             ))
         })?;
-        let hidden = embedding.table.shape[1];
+        let hidden = embedding.stream_width();
         if matches!(slice, ExecutionSlice::DenseFfns { .. }) {
             let dense_ffns = super::super::dense_ffn::PreparedDenseFfns::load(
                 plan,
@@ -170,13 +172,19 @@ impl PreparedOperands {
             )?;
             let prepared = Self {
                 stamp,
+                edits,
                 first_layer: slice.layers(plan).start,
                 slice,
                 hidden,
                 embed_table: None,
+                position_table: None,
+                embedding_norm: None,
+                input_projection: None,
                 layers: Vec::new(),
                 final_norm: None,
                 output: None,
+                head_bias: None,
+                output_projection: None,
                 registry: store.registry(),
                 realizations,
                 topology: plan.residual_topology,
@@ -200,13 +208,19 @@ impl PreparedOperands {
             )?;
             let prepared = Self {
                 stamp,
+                edits,
                 first_layer: slice.layers(plan).start,
                 slice,
                 hidden,
                 embed_table: None,
+                position_table: None,
+                embedding_norm: None,
+                input_projection: None,
                 layers: Vec::new(),
                 final_norm: None,
                 output: None,
+                head_bias: None,
+                output_projection: None,
                 registry: store.registry(),
                 realizations,
                 topology: plan.residual_topology,
@@ -231,6 +245,24 @@ impl PreparedOperands {
             } else {
                 Some(std::sync::Arc::new(store.load(&embedding.table)?))
             }
+        } else {
+            None
+        };
+        let position_table = match (&embedding.position, whole) {
+            (Some(position), true) => Some(super::position_table::rows_by_position(
+                position.encoding,
+                store.load(&position.table)?,
+                hidden,
+            )?),
+            _ => None,
+        };
+        let embedding_norm = if whole {
+            super::embedding_norm::PreparedEmbeddingNorm::load(embedding, store)?
+        } else {
+            None
+        };
+        let input_projection = if whole {
+            WidthProjection::load(embedding.projection.as_ref(), store)?
         } else {
             None
         };
@@ -380,6 +412,11 @@ impl PreparedOperands {
                     .as_ref()
                     .map(|op| PreparedNorm::load(op, store))
                     .transpose()?,
+                carrier_norms: layer
+                    .carrier_norms
+                    .as_ref()
+                    .map(|op| PreparedCarrierNorms::load(op, store))
+                    .transpose()?,
                 layer_scale: layer
                     .layer_scale
                     .as_ref()
@@ -441,6 +478,16 @@ impl PreparedOperands {
             None
         };
 
+        let head_bias = match output.as_deref() {
+            Some((op, _)) => super::head_bias::HeadBias::load(op, store)?,
+            None => None,
+        };
+
+        let output_projection = match output.as_deref() {
+            Some((op, _)) => WidthProjection::load(op.input_projection.as_ref(), store)?,
+            None => None,
+        };
+
         // The head's reduction belongs to the stack's END: a whole-stack
         // image of a hyper-connected component must carry one, and a
         // layer-range image must not consult one — the per-layer contract
@@ -461,13 +508,19 @@ impl PreparedOperands {
         };
         let prepared = Self {
             stamp,
+            edits,
             slice,
             hidden,
             embed_table,
+            position_table,
+            embedding_norm,
+            input_projection,
             first_layer,
             layers,
             final_norm,
             output,
+            head_bias,
+            output_projection,
             registry: store.registry(),
             realizations,
             topology,
@@ -506,7 +559,20 @@ impl PreparedOperands {
             return None;
         }
         if let Some(embedding) = &plan.embedding {
-            if !op_untouched(&embedding.table, store) {
+            if !op_untouched(&embedding.table, store)
+                || embedding
+                    .position
+                    .as_ref()
+                    .is_some_and(|p| !op_untouched(&p.table, store))
+                || embedding
+                    .norm_operands
+                    .as_ref()
+                    .is_some_and(|n| !op_untouched(&n.weight, store) || !op_untouched(&n.bias, store))
+                || embedding
+                    .projection
+                    .as_ref()
+                    .is_some_and(|p| !op_untouched(p, store))
+            {
                 return Some(0);
             }
         }
@@ -516,12 +582,19 @@ impl PreparedOperands {
             }
         }
         if let Some(norm) = &plan.final_norm {
-            if !op_untouched(&norm.weight, store) {
+            if !op_untouched(&norm.weight, store)
+                || norm.bias.as_ref().is_some_and(|b| !op_untouched(b, store))
+            {
                 return Some(plan.layers.len());
             }
         }
         if let Some(output) = &plan.output {
             if !op_untouched(&output.projection, store)
+                || output.bias.as_ref().is_some_and(|b| !op_untouched(b, store))
+                || output
+                    .input_projection
+                    .as_ref()
+                    .is_some_and(|p| !op_untouched(p, store))
                 || !same_pinned_realization(
                     &self.realizations,
                     &base.realizations,
@@ -585,8 +658,35 @@ fn layer_reusable(
     .into_iter()
     .flatten()
     {
-        if !op_untouched(&norm.weight, store) {
+        if !op_untouched(&norm.weight, store)
+            || norm.bias.as_ref().is_some_and(|b| !op_untouched(b, store))
+        {
             return false;
+        }
+    }
+    if let Some(carrier) = &layer.carrier_norms {
+        for norm in [&carrier.attention, &carrier.ffn] {
+            if !op_untouched(&norm.weight, store)
+                || norm.bias.as_ref().is_some_and(|b| !op_untouched(b, store))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(ffn) = &layer.ffn {
+        match ffn {
+            super::super::super::LayerFfn::Dense(dense) => {
+                for bias in [&dense.up_bias, &dense.down_bias].into_iter().flatten() {
+                    if !op_untouched(bias, store) {
+                        return false;
+                    }
+                }
+            }
+            super::super::super::LayerFfn::Routed(_) | super::super::super::LayerFfn::Hybrid(_) => {
+                if store.stamp().is_overlaid() {
+                    return false;
+                }
+            }
         }
     }
     if let Some(scale) = &layer.layer_scale {

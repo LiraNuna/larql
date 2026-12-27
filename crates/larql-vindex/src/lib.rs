@@ -32,14 +32,17 @@ pub mod engine;
 pub mod error;
 pub mod extract;
 pub mod format;
+mod fresh_file;
 pub mod index;
 pub mod kv_index_impl;
+mod output_overlap;
 pub mod patch;
 pub mod quant;
 /// The VINDEX3-only registry/resolver (the `vindex3-registry` initiative).
 /// See the module docs for scope and what is deliberately not wired yet.
 pub mod registry;
 pub mod runtime;
+mod score_order;
 pub mod trie;
 pub mod walker;
 // Back-compat alias — the top-level lifecycle dir was renamed
@@ -48,6 +51,7 @@ pub mod walker;
 // data substores. Drop this alias once external callers migrate.
 pub use engine as storage;
 pub mod mmap_util;
+mod ndjson_record;
 pub mod vindexfile;
 
 // ── Re-export dependencies ──
@@ -100,13 +104,14 @@ pub use format::huggingface::{
     dataset_repo_exists, download_hf_weights, ensure_collection, fetch_collection_items,
     is_hf_path, publish_vindex, publish_vindex_with_opts, repo_exists,
     resolve_hf_model_with_progress, resolve_hf_vindex, resolve_hf_vindex_complete,
-    resolve_hf_vindex_with_progress, set_repo_visibility, CollectionItem, DownloadProgress,
-    PublishCallbacks, PublishOptions, PublishResult, SilentPublishCallbacks,
+    resolve_hf_vindex_reporting, resolve_hf_vindex_with_progress, set_repo_visibility,
+    CollectionItem, DownloadProgress, PublishCallbacks, PublishOptions, PublishResult,
+    SilentPublishCallbacks,
 };
 pub use format::weights::{
     arch_from_vindex_config, load_model_weights, load_model_weights_kquant,
-    load_model_weights_kquant_shard, load_model_weights_with_opts, write_model_weights,
-    write_model_weights_kquant, write_model_weights_kquant_with_opts,
+    load_model_weights_kquant_shard, load_model_weights_with_opts, weight_files_needed,
+    write_model_weights, write_model_weights_kquant, write_model_weights_kquant_with_opts,
     write_model_weights_with_opts, DownProjFormat, KquantWriteOptions, LoadWeightsOptions,
     StreamingWeights, WeightSource, WriteWeightsOptions,
 };
@@ -147,5 +152,6 @@ pub use engine::{
 
 // Vindexfile
 pub use vindexfile::{
-    build_from_vindexfile, parse_vindexfile, Vindexfile, VindexfileDirective, VindexfileStage,
+    parse_vindexfile, plan_vindexfile_build, Vindexfile, VindexfileDirective, VindexfilePlan,
+    VindexfileStage, VindexfileStep,
 };

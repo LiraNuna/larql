@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use larql_inference::layer_graph::generate::detok::Detokenizer;
 use larql_inference::vindex3::{LogitsSession, Vindex3Session};
 use larql_inference::EosConfig;
-use larql_kv::CanonicalKvState;
+use larql_kv::PrefixContinuation;
 use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residual;
 use larql_vindex::format::vindex3::opplan::exec::kv::KvState;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
@@ -155,7 +155,7 @@ pub(super) fn build_stop_sets(
 }
 
 /// Run greedy rollouts across one or more cutoffs of the same `full_ids`, sharing ONE incremental
-/// `CanonicalKvState` prefill when `cuts.len() > 1` and optionally sharing frozen `0..dirty_layer`
+/// `PrefixContinuation` prefill when `cuts.len() > 1` and optionally sharing frozen `0..dirty_layer`
 /// continuation states across Reference and Candidate checkpoints (`first_dirty_layer` resume).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_shared_multi_anchor_rollouts(
@@ -199,7 +199,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
         return Ok(out);
     }
 
-    // Sort indices by ascending cutoff so ONE `CanonicalKvState` advances strictly forward!
+    // Sort indices by ascending cutoff so ONE `PrefixContinuation` advances strictly forward!
     let mut order: Vec<usize> = (0..cuts_in_order.len()).collect();
     order.sort_by_key(|&i| cuts_in_order[i]);
     let effective_dirty = dirty_ctx.filter(|_| soft_prompt.is_none());
@@ -243,7 +243,7 @@ pub(super) fn run_shared_multi_anchor_rollouts(
             }
         }
 
-        let mut shared_kv = CanonicalKvState::new();
+        let mut shared_kv = PrefixContinuation::new();
         if let Some(sp) = soft_prompt {
             prefill_prepared_embeds(runtime.plan(), ops, &sp.embeds, runtime.backend(), &mut shared_kv)
                 .map_err(|e| LqlError::exec("diff_rollout soft-prompt prefill failed", e))?;

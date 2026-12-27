@@ -1,6 +1,6 @@
 //! Session-scoped prefix KV & recurrent continuation-state cache for VINDEX3.
 //!
-//! Reuses exact `CanonicalKvState` snapshots (covering softmax KV rows, `ShortConv`
+//! Reuses exact `PrefixContinuation` snapshots (covering softmax KV rows, `ShortConv`
 //! / recurrent buffers, and MLA latent caches) across consecutive statements in one
 //! session when prompts share a common prefix or extend a prior prompt.
 //!
@@ -9,7 +9,7 @@
 
 use std::sync::Mutex;
 
-use larql_kv::CanonicalKvState;
+use larql_kv::PrefixContinuation;
 use larql_vindex::format::vindex3::opplan::exec::continuation::plan_continuation_geometry;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
@@ -39,7 +39,7 @@ const MAX_DIRTY_PREFIX_KV: usize = 32;
 struct PrefixSnapshot {
     key: PrefixCacheKey,
     tokens: Vec<u32>,
-    kv: CanonicalKvState,
+    kv: PrefixContinuation,
     last_logits: Option<Vec<f32>>,
     last_hidden: Option<Vec<f32>>,
     is_planned: bool,
@@ -49,7 +49,7 @@ struct ResumedPrefixSnapshot {
     key: PrefixCacheKey,
     start_layer: usize,
     tokens: Vec<u32>,
-    kv: CanonicalKvState,
+    kv: PrefixContinuation,
 }
 
 struct DirtyPrefixKvEntry {
@@ -57,18 +57,18 @@ struct DirtyPrefixKvEntry {
     layer: usize,
     sim_bf16: bool,
     tokens: Vec<u32>,
-    kv: CanonicalKvState,
+    kv: PrefixContinuation,
     layer_input_rows: Vec<Vec<f32>>,
 }
 
 #[derive(Default)]
 struct PrefixCacheInner {
-    soft_bases: Vec<(PrefixCacheKey, CanonicalKvState)>,
+    soft_bases: Vec<(PrefixCacheKey, PrefixContinuation)>,
     entries: Vec<PrefixSnapshot>,
     recent_prompts: Vec<(PrefixCacheKey, Vec<u32>)>,
 }
 
-/// Thread-safe per-session cache of prefix `CanonicalKvState` snapshots.
+/// Thread-safe per-session cache of prefix `PrefixContinuation` snapshots.
 #[derive(Default)]
 pub(crate) struct PrefixStateCache {
     inner: Mutex<PrefixCacheInner>,
@@ -78,7 +78,7 @@ pub(crate) struct PrefixStateCache {
     /// Upfront batch prefix-trie internal LCP split points (`len >= MIN_SHARED_PREFIX_TOKENS`),
     /// kept independent of `inner.key` so Ref/Cand switches inside one batch preserve the plan.
     planned_splits: Mutex<Vec<Vec<u32>>>,
-    /// Resumed-layer (`start_layer > 0`) prefix `CanonicalKvState` snapshots so warm-disk
+    /// Resumed-layer (`start_layer > 0`) prefix `PrefixContinuation` snapshots so warm-disk
     /// `layer_L` resume stacks multiplicatively with shared-prefix trie skipping.
     resumed_entries: Mutex<Vec<ResumedPrefixSnapshot>>,
 }
@@ -169,7 +169,7 @@ impl PrefixStateCache {
         start_layer: usize,
         tokens: &[u32],
         limit: usize,
-    ) -> Option<(usize, CanonicalKvState)> {
+    ) -> Option<(usize, PrefixContinuation)> {
         // Any resumed snapshot with `e.start_layer <= start_layer` (including full-stack
         // `start_layer == 0` snapshots in `inner.entries`) has bit-exact KV/recurrent state
         // for every layer `>= start_layer`. Pick the longest matching prefix across both.
@@ -215,7 +215,7 @@ impl PrefixStateCache {
         key: &PrefixCacheKey,
         start_layer: usize,
         tokens: Vec<u32>,
-        kv: CanonicalKvState,
+        kv: PrefixContinuation,
     ) {
         if tokens.len() < MIN_SHARED_PREFIX_TOKENS {
             return;
@@ -246,7 +246,7 @@ impl PrefixStateCache {
         layer: usize,
         sim_bf16: bool,
         tokens: &[u32],
-    ) -> Option<(CanonicalKvState, Vec<Vec<f32>>)> {
+    ) -> Option<(PrefixContinuation, Vec<Vec<f32>>)> {
         let mut guard = self
             .dirty_prefix_kv
             .lock()
@@ -269,7 +269,7 @@ impl PrefixStateCache {
         layer: usize,
         sim_bf16: bool,
         tokens: Vec<u32>,
-        kv: CanonicalKvState,
+        kv: PrefixContinuation,
         layer_input_rows: Vec<Vec<f32>>,
     ) {
         let mut guard = self
@@ -322,7 +322,7 @@ impl PrefixStateCache {
         &self,
         key: &PrefixCacheKey,
         tokens: &[u32],
-    ) -> Option<(CanonicalKvState, Vec<f32>)> {
+    ) -> Option<(PrefixContinuation, Vec<f32>)> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let pos = guard
             .entries
@@ -358,7 +358,7 @@ impl PrefixStateCache {
         key: &PrefixCacheKey,
         tokens: &[u32],
         max_prefix_len: usize,
-    ) -> Option<(usize, CanonicalKvState)> {
+    ) -> Option<(usize, PrefixContinuation)> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let limit = max_prefix_len.min(tokens.len().saturating_sub(1));
         let best_idx = guard
@@ -400,7 +400,7 @@ impl PrefixStateCache {
             .unwrap_or(0)
     }
 
-    fn cached_soft_base(&self, key: &PrefixCacheKey) -> Option<CanonicalKvState> {
+    fn cached_soft_base(&self, key: &PrefixCacheKey) -> Option<PrefixContinuation> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let pos = guard.soft_bases.iter().rposition(|(k, _)| k == key)?;
         let kv = guard.soft_bases[pos].1.clone();
@@ -409,7 +409,7 @@ impl PrefixStateCache {
         Some(kv)
     }
 
-    fn record_soft_base(&self, key: &PrefixCacheKey, kv: CanonicalKvState) {
+    fn record_soft_base(&self, key: &PrefixCacheKey, kv: PrefixContinuation) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.soft_bases.iter().position(|(k, _)| k == key) {
             guard.soft_bases.remove(pos);
@@ -423,7 +423,7 @@ impl PrefixStateCache {
         &self,
         key: &PrefixCacheKey,
         tokens: Vec<u32>,
-        kv: CanonicalKvState,
+        kv: PrefixContinuation,
         last_logits: Option<Vec<f32>>,
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -462,7 +462,7 @@ impl PrefixStateCache {
         &self,
         key: &PrefixCacheKey,
         tokens: Vec<u32>,
-        kv: CanonicalKvState,
+        kv: PrefixContinuation,
         last_hidden: Vec<f32>,
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -494,7 +494,7 @@ impl PrefixStateCache {
         &self,
         key: &PrefixCacheKey,
         tokens: Vec<u32>,
-        kv: CanonicalKvState,
+        kv: PrefixContinuation,
         last_logits: Option<Vec<f32>>,
         is_planned: bool,
     ) {
@@ -547,7 +547,7 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-/// Whether `plan` can be snapshotted into a `CanonicalKvState` for prefix caching.
+/// Whether `plan` can be snapshotted into a `PrefixContinuation` for prefix caching.
 pub(crate) fn plan_supports_prefix_cache(runtime: &V3Runtime) -> bool {
     let plan = runtime.plan();
     plan.residual_topology.is_single_stream() && plan_continuation_geometry(plan).is_ok()
@@ -559,28 +559,28 @@ fn initial_kv_state(
     cache: &PrefixStateCache,
     key: &PrefixCacheKey,
     soft_prompt: Option<&SoftPromptState>,
-) -> Result<CanonicalKvState, LqlError> {
+) -> Result<PrefixContinuation, LqlError> {
     let Some(sp) = soft_prompt else {
-        return Ok(CanonicalKvState::new());
+        return Ok(PrefixContinuation::new());
     };
     if let Some(kv) = cache.cached_soft_base(key) {
         return Ok(kv);
     }
-    let mut kv = CanonicalKvState::new();
+    let mut kv = PrefixContinuation::new();
     prefill_prepared_embeds(runtime.plan(), ops, &sp.embeds, runtime.backend(), &mut kv)
         .map_err(|e| LqlError::exec("soft-prompt prefix prefill failed", e))?;
     cache.record_soft_base(key, kv.clone());
     Ok(kv)
 }
 
-/// Acquire a `CanonicalKvState` positioned at `prefix_len <= max_prefix_len` for `prompt_ids`:
+/// Acquire a `PrefixContinuation` positioned at `prefix_len <= max_prefix_len` for `prompt_ids`:
 /// - Reuses the longest cached strict prefix snapshot if one matches;
 /// - Advances through every uncached upfront planned trie LCP split point along `prompt_ids`,
-///   snapshotting `CanonicalKvState` at each internal node (and optionally tapping
+///   snapshotting `PrefixContinuation` at each internal node (and optionally tapping
 ///   `layer_inputs[cap_l]` into RAM so `record_state_layer_tap` can stitch full-prompt
 ///   `layer_L` checkpoints to `--base-cache` without extra passes);
 /// - Falls back to retroactive `recent_prompts` LCP detection when no batch plan covers it.
-pub(crate) type PrefixAcquireOut = (CanonicalKvState, usize, Option<Vec<Vec<f32>>>);
+pub(crate) type PrefixAcquireOut = (PrefixContinuation, usize, Option<Vec<Vec<f32>>>);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn acquire_prefix_state_capturing(
@@ -706,7 +706,7 @@ pub(crate) fn acquire_prefix_state_capturing(
     Ok((kv, cur_len, prefix_rows))
 }
 
-/// Acquire a `CanonicalKvState` positioned at `prefix_len <= max_prefix_len` for `prompt_ids`.
+/// Acquire a `PrefixContinuation` positioned at `prefix_len <= max_prefix_len` for `prompt_ids`.
 pub(crate) fn acquire_prefix_state(
     runtime: &V3Runtime,
     ops: &PreparedOperands,
@@ -715,7 +715,7 @@ pub(crate) fn acquire_prefix_state(
     soft_prompt: Option<&SoftPromptState>,
     prompt_ids: &[u32],
     max_prefix_len: usize,
-) -> Result<(CanonicalKvState, usize), LqlError> {
+) -> Result<(PrefixContinuation, usize), LqlError> {
     let (kv, len, _) = acquire_prefix_state_capturing(
         runtime,
         ops,
@@ -729,7 +729,7 @@ pub(crate) fn acquire_prefix_state(
     Ok((kv, len))
 }
 
-/// Prefill `prompt_ids` into a `CanonicalKvState` (reusing an exact cached match or shared
+/// Prefill `prompt_ids` into a `PrefixContinuation` (reusing an exact cached match or shared
 /// prefix snapshot, plus any active soft-prompt prefix) and return `(kv, last_logits)`.
 pub(crate) fn prefill_for_generate_cached(
     runtime: &V3Runtime,
@@ -738,7 +738,7 @@ pub(crate) fn prefill_for_generate_cached(
     key: &PrefixCacheKey,
     soft_prompt: Option<&SoftPromptState>,
     prompt_ids: &[u32],
-) -> Result<(CanonicalKvState, Vec<f32>), LqlError> {
+) -> Result<(PrefixContinuation, Vec<f32>), LqlError> {
     if let Some(hit) = cache.find_exact_with_logits(key, prompt_ids) {
         cache.record_last_prompt(key, prompt_ids);
         return Ok(hit);

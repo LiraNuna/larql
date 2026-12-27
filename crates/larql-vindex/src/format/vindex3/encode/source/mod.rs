@@ -87,6 +87,48 @@ pub trait TensorSource {
     ) -> Result<u64, VindexError>;
 }
 
+/// Stream one INVENTORY tensor: the stored payload itself, or — when the
+/// inventory records a storage-layout derivation (an input-major weight
+/// transposed, a fused projection split; see
+/// `larql_models::inventory::derive`) — the derived bytes, produced from
+/// the stored tensor by the recorded transform.
+///
+/// The one place a derivation is executed, shared by the encoder and the
+/// source-side re-hash, so the two cannot disagree about what a derived
+/// tensor's bytes are. A derived tensor is materialised whole (it is one
+/// projection); a stored one streams through the fixed buffer as before.
+pub fn stream_inventory_tensor(
+    source: &dyn TensorSource,
+    inventory: &larql_models::inventory::ArchitectureInventory,
+    name: &str,
+    write: &mut dyn std::io::Write,
+    observe: &mut dyn FnMut(&[u8]),
+) -> Result<u64, VindexError> {
+    let fact = inventory
+        .tensors
+        .tensors
+        .binary_search_by(|t| t.name.as_str().cmp(name))
+        .ok()
+        .map(|i| &inventory.tensors.tensors[i]);
+    let Some((fact, derivation)) = fact.and_then(|f| f.derivation.as_ref().map(|d| (f, d))) else {
+        return source.stream_payload(name, write, observe);
+    };
+    let mut stored = Vec::new();
+    source.stream_payload(&derivation.source, &mut stored, &mut |_| {})?;
+    let derived = larql_models::inventory::derive::derive_bytes(derivation, &fact.dtype, &stored)
+        .map_err(|e| VindexError::Parse(format!("deriving `{name}`: {e}")))?;
+    if derived.len() as u64 != fact.bytes {
+        return Err(VindexError::Parse(format!(
+            "derived `{name}` is {} bytes; the inventory records {}",
+            derived.len(),
+            fact.bytes
+        )));
+    }
+    observe(&derived);
+    write.write_all(&derived)?;
+    Ok(derived.len() as u64)
+}
+
 /// Payload locations for every tensor of one artifact directory.
 pub struct ArtifactSource {
     locations: BTreeMap<String, PayloadLocation>,
@@ -170,7 +212,12 @@ fn discover_shards(dir: &Path) -> Result<Vec<PathBuf>, VindexError> {
             .unwrap_or_default();
         files.sort();
         files.dedup();
-        return Ok(files.into_iter().map(|f| dir.join(f)).collect());
+        // The index is the checkpoint's word: a name may not lead the encode
+        // to read a file outside the directory it was given.
+        return files
+            .iter()
+            .map(|f| crate::format::vindex3::container_path::resolve(dir, f))
+            .collect();
     }
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|entry| entry.ok())
@@ -235,14 +282,29 @@ fn index_shard_header(
                 shard.display()
             )));
         };
-        out.insert(
-            name.clone(),
-            PayloadLocation {
-                shard: shard.to_path_buf(),
-                offset: payload_base + start,
-                len: end - start,
-            },
-        );
+        let offset = payload_base
+            .checked_add(start)
+            .filter(|_| payload_base.checked_add(end).is_some())
+            .ok_or_else(|| {
+                VindexError::Parse(format!(
+                    "{}: tensor `{name}` claims bytes {start}..{end}, past any file",
+                    shard.display()
+                ))
+            })?;
+        let location = PayloadLocation {
+            shard: shard.to_path_buf(),
+            offset,
+            len: end - start,
+        };
+        // Two shards naming one tensor leave which bytes it means to the
+        // order the shards were read in.
+        if let Some(first) = out.insert(name.clone(), location) {
+            return Err(VindexError::Parse(format!(
+                "tensor `{name}` is in both {} and {}",
+                first.shard.display(),
+                shard.display()
+            )));
+        }
     }
     Ok(())
 }

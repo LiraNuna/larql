@@ -14,6 +14,11 @@ use super::ModelError;
 /// HF-convention config file name read from a model directory.
 pub(super) const CONFIG_FILE_NAME: &str = "config.json";
 
+/// Most layers a config may declare. Every per-layer loop and table is sized
+/// from the declaration, so an unbounded one is unbounded work; no released
+/// model comes within an order of magnitude of this.
+pub(crate) const MAX_NUM_HIDDEN_LAYERS: usize = 4096;
+
 /// Nested-config wrapper used by multimodal models (Gemma 3 IT, Gemma 4).
 pub(super) const CONFIG_KEY_TEXT_CONFIG: &str = "text_config";
 
@@ -29,16 +34,19 @@ pub(super) const CONFIG_KEY_LANGUAGE_CONFIG: &str = "language_config";
 // `n_inner`); modern HF Llama-style configs use the canonical names below.
 // The parser reads from either via the alias lists.
 
-/// Aliases for `hidden_size`. GPT-2 family uses `n_embd`.
-pub(super) const CONFIG_KEY_HIDDEN_SIZE_ALIASES: &[&str] = &["hidden_size", "n_embd", "d_model"];
+/// Aliases for `hidden_size`. GPT-2 family uses `n_embd`, BLOOM `n_embed`.
+pub(super) const CONFIG_KEY_HIDDEN_SIZE_ALIASES: &[&str] =
+    &["hidden_size", "n_embd", "n_embed", "d_model"];
 
 /// Aliases for `num_hidden_layers`. GPT-2 family uses `n_layer`.
 pub(super) const CONFIG_KEY_NUM_HIDDEN_LAYERS_ALIASES: &[&str] = &["num_hidden_layers", "n_layer"];
 
 /// Aliases for `intermediate_size`. GPT-2 sometimes sets `n_inner`; when it
 /// doesn't, the parser fills in `4 * hidden_size` for `gpt2` model_type
-/// (HF's model-side fallback in `GPT2Config.n_inner`).
-pub(super) const CONFIG_KEY_INTERMEDIATE_SIZE_ALIASES: &[&str] = &["intermediate_size", "n_inner"];
+/// (HF's model-side fallback in `GPT2Config.n_inner`). OPT spells it
+/// `ffn_dim`.
+pub(super) const CONFIG_KEY_INTERMEDIATE_SIZE_ALIASES: &[&str] =
+    &["intermediate_size", "n_inner", "ffn_dim"];
 /// A DERIVED checkpoint's per-layer dense-FFN width (E30 static shards):
 /// one entry per layer, each the row count of that layer's `gate_proj` /
 /// `up_proj` and the column count of its `down_proj`. LARQL's own key —
@@ -122,9 +130,20 @@ pub(super) fn require_config_fields(
             if skip_intermediate && aliases == &CONFIG_KEY_INTERMEDIATE_SIZE_ALIASES {
                 return None;
             }
-            let present = aliases.iter().any(|alias| {
-                text_config.get(*alias).and_then(|v| v.as_u64()).is_some()
-                    || config.get(*alias).and_then(|v| v.as_u64()).is_some()
+            // A family's own spelling of the same field (GPT-Neo's
+            // `num_layers` / `num_heads`) counts for it.
+            let family_key = super::registry::find_architecture(model_type).and_then(|e| {
+                if aliases == &CONFIG_KEY_NUM_HIDDEN_LAYERS_ALIASES {
+                    e.config_defaults.layer_count_key
+                } else if aliases == &CONFIG_KEY_NUM_ATTENTION_HEADS_ALIASES {
+                    e.config_defaults.head_count_key
+                } else {
+                    None
+                }
+            });
+            let present = aliases.iter().copied().chain(family_key).any(|alias| {
+                text_config.get(alias).and_then(|v| v.as_u64()).is_some()
+                    || config.get(alias).and_then(|v| v.as_u64()).is_some()
             });
             if present {
                 None
@@ -139,6 +158,20 @@ pub(super) fn require_config_fields(
             path: config_path.to_path_buf(),
             missing,
         });
+    }
+    let family_layers_key = super::registry::find_architecture(model_type)
+        .and_then(|e| e.config_defaults.layer_count_key);
+    let declared_layers = CONFIG_KEY_NUM_HIDDEN_LAYERS_ALIASES
+        .iter()
+        .copied()
+        .chain(family_layers_key)
+        .find_map(|key| read_aliased_u64(config, text_config, &[key]));
+    // Before the architecture is built: constructors size per-layer tables.
+    if let Some(layers) = declared_layers.filter(|&n| n > MAX_NUM_HIDDEN_LAYERS as u64) {
+        return Err(ModelError::Parse(format!(
+            "{}: declares {layers} layers, more than the {MAX_NUM_HIDDEN_LAYERS} this build accepts",
+            config_path.display()
+        )));
     }
     Ok(())
 }

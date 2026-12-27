@@ -4,8 +4,9 @@ use super::super::ComponentOpPlan;
 use crate::error::VindexError;
 use backend::PlanBackend;
 use continuation_registry::BoxedContinuation;
+use exit_demand::ExitDemand;
 use hyper_connection::Mutation;
-use kv::KvState;
+use kv::{settle_block, KvState};
 use operands::OperandSource;
 use prepared::{ExecutionSlice, PreparedOperands};
 
@@ -147,6 +148,7 @@ pub(super) fn execute_prepared_streaming_with_taps<B: PlanBackend + ?Sized>(
             Some(state),
             mutation,
             taps,
+            ExitDemand::EveryRow,
         );
     }
     // Without state, only a wholly-softmax stack can run: `None` keeps its
@@ -172,6 +174,7 @@ pub(super) fn execute_prepared_streaming_with_taps<B: PlanBackend + ?Sized>(
         None::<&mut dyn KvState>,
         mutation,
         taps,
+        ExitDemand::EveryRow,
     )
 }
 
@@ -233,7 +236,15 @@ pub fn prefill_prepared<B: PlanBackend + ?Sized>(
     backend: &B,
     kv: &mut dyn KvState,
 ) -> Result<FinalOutput, VindexError> {
-    prefill_prepared_observed(plan, ops, tokens, backend, kv, &mut |_| Ok(()))
+    prefill_with_demand(
+        plan,
+        ops,
+        tokens,
+        backend,
+        kv,
+        &mut |_| Ok(()),
+        ExitDemand::LastRow,
+    )
 }
 
 /// [`prefill_prepared`] with its planes and transitions delivered to
@@ -253,7 +264,7 @@ pub fn prefill_prepared_observed<B: PlanBackend + ?Sized>(
     kv: &mut dyn KvState,
     sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
 ) -> Result<FinalOutput, VindexError> {
-    prefill_prepared_observed_with_taps(plan, ops, tokens, backend, kv, sink, None)
+    prefill_with_demand(plan, ops, tokens, backend, kv, sink, ExitDemand::EveryRow)
 }
 
 /// [`prefill_prepared_observed`], additionally collecting batch-prefill taps
@@ -285,12 +296,55 @@ pub fn prefill_prepared_observed_resumed<B: PlanBackend + ?Sized>(
     sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
     taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
 ) -> Result<FinalOutput, VindexError> {
+    prefill_with_demand_and_taps(
+        plan,
+        ops,
+        tokens,
+        backend,
+        kv,
+        resume,
+        sink,
+        taps,
+        ExitDemand::EveryRow,
+    )
+}
+
+/// The one prefill: `demand` says whether the caller can see the final
+/// layer's earlier rows.
+fn prefill_with_demand<B: PlanBackend + ?Sized>(
+    plan: &ComponentOpPlan,
+    ops: &PreparedOperands,
+    tokens: &[u32],
+    backend: &B,
+    kv: &mut dyn KvState,
+    sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
+    demand: ExitDemand,
+) -> Result<FinalOutput, VindexError> {
+    prefill_with_demand_and_taps(plan, ops, tokens, backend, kv, None, sink, None, demand)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_with_demand_and_taps<B: PlanBackend + ?Sized>(
+    plan: &ComponentOpPlan,
+    ops: &PreparedOperands,
+    tokens: &[u32],
+    backend: &B,
+    kv: &mut dyn KvState,
+    resume: Option<ResumePoint>,
+    sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
+    taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
+    demand: ExitDemand,
+) -> Result<FinalOutput, VindexError> {
     ops.ensure_stack_ready()?;
     if matches!(ops.slice(), prepared::ExecutionSlice::Endpoints) {
         return Err(VindexError::Parse(
             "endpoints-only operands require a distributed coordinator".into(),
         ));
     }
+    // The pins the one-shot path holds a run to, held here too, and before
+    // `kv` is touched.
+    ops.ensure_providers_in(ops.registry())?;
+    ops.ensure_lowered_by(backend)?;
     // The FULL geometry, KV and recurrent alike. `plan_kv_geometry` is
     // the KV-only adapter and refuses a hybrid plan outright, which was
     // the right answer while nothing could execute one.
@@ -298,7 +352,13 @@ pub fn prefill_prepared_observed_resumed<B: PlanBackend + ?Sized>(
         &continuation::plan_continuation_geometry(plan).map_err(VindexError::Parse)?,
     )?;
     let base = kv.position();
-    let out = traverse_with_taps(
+    if let Some(reason) = kv.invalidated() {
+        return Err(super::kv::unusable(reason));
+    }
+    if resume.is_none() {
+        ops.admit_tokens(tokens, base)?;
+    }
+    let outcome = traverse_with_taps(
         plan,
         ops,
         tokens,
@@ -308,9 +368,11 @@ pub fn prefill_prepared_observed_resumed<B: PlanBackend + ?Sized>(
         Some(&mut *kv),
         Mutation::None,
         taps,
-    )?;
-    kv.set_position(base + tokens.len());
-    Ok(out)
+        demand,
+    );
+    // A failed prefill has already appended rows. Left in place, a retry would
+    // attend to them; no session holds this state yet, so the provider records it.
+    settle_block(kv, base, tokens.len(), &mut None, outcome)
 }
 
 /// Batch-prefill continuous prefix embeddings (`[n_soft][hidden]`) into `kv` and advance
@@ -335,7 +397,10 @@ pub fn prefill_prepared_embeds<B: PlanBackend + ?Sized>(
         &continuation::plan_continuation_geometry(plan).map_err(VindexError::Parse)?,
     )?;
     let base = kv.position();
-    let out = traverse_inputs_with_taps(
+    if let Some(reason) = kv.invalidated() {
+        return Err(super::kv::unusable(reason));
+    }
+    let outcome = traverse_inputs_with_taps(
         plan,
         ops,
         &[],
@@ -347,9 +412,9 @@ pub fn prefill_prepared_embeds<B: PlanBackend + ?Sized>(
         Mutation::None,
         None,
         false,
-    )?;
-    kv.set_position(base + embeds.len());
-    Ok(out)
+        ExitDemand::LastRow,
+    );
+    settle_block(kv, base, embeds.len(), &mut None, outcome)
 }
 
 /// Fast forward-only batch prefill that stops at the final-normed hidden state (`FinalState::Hidden`)
@@ -390,7 +455,13 @@ pub fn prefill_prepared_hidden_resumed<B: PlanBackend + ?Sized>(
         &continuation::plan_continuation_geometry(plan).map_err(VindexError::Parse)?,
     )?;
     let base = kv.position();
-    let out = traverse_inputs_with_taps(
+    if let Some(reason) = kv.invalidated() {
+        return Err(super::kv::unusable(reason));
+    }
+    if resume.is_none() {
+        ops.admit_tokens(tokens, base)?;
+    }
+    let outcome = traverse_inputs_with_taps(
         plan,
         ops,
         tokens,
@@ -402,7 +473,7 @@ pub fn prefill_prepared_hidden_resumed<B: PlanBackend + ?Sized>(
         Mutation::None,
         taps,
         false,
-    )?;
-    kv.set_position(base + tokens.len());
-    Ok(out)
+        ExitDemand::EveryRow,
+    );
+    settle_block(kv, base, tokens.len(), &mut None, outcome)
 }

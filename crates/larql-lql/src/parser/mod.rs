@@ -1,6 +1,7 @@
 //! LQL Parser — recursive descent from token stream to AST.
 
 mod assert_frozen;
+mod attention;
 mod capture;
 mod dla;
 mod expected;
@@ -13,6 +14,8 @@ mod mutation;
 mod overlay;
 mod patch;
 mod query;
+mod residual;
+mod site;
 mod soft_prompt;
 mod trace;
 
@@ -22,9 +25,19 @@ mod tests;
 use crate::ast::*;
 use crate::lexer::{Keyword, Token};
 
+/// How deeply a statement may nest `(`: list values in a `WHERE` or `SET`,
+/// and the value expressions of `WITH SITE … FROM`.
+///
+/// The parser recurses once per level and the text can come from a client, so
+/// the depth is bounded: a stack overflow aborts the process, which no caller
+/// can catch. No statement in the grammar needs more than a few levels.
+pub(crate) const MAX_NESTING_DEPTH: usize = 32;
+
 pub struct Parser {
     pub(crate) tokens: Vec<Token>,
     pub(crate) pos: usize,
+    /// Levels of `(` the parser is inside, at most [`MAX_NESTING_DEPTH`].
+    depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +53,28 @@ impl std::error::Error for ParseError {}
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    /// Run `inner` one nesting level down, or refuse past the limit. Every
+    /// rule that recurses into itself goes through here.
+    fn nested<T>(
+        &mut self,
+        inner: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(ParseError(format!(
+                "parentheses nested more than {MAX_NESTING_DEPTH} deep: flatten the expression"
+            )));
+        }
+        self.depth += 1;
+        let result = inner(self);
+        self.depth -= 1;
+        result
     }
 
     pub fn parse(&mut self) -> Result<Statement, ParseError> {
@@ -92,6 +126,15 @@ impl Parser {
             Token::Keyword(Keyword::Patch) => self.parse_patch_unit(),
             Token::Keyword(Keyword::Trace) => self.parse_trace(),
             Token::Keyword(Keyword::Compact) => self.parse_compact(),
+            Token::Keyword(Keyword::Attention) => self.parse_attention(),
+            Token::Ident(ref s) if s.eq_ignore_ascii_case("LET") => self.parse_let(),
+            Token::Ident(ref s) if s.eq_ignore_ascii_case("INDUCTION") => self.parse_induction(),
+            Token::Ident(ref s) if s.eq_ignore_ascii_case("PREVIOUS") => {
+                self.parse_previous_token()
+            }
+            Token::Keyword(Keyword::Compare) => self.parse_compare_residual(),
+            Token::Ident(ref s) if s.eq_ignore_ascii_case("LENS") => self.parse_lens(),
+            Token::Ident(ref s) if s.eq_ignore_ascii_case("IMPORT") => self.parse_import_capture(),
             // `ADD` is a word in this position, not a reserved keyword.
             Token::Ident(ref s) if s.eq_ignore_ascii_case("ADD") => self.parse_add_low_rank(),
             Token::Ident(ref s) if s.eq_ignore_ascii_case("DISCARD") => {

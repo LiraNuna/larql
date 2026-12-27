@@ -4,10 +4,13 @@
 //! tokens, plus the container's declared BOS where the tokenizer did not add it; no chat template). A `CONTINUE`
 //! text is encoded with no special tokens and appended; `GENERATE` appends the ids `INFER … GENERATE` produces.
 
+use std::path::Path;
+
 use larql_vindex::format::vindex3::knowledge::KnowledgeOverlay;
 use larql_vindex::tokenizers::Tokenizer;
 
-use super::super::{encode_raw_prompt, generate::greedy_generate, PreparedCache, V3Runtime};
+use super::super::generate::{declared_stops, greedy_generate};
+use super::super::{encode_raw_prompt, PreparedCache, V3Runtime};
 use super::refused;
 use crate::ast::{CaptureContinuation, CaptureLayers, CapturePositions, CaptureSite};
 use crate::error::LqlError;
@@ -32,11 +35,13 @@ impl Sequence {
 }
 
 /// Encode the prompt as INFER does and append the continuation.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build(
     runtime: &V3Runtime,
     overlay: &KnowledgeOverlay,
     prepared_cache: &PreparedCache,
     tokenizer: &Tokenizer,
+    container: &Path,
     bos: Option<u32>,
     prompt: &str,
     continuation: Option<&CaptureContinuation>,
@@ -76,6 +81,7 @@ pub(super) fn build(
             serde_json::json!({ "kind": "tokens", "token_ids": added })
         }
         Some(CaptureContinuation::Generate(n)) => {
+            let stops = declared_stops(container)?;
             let (generated, text) = greedy_generate(
                 runtime,
                 overlay,
@@ -83,6 +89,7 @@ pub(super) fn build(
                 tokenizer,
                 &ids,
                 *n as usize,
+                &stops.eos,
             )?;
             ids.extend_from_slice(&generated.tokens);
             serde_json::json!({
@@ -90,7 +97,8 @@ pub(super) fn build(
                 "requested": n,
                 "token_ids": generated.tokens,
                 "text": text,
-                "path": "INFER ... GENERATE: batch prefill of the prompt, then greedy decode steps, stopping before a built-in stop token",
+                "stop_note": stops.note,
+                "path": "INFER ... GENERATE: batch prefill of the prompt, then greedy decode steps, stopping before a stop token the container declares",
             })
         }
     };

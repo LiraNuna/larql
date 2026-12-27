@@ -1,5 +1,6 @@
 //! Bias, router and aggregation helpers for the production backend.
 
+use super::super::alibi::DistanceBias;
 use super::super::backend::{AttentionCall, ProjectedQkv, RoutedFfnCall};
 use super::super::kernels::sigmoid;
 use super::super::timing::{timed, OpClass};
@@ -14,6 +15,25 @@ use larql_models::config::{AttentionSinkSpec, ExpertRoutingPolicy, GateUpBranch,
 #[allow(unused_imports)]
 use super::*;
 
+/// Everything one position's raw Q/K/V go through before they are scored
+/// or cached, in program order: the projection biases, the parameter-free
+/// V norm, then the Q/K norm, scale and rotation.
+///
+/// One function because the batch path and the decode step must condition
+/// identically: a step that left one of these out would cache rows the
+/// batch run never computed, with every shape still right.
+pub(in super::super) fn condition_projections(
+    call: &AttentionCall<'_>,
+    position: usize,
+    q: &mut [f32],
+    k: &mut [f32],
+    v: &mut [f32],
+) -> Result<(), VindexError> {
+    add_projection_biases(call, q, k, v);
+    condition_v_in_place(call, v);
+    condition_qk_in_place(call, position, q, k)
+}
+
 /// The output-projection bias, added after `w_o`.
 pub(in super::super) fn add_output_bias(call: &AttentionCall<'_>, out: &mut [f32]) {
     if let Some(o) = call.bias.as_ref().and_then(|bias| bias.o) {
@@ -23,7 +43,7 @@ pub(in super::super) fn add_output_bias(call: &AttentionCall<'_>, out: &mut [f32
 
 /// `x[i] += b[i]`; a length mismatch is a geometry bug closure refuses,
 /// so it panics rather than pads.
-pub(super) fn add_bias_in_place(x: &mut [f32], b: &[f32]) {
+pub(in super::super) fn add_bias_in_place(x: &mut [f32], b: &[f32]) {
     assert_eq!(
         x.len(),
         b.len(),
@@ -224,22 +244,88 @@ pub(in super::super) fn aggregate_heads_keeping<'k>(
 ) -> Vec<f32> {
     let head_dim = call.head_dim;
     let q_rows = call.num_q_heads * head_dim;
-    let group = call.num_q_heads / call.num_kv_heads;
     let start = source_start(call, position);
     let _t = timed(OpClass::AttentionCore);
     let mut concat = vec![0.0f32; q_rows];
-    for q_head in 0..call.num_q_heads {
+    for (q_head, head_out) in concat.chunks_exact_mut(head_dim).enumerate() {
+        let scores = aggregate_head(
+            call, position, start, q_head, query, &key_of, &value_of, head_out,
+        );
+        if let Some(kept) = keep.as_deref_mut() {
+            kept.push(scores);
+        }
+    }
+    concat
+}
+
+/// GRAPH-EDGE-1: [`aggregate_heads`] with some heads executed as fixed
+/// edges — `edged[i] = (head, resolved sources)` — whose `ctx_h` is the
+/// weighted sum of their own value rows at those sources. An edged head
+/// reads no key and scores nothing; the others are aggregated exactly as
+/// [`aggregate_heads`] does.
+pub(in super::super) fn aggregate_heads_edged<'k>(
+    call: &AttentionCall<'_>,
+    position: usize,
+    query: &[f32],
+    key_of: impl Fn(usize) -> &'k [f32],
+    value_of: impl Fn(usize) -> &'k [f32],
+    edged: &[(usize, Vec<(usize, f32)>)],
+) -> Vec<f32> {
+    let head_dim = call.head_dim;
+    let group = call.num_q_heads / call.num_kv_heads;
+    let start = source_start(call, position);
+    let _t = timed(OpClass::AttentionCore);
+    let mut concat = vec![0.0f32; call.num_q_heads * head_dim];
+    for (q_head, head_out) in concat.chunks_exact_mut(head_dim).enumerate() {
+        match edged.iter().find(|(h, _)| *h == q_head) {
+            Some((_, sources)) => {
+                let kv_head = q_head / group;
+                for &(source, weight) in sources {
+                    let v_slice = &value_of(source)[kv_head * head_dim..(kv_head + 1) * head_dim];
+                    for (acc, v) in head_out.iter_mut().zip(v_slice) {
+                        *acc += weight * v;
+                    }
+                }
+            }
+            None => {
+                aggregate_head(
+                    call, position, start, q_head, query, &key_of, &value_of, head_out,
+                );
+            }
+        }
+    }
+    concat
+}
+
+/// One query head's softmax over `[start, position]` and its weighted
+/// sum of values, written into `head_out`; returns the distribution.
+#[allow(clippy::too_many_arguments)]
+fn aggregate_head<'k>(
+    call: &AttentionCall<'_>,
+    position: usize,
+    start: usize,
+    q_head: usize,
+    query: &[f32],
+    key_of: &impl Fn(usize) -> &'k [f32],
+    value_of: &impl Fn(usize) -> &'k [f32],
+    head_out: &mut [f32],
+) -> Vec<f32> {
+    let head_dim = call.head_dim;
+    let group = call.num_q_heads / call.num_kv_heads;
+    {
         let kv_head = q_head / group;
         let q_slice = &query[q_head * head_dim..(q_head + 1) * head_dim];
+        let bias = DistanceBias::of_head(call.position, q_head, call.num_q_heads);
         let mut scores: Vec<f32> = (start..=position)
             .map(|key_position| {
                 let k_slice = &key_of(key_position)[kv_head * head_dim..(kv_head + 1) * head_dim];
                 let dot: f32 = q_slice.iter().zip(k_slice).map(|(a, b)| a * b).sum();
                 let scaled = dot * call.score_scale as f32;
-                match call.logit_softcapping {
+                let score = match call.logit_softcapping {
                     Some(cap) => cap * (scaled / cap).tanh(),
                     None => scaled,
-                }
+                };
+                bias.apply(score, position - key_position)
             })
             .collect();
         match &call.sinks {
@@ -252,7 +338,6 @@ pub(in super::super) fn aggregate_heads_keeping<'k>(
             }
             None => softmax_in_place_f32(&mut scores),
         }
-        let head_out = &mut concat[q_head * head_dim..(q_head + 1) * head_dim];
         for (offset, key_position) in (start..=position).enumerate() {
             let v_slice = &value_of(key_position)[kv_head * head_dim..(kv_head + 1) * head_dim];
             let weight = scores[offset];
@@ -260,11 +345,8 @@ pub(in super::super) fn aggregate_heads_keeping<'k>(
                 *acc += weight * v;
             }
         }
-        if let Some(kept) = keep.as_deref_mut() {
-            kept.push(scores);
-        }
+        scores
     }
-    concat
 }
 
 /// One position's projections, plus the gate half when it came out of
@@ -281,4 +363,19 @@ pub(in super::super) struct ProjectedAttention {
     /// the query projection. `None` for a gate with its own operand, and
     /// for a layer with no gate at all.
     pub(in super::super) gate: Option<Vec<f32>>,
+}
+
+/// An up-projection bias beside a GATED FFN has no judged form here — no
+/// family declares one, and which branch it biases would be a guess.
+pub(in super::super) fn refuse_gated_up_bias(
+    backend: &str,
+    gated: bool,
+    up_bias: Option<&[f32]>,
+) -> Result<(), VindexError> {
+    if gated && up_bias.is_some() {
+        return Err(VindexError::Parse(format!(
+            "{backend}: an up-projection bias on a GATED FFN has no judged form"
+        )));
+    }
+    Ok(())
 }

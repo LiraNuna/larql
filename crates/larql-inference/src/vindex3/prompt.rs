@@ -14,7 +14,8 @@
 //! prompt encoding"):
 //!
 //! 1. the tokenizer's own encoding, post-processor included;
-//! 2. `tokenizer_config.json` declaring `add_bos_token: false` — done;
+//! 2. `tokenizer_config.json` declaring `add_bos_token: false`, or
+//!    declaring nothing and naming a `tokenizer_class` that adds none — done;
 //! 3. otherwise a declared BOS id (`generation_config.json`, then
 //!    `tokenizer_config.json`) is prepended unless the encoding already
 //!    starts with it ([`maybe_prepend_bos`]).
@@ -24,7 +25,7 @@
 
 use std::path::Path;
 
-use larql_vindex::format::filenames::{GENERATION_CONFIG_JSON, TOKENIZER_CONFIG_JSON};
+use larql_vindex::format::filenames::{GENERATION_CONFIG_JSON, INDEX_JSON, TOKENIZER_CONFIG_JSON};
 
 use crate::tokenizer::maybe_prepend_bos;
 
@@ -38,6 +39,10 @@ pub const BOS_TOKEN_ID_KEY: &str = "bos_token_id";
 /// The `tokenizer_config.json` key with which a checkpoint states
 /// whether a prompt starts with BOS.
 pub const ADD_BOS_TOKEN_KEY: &str = "add_bos_token";
+
+/// The `tokenizer_config.json` key naming the tokenizer class, whose
+/// default decides when [`ADD_BOS_TOKEN_KEY`] is absent.
+const TOKENIZER_CLASS_KEY: &str = "tokenizer_class";
 
 /// Why a raw prompt could not be encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,12 +69,13 @@ impl std::error::Error for PromptEncodeError {}
 ///
 /// Two facts, two authorities: `bos_token_id` says *which* token BOS is;
 /// `add_bos_token` says *whether* a prompt gets one. Granite and Qwen3
-/// declare an id **and** `add_bos_token: false`, so they get none. Gemma
-/// 4 declares id 2 and no `add_bos_token`, so it gets 2. A container
+/// declare an id **and** `add_bos_token: false`, so they get none. SmolLM2
+/// declares an id and only `tokenizer_class: GPT2Tokenizer`, which adds
+/// none. Gemma 4 declares id 2 and no `add_bos_token`, so it gets 2. A container
 /// that declares nothing (one predating the capability snapshot) gets
 /// none. Unreadable or malformed config is no declaration.
 pub fn declared_prompt_bos(container: &Path) -> Option<u32> {
-    if declares_no_bos(container) {
+    if declares_no_bos(container) || tokenizer_adds_no_bos_by_default(container) {
         return None;
     }
     BOS_DECLARING_FILES.iter().find_map(|name| {
@@ -106,6 +112,32 @@ fn declares_no_bos(container: &Path) -> bool {
         .and_then(|json| json.get(ADD_BOS_TOKEN_KEY)?.as_bool())
         == Some(false)
 }
+
+/// Whether the container's tokenizer adds no BOS when `add_bos_token` is
+/// undeclared. The declared `tokenizer_class` answers when it is a class
+/// with that default; a checkpoint naming none (GPT-2 Small) is answered by
+/// its family. An explicit `add_bos_token` always wins, and where neither
+/// has a judgment the declared-BOS rule stands.
+fn tokenizer_adds_no_bos_by_default(container: &Path) -> bool {
+    let config = read_json(container, TOKENIZER_CONFIG_JSON);
+    let declared = |key: &str| config.as_ref().and_then(|json| json.get(key));
+    if declared(ADD_BOS_TOKEN_KEY).is_some_and(|v| v.is_boolean()) {
+        return false;
+    }
+    if declared(TOKENIZER_CLASS_KEY)
+        .and_then(|class| class.as_str())
+        .is_some_and(larql_models::tokenizer_class::tokenizer_class_adds_no_bos)
+    {
+        return true;
+    }
+    read_json(container, INDEX_JSON)
+        .and_then(|index| index.get(INDEX_FAMILY_KEY)?.as_str().map(str::to_string))
+        .and_then(|family| larql_models::detect::find_architecture(&family))
+        .is_some_and(|entry| entry.config_defaults.tokenizer_adds_bos == Some(false))
+}
+
+/// The `index.json` key naming the container's family.
+const INDEX_FAMILY_KEY: &str = "family";
 
 fn read_json(container: &Path, name: &str) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(container.join(name)).ok()?;

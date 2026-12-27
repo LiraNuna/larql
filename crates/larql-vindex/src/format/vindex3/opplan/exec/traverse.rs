@@ -2,7 +2,8 @@
 
 use super::super::ComponentOpPlan;
 use crate::error::VindexError;
-use backend::{NormCall, PlanBackend};
+use backend::PlanBackend;
+use exit_demand::ExitDemand;
 use hyper_connection::{Bundle, Mutation};
 use kv::KvState;
 use observe::CarrierTransition;
@@ -20,6 +21,9 @@ use super::*;
 /// recurrent or latent layers cannot run without a provider. The provider
 /// then holds nothing for the layers the resume skipped, which is why a
 /// one-shot entry consumes it rather than lending it (RESIDUAL-BUS-2).
+/// `demand` is what the caller reads from the final layer: with
+/// [`ExitDemand::LastRow`] its unread rows stop once their K/V is stored,
+/// so the final layer's planes and events cover the last position only.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn traverse<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
     plan: &ComponentOpPlan,
@@ -30,8 +34,9 @@ pub(super) fn traverse<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
     sink: &mut dyn FnMut(PlaneEvent) -> Result<(), VindexError>,
     kv: Option<&mut K>,
     mutation: Mutation,
+    demand: ExitDemand,
 ) -> Result<FinalOutput, VindexError> {
-    traverse_with_taps(plan, ops, tokens, backend, resume, sink, kv, mutation, None)
+    traverse_with_taps(plan, ops, tokens, backend, resume, sink, kv, mutation, None, demand)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -45,9 +50,10 @@ pub(super) fn traverse_with_taps<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
     kv: Option<&mut K>,
     mutation: Mutation,
     taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
+    demand: ExitDemand,
 ) -> Result<FinalOutput, VindexError> {
     traverse_inputs_with_taps(
-        plan, ops, tokens, None, backend, resume, sink, kv, mutation, taps, true,
+        plan, ops, tokens, None, backend, resume, sink, kv, mutation, taps, true, demand,
     )
 }
 
@@ -64,6 +70,7 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
     mutation: Mutation,
     mut taps: Option<(&BatchTapRequest, &mut BatchTapOutput)>,
     compute_logits: bool,
+    demand: ExitDemand,
 ) -> Result<FinalOutput, VindexError> {
     // A state a failed advance left unusable is refused by every traversal,
     // batch or block, before it is read or written.
@@ -76,7 +83,7 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
             plan.component
         ))
     })?;
-    let hidden = embedding.table.shape[1];
+    let hidden = embedding.stream_width();
     let topology = ops.hyper_connection();
     // The declared block period, `None` on every other topology — the
     // ONE fact the attention-residual schedule needs, and the same fact
@@ -269,6 +276,7 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
                 }
                 embeds.to_vec()
             } else {
+                ops.admit_tokens(tokens, base)?;
                 let table = ops.embed_table().ok_or_else(|| {
                     VindexError::Parse(
                         "this prepared image carries no embedding table — a layer-range slice \
@@ -278,23 +286,12 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
                 })?;
                 let mut rows: Vec<Vec<f32>> = tokens
                     .iter()
-                    .map(|&t| backend.embed(table, hidden, t, embedding.scale))
-                    .collect();
-                // The judged embedding normalisation, when the plan carries
-                // one. It is weightless — no operand, hence the empty weight
-                // slice — and it runs *after* any embedding scale, matching
-                // the upstream order in which the scale belongs to the table
-                // and the norm to the lookup.
-                if let Some(norm) = embedding.norm {
-                    for row in rows.iter_mut() {
-                        *row = backend.norm(NormCall {
-                            kind: norm.kind,
-                            x: row,
-                            weight: &[],
-                            weight_offset: 0.0,
-                            eps: norm.eps,
-                        });
-                    }
+                    .map(|&t| ops.lookup_token(backend, table, t, embedding.scale))
+                    .collect::<Result<_, _>>()?;
+                // The learned input position row — at each row's ABSOLUTE position, so a batch continuing
+                // a provider's sequence reads the rows it actually occupies.
+                for (offset, row) in rows.iter_mut().enumerate() {
+                    ops.add_input_position(backend, row, base + offset)?;
                 }
                 rows
             };
@@ -344,6 +341,8 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
                 }
             }
         }
+        let is_final_layer = offset + 1 == ops.layers().len();
+        let last_row_only = taps.is_none() && demand.stops_at_last_row(is_final_layer, &h);
         let capture = kv.as_mut().map(|state| (&mut **state, index));
         let trace = execute_layer(
             &plan.layers[index],
@@ -359,6 +358,7 @@ pub(super) fn traverse_inputs_with_taps<B: PlanBackend + ?Sized, K: KvState + ?S
             sink,
             mutation,
             taps.as_mut().map(|(req, out)| (*req, &mut **out)),
+            last_row_only,
         )?;
         sink(PlaneEvent::Layer { index, trace })?;
     }

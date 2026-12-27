@@ -6,11 +6,13 @@ use super::super::backend::{AttentionStepCall, PlanBackend};
 use super::super::hyper_connection::{self, Bundle, Mutation};
 use super::super::intervene::{Firing, InterventionPlan};
 use super::super::intervene_heads::{HeadFiring, HeadInterventionPlan};
+use super::super::intervene_points::{Point, PointTable};
 use super::super::intervene_short_conv::{ShortConvFiring, ShortConvInterventionPlan};
 use super::super::observe::{
     AttnResSiteRecord, CarrierForm, CarrierTransition, HcSite, InputSite, ShortConvRecord,
     StepEvent, StepObserver,
 };
+use super::points::{at_point, ffn_branch, no_branch};
 use crate::error::VindexError;
 use std::borrow::Cow;
 
@@ -18,7 +20,10 @@ use std::borrow::Cow;
 use super::*;
 
 impl<'a, B: PlanBackend> DecodeSession<'a, B> {
-    pub(super) fn run(
+    /// The step itself. `started` is set once the first layer is entered: before
+    /// that a refusal has moved nothing, after it the caller settles the state.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn advance(
         &mut self,
         entry: Entry,
         observer: &mut dyn StepObserver,
@@ -26,6 +31,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
         interventions: &InterventionPlan,
         head_interventions: &HeadInterventionPlan,
         short_conv_interventions: &ShortConvInterventionPlan,
+        started: &mut bool,
     ) -> Result<StepRun, VindexError> {
         self.usable()?;
         let mut profile = super::super::profile::Token::start(
@@ -37,8 +43,13 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
         );
         let ops = self.ops.get();
         let mut firings: Vec<Firing> = Vec::new();
+        // The values routes read, for this position; never written on a
+        // run without one.
+        let mut points = PointTable::wanting(interventions.route_sources());
         let mut head_firings: Vec<HeadFiring> = Vec::new();
         let mut short_conv_firings: Vec<ShortConvFiring> = Vec::new();
+        let mut edge_firings: Vec<super::super::fixed_edge::EdgeFiring> = Vec::new();
+        let mut cache_row_firings: Vec<super::super::intervene_rows::CacheRowFiring> = Vec::new();
         let hidden = ops.hidden();
         let topology = ops.hyper_connection();
         // The ONE declared fact the attention-residual schedule needs:
@@ -46,6 +57,15 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
         // topology.
         let block_size = ops.attention_residual_block_size();
         let position = self.kv.state().position();
+        // The token history, cut (or padded with unknowns) to the cache's
+        // own position first: a rewound session never reads a token from a
+        // discarded branch, and a restored one never reads a token it did
+        // not see.
+        self.history.resize(position, None);
+        self.history.push(match &entry {
+            Entry::Token(token) => Some(*token),
+            _ => None,
+        });
         // The form the entering carrier takes once the topology wraps it,
         // so `Enter` is addressed as batch addresses it (RESIDUAL-BUS-2 A1).
         let entering_form = match (topology, block_size) {
@@ -77,7 +97,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                 Carrier::Single(values)
             }
             Entry::Token(token) => {
-                let h = ops.embed_token(self.plan, self.backend, token)?;
+                let h = ops.embed_token(self.plan, self.backend, token, position)?;
                 observer.event(StepEvent::Embedded { position });
                 // The first link of the carrier chain (V3-OBS-1, C6):
                 // what enters layer 0, before any topology wraps it.
@@ -128,6 +148,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
         };
 
         let first = ops.first_layer();
+        *started = true;
         for (offset, state) in ops.layers().iter().enumerate() {
             let index = first + offset;
             profile.layer(index);
@@ -161,6 +182,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                 mutation,
                 intervention: None,
                 layer_scale: None,
+                carrier_norm: None,
             };
             // Phase one of three: before the attention site reads. The
             // reference does NOTHING here; one control moves the
@@ -177,7 +199,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     observer,
                 );
             }
-            let attention_site = enter(
+            let mut attention_site = enter(
                 &carrier,
                 state.hyper_connection.as_ref().map(|hc| &hc.attention),
                 state.attention_residual.as_ref(),
@@ -186,6 +208,18 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                 layer.declared_norm_eps,
                 index,
                 mutation,
+            )?;
+            at_point(
+                self.backend,
+                interventions,
+                &mut points,
+                &mut firings,
+                index,
+                HcSite::Attention,
+                Point::Input,
+                position,
+                &mut attention_site.branch_input,
+                &mut no_branch,
             )?;
             // Phase two: between the attention site's reduction and the
             // attention branch. **Where the reference puts it** — the
@@ -408,6 +442,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     );
                     self.kv.state_mut().prepare_layer(index);
                     let step = AttentionStepCall::new(call, position, self.kv.state().rows(index))?;
+                    let head_dim = step.op.head_dim;
                     // V3-HEAD-OBS-1: the same step, with the per-head tap
                     // armed when the observer asked for it. The tap fires
                     // inside the kernel; the structural event closes it
@@ -419,64 +454,34 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     // form instead — the tap (if armed) still fires on
                     // the uninintervened `ctx_h` first (J3); declaring
                     // nothing at this layer costs nothing (J4/JF1).
-                    let out = if head_interventions.touches_layer(index) {
-                        let heads = step.op.num_q_heads;
-                        let wants_heads = observer.wants_attention_heads_at(index, position);
-                        let mut fired_heads: Vec<HeadFiring> = Vec::new();
-                        let mut head_intervene = |head: usize, ctx_h: &mut [f32]| {
-                            if let Some(intervention) = head_interventions.at(index, head, position)
-                            {
-                                intervention.apply(ctx_h);
-                                fired_heads.push(HeadFiring {
-                                    layer: index,
-                                    head,
-                                    position,
-                                    kind: intervention.kind(),
-                                });
-                            }
-                        };
-                        let out = if wants_heads {
-                            self.backend.attention_step_intervened(
-                                step,
-                                Some(&mut |record| observer.attention_head(index, record)),
-                                &mut head_intervene,
-                            )?
-                        } else {
-                            self.backend.attention_step_intervened(
-                                step,
-                                None,
-                                &mut head_intervene,
-                            )?
-                        };
-                        if wants_heads {
-                            observer.event(StepEvent::HeadsObserved {
-                                layer: index,
-                                heads,
-                            });
-                        }
-                        for fired in &fired_heads {
-                            observer.event(StepEvent::HeadIntervened {
-                                layer: fired.layer,
-                                head: fired.head,
-                                kind: fired.kind,
-                            });
-                        }
-                        head_firings.extend(fired_heads);
-                        out
-                    } else if observer.wants_attention_heads_at(index, position) {
-                        let heads = step.op.num_q_heads;
-                        let out = self.backend.attention_step_observed(step, &mut |record| {
-                            observer.attention_head(index, record)
-                        })?;
-                        observer.event(StepEvent::HeadsObserved {
-                            layer: index,
-                            heads,
+                    let out = super::heads::attention_step_at(
+                        self.backend,
+                        step,
+                        (index, position),
+                        observer,
+                        head_interventions,
+                        &self.history,
+                        (&mut head_firings, &mut edge_firings),
+                    )?;
+                    // V3-INTERVENE-3/4: the K and V rows this position leaves
+                    // behind for later readers, changed after its own read
+                    // and before the cache holds them. A V change leaves Q,
+                    // K and every weight at this layer as computed (V5); a K
+                    // change leaves every V row as computed (K4).
+                    let (mut key, mut value) = (out.key, out.value);
+                    for fired in head_interventions
+                        .cache_rows()
+                        .apply_at(index, position, head_dim, &mut key, &mut value)
+                    {
+                        observer.event(StepEvent::CacheRowIntervened {
+                            row: fired.row,
+                            layer: fired.layer,
+                            kv_head: fired.kv_head,
+                            kind: fired.kind,
                         });
-                        out
-                    } else {
-                        self.backend.attention_step(step)?
-                    };
-                    self.kv.state_mut().append(index, out.key, out.value);
+                        cache_row_firings.push(fired);
+                    }
+                    self.kv.state_mut().append(index, key, value);
                     out.output
                 }
             };
@@ -498,6 +503,21 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                 None => raw_attn,
             };
             super::super::scale_residual_delta(layer.residual_scale, &mut attn_out);
+            at_point(
+                self.backend,
+                interventions,
+                &mut points,
+                &mut firings,
+                index,
+                HcSite::Attention,
+                Point::Write,
+                position,
+                &mut attn_out,
+                &mut no_branch,
+            )?;
+            // A parallel block's FFN reads the carrier entering the layer,
+            // so it is kept before the attention write lands on it.
+            let parallel = parallel_branch_input(layer.sublayer_order, &carrier, index)?;
             leave_site(
                 self.backend,
                 &mut carrier,
@@ -511,6 +531,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     mutation,
                     intervention: interventions.at(index, HcSite::Attention, position),
                     layer_scale: None,
+                    carrier_norm: state.carrier_norms.as_ref().map(|n| &n.attention),
                 },
                 observer,
             )?;
@@ -518,6 +539,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                 firings.push(Firing {
                     layer: index,
                     site: HcSite::Attention,
+                    point: Point::Output,
                     position,
                     kind: fired.kind(),
                 });
@@ -552,7 +574,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
             // fixture, because a stack missing every FFN still produces
             // fluent-looking planes.
             if let (Some(ffn), Some(ffn_op)) = (&state.ffn, &layer.ffn) {
-                let ffn_site = enter(
+                let mut ffn_site = enter(
                     &carrier,
                     state.hyper_connection.as_ref().map(|hc| &hc.ffn),
                     state.attention_residual.as_ref(),
@@ -561,6 +583,21 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     layer.declared_norm_eps,
                     index,
                     mutation,
+                )?;
+                if let Some(entering) = parallel {
+                    ffn_site.branch_input = entering;
+                }
+                at_point(
+                    self.backend,
+                    interventions,
+                    &mut points,
+                    &mut firings,
+                    index,
+                    HcSite::Ffn,
+                    Point::Input,
+                    position,
+                    &mut ffn_site.branch_input,
+                    &mut no_branch,
                 )?;
                 let normed = match &state.pre_ffn {
                     Some(pre_ffn) => pre_ffn.apply(self.backend, &ffn_site.branch_input),
@@ -597,6 +634,33 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     None => ffn_out,
                 };
                 super::super::scale_residual_delta(layer.residual_scale, &mut ffn_out);
+                // The layer's own FFN branch on another value (`intervene_expr`).
+                let actual = &ffn_site.branch_input;
+                let mut branch = |v: &[f32], shared: bool| {
+                    ffn_branch(
+                        self.backend,
+                        state,
+                        index,
+                        ffn_op,
+                        layer.residual_scale,
+                        hidden,
+                        actual,
+                        v,
+                        shared,
+                    )
+                };
+                at_point(
+                    self.backend,
+                    interventions,
+                    &mut points,
+                    &mut firings,
+                    index,
+                    HcSite::Ffn,
+                    Point::Write,
+                    position,
+                    &mut ffn_out,
+                    &mut branch,
+                )?;
                 leave_site(
                     self.backend,
                     &mut carrier,
@@ -610,6 +674,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                         mutation,
                         intervention: interventions.at(index, HcSite::Ffn, position),
                         layer_scale: state.layer_scale,
+                        carrier_norm: state.carrier_norms.as_ref().map(|n| &n.ffn),
                     },
                     observer,
                 )?;
@@ -617,6 +682,7 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
                     firings.push(Firing {
                         layer: index,
                         site: HcSite::Ffn,
+                        point: Point::Output,
                         position,
                         kind: fired.kind(),
                     });
@@ -767,6 +833,8 @@ impl<'a, B: PlanBackend> DecodeSession<'a, B> {
             firings,
             head_firings,
             short_conv_firings,
+            edge_firings,
+            cache_row_firings,
             #[cfg(test)]
             exit: witness_exit,
             #[cfg(test)]
