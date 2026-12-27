@@ -4,9 +4,12 @@
 //! workers and eliminates OpenBLAS's 32-thread busy-wait contention with `CpuExecutor`'s Rayon pool,
 //! while keeping single-token and multi-token F32 projections **bit-identical** to each other.
 
+#[cfg(target_arch = "x86_64")]
 use super::tiled_gemm::has_avx2_fma;
 
+#[cfg(target_arch = "x86_64")]
 const ROW_TILE: usize = 64;
+#[cfg(target_arch = "x86_64")]
 const TOK_BLOCK: usize = 96;
 
 /// Project `out.len()` F32 rows against one activation `x`. Returns `true` if handled via AVX2+FMA.

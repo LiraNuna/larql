@@ -12,7 +12,9 @@
 //!   AVX2 `vpmaddwd` dot products for `Q8xQ8`, hoisting weight loads and `w·1` sums across
 //!   8 tokens (bit-identical to `q8_row_portable` and `q8_row_asym_portable`!).
 
+#[cfg(target_arch = "x86_64")]
 use super::integer::{quantise_activation_asymmetric, quantise_activation_blocked};
+#[cfg(target_arch = "x86_64")]
 use super::stationary::Geometry;
 
 const ROW_TILE: usize = 64;

@@ -227,6 +227,7 @@ impl PySession {
             .map_err(failed)?;
         let array = match read.descr {
             NpyDescr::F4 => le_array(py, &read.bytes, &read.shape, f32::from_le_bytes)?,
+            NpyDescr::F8 => le_array(py, &read.bytes, &read.shape, f64::from_le_bytes)?,
             NpyDescr::U2 => le_array(py, &read.bytes, &read.shape, u16::from_le_bytes)?,
             NpyDescr::U4 => le_array(py, &read.bytes, &read.shape, u32::from_le_bytes)?,
         };
