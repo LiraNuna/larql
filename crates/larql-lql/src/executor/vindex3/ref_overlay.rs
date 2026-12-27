@@ -374,8 +374,8 @@ impl Session {
         }
         let trie = plan_prefix_trie_order(&token_seqs);
         let splits: Vec<Vec<u32>> = trie.shared_prefixes.into_iter().map(|(p, _)| p).collect();
-        let _splits_guard = (!splits.is_empty())
-            .then(|| prepared_cache.prefix().set_planned_splits_guard(splits));
+        let _splits_guard =
+            (!splits.is_empty()).then(|| prepared_cache.prefix().set_planned_splits_guard(splits));
 
         let sim_bf16 = self.sim_bf16;
         let subtrees = trie.subtrees;

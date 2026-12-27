@@ -36,7 +36,9 @@ pub(super) fn traverse<B: PlanBackend + ?Sized, K: KvState + ?Sized>(
     mutation: Mutation,
     demand: ExitDemand,
 ) -> Result<FinalOutput, VindexError> {
-    traverse_with_taps(plan, ops, tokens, backend, resume, sink, kv, mutation, None, demand)
+    traverse_with_taps(
+        plan, ops, tokens, backend, resume, sink, kv, mutation, None, demand,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

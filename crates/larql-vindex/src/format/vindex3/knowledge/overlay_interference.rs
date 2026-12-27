@@ -187,7 +187,10 @@ pub(super) fn build_tensor_meta(plan: &ComponentOpPlan) -> TensorMetaMaps {
                     (&a.o_bias, "o_bias"),
                 ] {
                     if let Some(op) = op {
-                        roles.insert((op.object.clone(), op.tensor.clone()), (Some(l), rname.into()));
+                        roles.insert(
+                            (op.object.clone(), op.tensor.clone()),
+                            (Some(l), rname.into()),
+                        );
                     }
                 }
                 if let Some(sinks) = &a.sinks {
@@ -216,7 +219,10 @@ pub(super) fn build_tensor_meta(plan: &ComponentOpPlan) -> TensorMetaMaps {
                     (&sc.out_proj_bias, "out_proj_bias"),
                 ] {
                     if let Some(op) = op {
-                        roles.insert((op.object.clone(), op.tensor.clone()), (Some(l), rname.into()));
+                        roles.insert(
+                            (op.object.clone(), op.tensor.clone()),
+                            (Some(l), rname.into()),
+                        );
                     }
                 }
             }
@@ -447,12 +453,7 @@ fn extract_head_slice(
 
 /// Fast deterministic `iters`-step power iteration for the top singular value `||M||_2`
 /// of a row-major `rows x cols` matrix (falls back to exact L2 norm for 1D vectors/rows).
-pub(super) fn spectral_norm_2d(
-    mat: &[f64],
-    shape: &[usize],
-    frob_norm: f64,
-    iters: usize,
-) -> f64 {
+pub(super) fn spectral_norm_2d(mat: &[f64], shape: &[usize], frob_norm: f64, iters: usize) -> f64 {
     if !frob_norm.is_finite() || frob_norm < 1e-12 || mat.is_empty() {
         return 0.0;
     }
@@ -682,11 +683,7 @@ pub fn analyze_overlay_interference_relative(
                 .get(&key)
                 .cloned()
                 .unwrap_or((None, "other".to_string()));
-            let shape = ta
-                .or(tb)
-                .or(tp)
-                .map(|t| t.shape.as_slice())
-                .unwrap_or(&[]);
+            let shape = ta.or(tb).or(tp).map(|t| t.shape.as_slice()).unwrap_or(&[]);
             let spec_a = spectral_norm_2d(&da, shape, norm_a, 6);
             let spec_b = spectral_norm_2d(&db, shape, norm_b, 6);
             let spectral_ratio_a = if norm_a > 1e-12 {

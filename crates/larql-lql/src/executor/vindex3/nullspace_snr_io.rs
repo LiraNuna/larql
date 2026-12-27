@@ -108,9 +108,10 @@ pub(super) fn collect_protected_stats(
 
         // Stream directly into `d_h × d_h` covariances in parallel per head (O(1) RAM vs seq_len!).
         for (&l, &(nh, hd)) in attn_meta {
-            let rows = tap_out.attn_head_out.remove(&l).ok_or_else(|| {
-                LqlError::Execution(format!("missing attn_head_out tap at L{l}"))
-            })?;
+            let rows = tap_out
+                .attn_head_out
+                .remove(&l)
+                .ok_or_else(|| LqlError::Execution(format!("missing attn_head_out tap at L{l}")))?;
             let deltas: Vec<(usize, Vec<f64>)> = (0..nh)
                 .into_par_iter()
                 .map(|h| {

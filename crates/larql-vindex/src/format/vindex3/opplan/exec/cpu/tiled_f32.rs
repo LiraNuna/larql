@@ -147,10 +147,26 @@ mod x86 {
         out_base: *mut f32,
         n_stride: usize,
     ) {
-        let (mut a00, mut a01, mut a02) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut a10, mut a11, mut a12) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut a20, mut a21, mut a22) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
-        let (mut a30, mut a31, mut a32) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a00, mut a01, mut a02) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        let (mut a10, mut a11, mut a12) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        let (mut a20, mut a21, mut a22) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
+        let (mut a30, mut a31, mut a32) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
         let (mut k, mut pk) = (0usize, 0usize);
         while k + 8 <= in_dim {
             let x0 = _mm256_loadu_ps(px.add(pk));
@@ -207,7 +223,11 @@ mod x86 {
         in_dim: usize,
         dst: *mut f32,
     ) {
-        let (mut a0, mut a1, mut a2) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        let (mut a0, mut a1, mut a2) = (
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+            _mm256_setzero_ps(),
+        );
         let (mut k, mut pk) = (0usize, 0usize);
         while k + 8 <= in_dim {
             let wv = _mm256_loadu_ps(wp.add(k));
@@ -252,7 +272,11 @@ mod x86 {
             let n_triples = (t_end - t0) / 3;
             let triple_stride = 3 * k_vec;
             for g in 0..n_triples {
-                let (p0, p1, p2) = (xptrs[t0 + g * 3], xptrs[t0 + g * 3 + 1], xptrs[t0 + g * 3 + 2]);
+                let (p0, p1, p2) = (
+                    xptrs[t0 + g * 3],
+                    xptrs[t0 + g * 3 + 1],
+                    xptrs[t0 + g * 3 + 2],
+                );
                 let dst_base = packed.as_mut_ptr().add(g * triple_stride);
                 let (mut k, mut pk) = (0usize, 0usize);
                 while k < k_vec {
@@ -278,7 +302,14 @@ mod x86 {
                             w.as_ptr().add((r + 2) * in_dim),
                             w.as_ptr().add((r + 3) * in_dim),
                         ];
-                        f32_4row_3tok_avx2(wps, px, ptrs, in_dim, out.as_mut_ptr().add(r * n + t), n);
+                        f32_4row_3tok_avx2(
+                            wps,
+                            px,
+                            ptrs,
+                            in_dim,
+                            out.as_mut_ptr().add(r * n + t),
+                            n,
+                        );
                         r += 4;
                     }
                     while r < r_end {

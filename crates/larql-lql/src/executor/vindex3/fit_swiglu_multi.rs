@@ -344,7 +344,9 @@ impl Session {
         }
         let lp = &plan.layers[layer];
         let dense = lp.ffn.as_ref().and_then(LayerFfn::dense).ok_or_else(|| {
-            LqlError::Execution(format!("fit_swiglu_neurons: layer {layer} has no dense FFN"))
+            LqlError::Execution(format!(
+                "fit_swiglu_neurons: layer {layer} has no dense FFN"
+            ))
         })?;
         let gate_ref = dense.gate.as_ref().ok_or_else(|| {
             LqlError::Execution(format!(
@@ -373,7 +375,8 @@ impl Session {
         let (orig_ops, orig_overrides, orig_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
-        let state_fp = prefix_state_fingerprint(plan, orig_key.as_ref(), soft_prompt.as_deref(), layer);
+        let state_fp =
+            prefix_state_fingerprint(plan, orig_key.as_ref(), soft_prompt.as_deref(), layer);
         let orig_source = match &orig_overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),
@@ -515,8 +518,14 @@ impl Session {
 
         // 4. Shared ballast mask & vocab-mean lm_head row ONCE, then refit all K w2 cols on bf16-snapped `act_pos_mean`.
         let layer_set: BTreeSet<usize> = [layer].into_iter().collect();
-        let (masks, ballast_dims_zeroed) =
-            build_ballast_masks(plan, &orig_source, &layer_set, hidden, opts.zero_ballast, true);
+        let (masks, ballast_dims_zeroed) = build_ballast_masks(
+            plan,
+            &orig_source,
+            &layer_set,
+            hidden,
+            opts.zero_ballast,
+            true,
+        );
         let bmask = &masks[&layer];
         let mean_head_row: Option<Vec<f32>> = if opts.center_vocab {
             Some(compute_lm_head_mean_row(
@@ -539,7 +548,11 @@ impl Session {
             .load(&dense.down)
             .map_err(|e| LqlError::exec("fit_swiglu_neurons load w2 failed", e))?;
         let (w1_t_max, w3_t_max, w2_t_max) = if opts.check_quant_safety {
-            (tensor_max_abs(&cur_w1), tensor_max_abs(&cur_w3), tensor_max_abs(&cur_w2))
+            (
+                tensor_max_abs(&cur_w1),
+                tensor_max_abs(&cur_w3),
+                tensor_max_abs(&cur_w2),
+            )
         } else {
             (1.0, 1.0, 1.0)
         };
@@ -691,8 +704,16 @@ impl Session {
                 opts.top_neg_leaks_k,
             );
 
-            let u_norm = gf.u.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
-            let v_norm = gf.v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+            let u_norm =
+                gf.u.iter()
+                    .map(|&x| (x as f64) * (x as f64))
+                    .sum::<f64>()
+                    .sqrt();
+            let v_norm =
+                gf.v.iter()
+                    .map(|&x| (x as f64) * (x as f64))
+                    .sum::<f64>()
+                    .sqrt();
             outcomes.push(SwigluNeuronFitOutcome {
                 id: nspec.id.clone(),
                 slot: sm.slot,

@@ -148,7 +148,9 @@ pub(super) fn solve_dual_qp(
                 let primal_ok = constraints.iter().enumerate().all(|(k, &c)| match c {
                     ConstraintKind::LowerBound(lo) => cand_ga[k] >= lo - 1e-7,
                     ConstraintKind::UpperBound(hi) => cand_ga[k] <= hi + 1e-7,
-                    ConstraintKind::Box(lo, hi) => cand_ga[k] >= lo - 1e-7 && cand_ga[k] <= hi + 1e-7,
+                    ConstraintKind::Box(lo, hi) => {
+                        cand_ga[k] >= lo - 1e-7 && cand_ga[k] <= hi + 1e-7
+                    }
                     ConstraintKind::Equality(eq) => (cand_ga[k] - eq).abs() <= 1e-7,
                 });
                 if primal_ok {

@@ -135,7 +135,6 @@ impl Drop for PlannedSplitsGuard<'_> {
 }
 
 impl PrefixStateCache {
-
     /// Return all planned internal LCP split lengths strictly between `after_len` and `limit`
     /// that match a prefix of `tokens`, sorted ascending.
     pub(crate) fn planned_split_lengths(

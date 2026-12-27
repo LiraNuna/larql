@@ -1774,7 +1774,9 @@ fn solve_w2_ffn_columns_and_joint_head_nullspace_solve() {
         save_projector_path: None,
     };
 
-    let rep = sess.solve_head_delta(&targets, &protected, &w2_opts).unwrap();
+    let rep = sess
+        .solve_head_delta(&targets, &protected, &w2_opts)
+        .unwrap();
     assert!(rep.applied);
     assert!(rep.heads_edited.is_empty());
     assert_eq!(rep.ffn_columns_edited.len(), 4);
@@ -1923,7 +1925,10 @@ fn solve_head_delta_dual_qp_does_not_pull_back_overshooting_inequalities() {
 
     let rep = sess.solve_head_delta(&targets, &[], &opts).unwrap();
     assert!(rep.applied);
-    assert_eq!(rep.unique_prompts_observed, 1, "2 probes sharing 1 prompt must dedup to 1 forward");
+    assert_eq!(
+        rep.unique_prompts_observed, 1,
+        "2 probes sharing 1 prompt must dedup to 1 forward"
+    );
     assert!(rep.targets.iter().all(|t| t.satisfied));
     assert!(
         rep.max_target_residual < 0.01,
@@ -2095,7 +2100,8 @@ fn restore_ref_overlay_snapshots_and_cached_ref_diff_seq_kl_work_in_ram() {
 
     // Mount `ref_ckpt` as Ref, restore Candidate directly from Ref (`< 1ms`), snapshot, mutate,
     // verify 1st diff_seq_kl populates Ref cache & 2nd diff_seq_kl hits `ref_cached=true` bit-identically!
-    sess.set_ref_overlay(&ref_ckpt.display().to_string()).unwrap();
+    sess.set_ref_overlay(&ref_ckpt.display().to_string())
+        .unwrap();
     let restored = sess.restore_ref_overlay().unwrap();
     assert_eq!(restored.overlaid_tensors, 1);
     sess.snapshot_overlay("champ").unwrap();
@@ -2111,7 +2117,16 @@ fn restore_ref_overlay_snapshots_and_cached_ref_diff_seq_kl_work_in_ram() {
     )
     .unwrap();
     let kl1 = sess
-        .diff_seq_kl("alpha beta gamma", None, None, SeqKlTeacher::Reference, 5, 3, 2, false)
+        .diff_seq_kl(
+            "alpha beta gamma",
+            None,
+            None,
+            SeqKlTeacher::Reference,
+            5,
+            3,
+            2,
+            false,
+        )
         .unwrap();
     assert!(!kl1.ref_cached);
     assert_eq!(kl1.resume_layer, Some(1));
@@ -2129,9 +2144,21 @@ fn restore_ref_overlay_snapshots_and_cached_ref_diff_seq_kl_work_in_ram() {
     )
     .unwrap();
     let kl2 = sess
-        .diff_seq_kl("alpha beta gamma", None, None, SeqKlTeacher::Reference, 5, 3, 2, false)
+        .diff_seq_kl(
+            "alpha beta gamma",
+            None,
+            None,
+            SeqKlTeacher::Reference,
+            5,
+            3,
+            2,
+            false,
+        )
         .unwrap();
-    assert!(kl2.ref_cached, "second diff_seq_kl must hit cached Ref logits");
+    assert!(
+        kl2.ref_cached,
+        "second diff_seq_kl must hit cached Ref logits"
+    );
     assert_eq!(kl2.resume_layer, Some(1));
     assert_eq!(kl2.mean_kl.to_bits(), kl1.mean_kl.to_bits());
     assert_eq!(kl2.max_kl.to_bits(), kl1.max_kl.to_bits());
@@ -2139,7 +2166,16 @@ fn restore_ref_overlay_snapshots_and_cached_ref_diff_seq_kl_work_in_ram() {
     // Restore named snapshot -> KL vs Ref must drop back to exact 0.0!
     sess.restore_overlay("champ").unwrap();
     let kl0 = sess
-        .diff_seq_kl("alpha beta gamma", None, None, SeqKlTeacher::Reference, 5, 3, 2, false)
+        .diff_seq_kl(
+            "alpha beta gamma",
+            None,
+            None,
+            SeqKlTeacher::Reference,
+            5,
+            3,
+            2,
+            false,
+        )
         .unwrap();
     assert!(kl0.ref_cached);
     assert!(kl0.mean_kl < 1e-7);

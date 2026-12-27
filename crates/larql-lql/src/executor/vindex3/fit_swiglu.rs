@@ -229,7 +229,8 @@ impl Session {
         let mut resolved_targets: Vec<(u32, String, f32)> =
             Vec::with_capacity(opts.token_deltas.len());
         for td in &opts.token_deltas {
-            let (tid, label) = resolve_dla_target(tokenizer, &td.target, "token_deltas", vocab_size)?;
+            let (tid, label) =
+                resolve_dla_target(tokenizer, &td.target, "token_deltas", vocab_size)?;
             resolved_targets.push((tid, label, td.delta));
         }
         let target_ids: Vec<u32> = resolved_targets.iter().map(|(id, _, _)| *id).collect();
@@ -237,7 +238,8 @@ impl Session {
         let (orig_ops, orig_overrides, orig_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
-        let state_fp = prefix_state_fingerprint(plan, orig_key.as_ref(), soft_prompt.as_deref(), layer);
+        let state_fp =
+            prefix_state_fingerprint(plan, orig_key.as_ref(), soft_prompt.as_deref(), layer);
         let orig_source = match &orig_overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),
@@ -363,12 +365,23 @@ impl Session {
 
         // 4. Compute exact ballast-zeroed `post_ffn_norm -> final_norm -> lm_head` Jacobian for `w2`.
         let layer_set: BTreeSet<usize> = [layer].into_iter().collect();
-        let (masks, ballast_dims_zeroed) =
-            build_ballast_masks(plan, &orig_source, &layer_set, hidden, opts.zero_ballast, true);
+        let (masks, ballast_dims_zeroed) = build_ballast_masks(
+            plan,
+            &orig_source,
+            &layer_set,
+            hidden,
+            opts.zero_ballast,
+            true,
+        );
         let bmask = &masks[&layer];
 
         let mean_head_row: Option<Vec<f32>> = if opts.center_vocab {
-            Some(compute_lm_head_mean_row(&orig_source, &output_op.projection, vocab_size, hidden)?)
+            Some(compute_lm_head_mean_row(
+                &orig_source,
+                &output_op.projection,
+                vocab_size,
+                hidden,
+            )?)
         } else {
             None
         };
@@ -407,18 +420,23 @@ impl Session {
         let mut g_rows: Vec<Vec<f64>> = vec![vec![0.0f64; hidden]; k_toks];
         let inv_jac = 1.0 / jac_n as f64;
         for cap in pos_caps.iter().take(jac_n) {
-            let pre_final = cap.final_pre_last.as_ref().expect("captured final_pre_last");
+            let pre_final = cap
+                .final_pre_last
+                .as_ref()
+                .expect("captured final_pre_last");
             let down_out = cap.down_out_last.as_ref();
             for (ki, u_tok) in u_rows.iter().enumerate() {
                 let u_eff = match &plan.final_norm {
-                    Some(norm) => norm_vjp(&orig_source, norm, pre_final, u_tok)
-                        .map_err(|e| LqlError::exec("fit_swiglu_neuron final_norm VJP failed", e))?,
+                    Some(norm) => norm_vjp(&orig_source, norm, pre_final, u_tok).map_err(|e| {
+                        LqlError::exec("fit_swiglu_neuron final_norm VJP failed", e)
+                    })?,
                     None => u_tok.clone(),
                 };
                 let mut u_l = scale_layer_u(&u_eff, lp, &orig_source);
                 if let (Some(post_norm), Some(dout)) = (&lp.post_ffn_norm, down_out) {
-                    u_l = norm_vjp(&orig_source, post_norm, dout, &u_l)
-                        .map_err(|e| LqlError::exec("fit_swiglu_neuron post_ffn_norm VJP failed", e))?;
+                    u_l = norm_vjp(&orig_source, post_norm, dout, &u_l).map_err(|e| {
+                        LqlError::exec("fit_swiglu_neuron post_ffn_norm VJP failed", e)
+                    })?;
                 }
                 for r in 0..hidden {
                     if bmask[r] {
@@ -432,11 +450,7 @@ impl Session {
         let mut ggt = vec![vec![0.0f64; k_toks]; k_toks];
         for i in 0..k_toks {
             for j in i..k_toks {
-                let mut s: f64 = g_rows[i]
-                    .iter()
-                    .zip(&g_rows[j])
-                    .map(|(a, b)| a * b)
-                    .sum();
+                let mut s: f64 = g_rows[i].iter().zip(&g_rows[j]).map(|(a, b)| a * b).sum();
                 if i == j {
                     s += opts.w2_ridge.max(1e-12);
                 }
@@ -445,7 +459,11 @@ impl Session {
             }
         }
         let act_denom = gate_fit.act_pos_mean.abs().max(1e-4);
-        let sign = if gate_fit.act_pos_mean < 0.0 { -1.0 } else { 1.0 };
+        let sign = if gate_fit.act_pos_mean < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
         let rhs: Vec<f64> = resolved_targets
             .iter()
             .map(|&(_, _, d)| sign * (d as f64) / act_denom)

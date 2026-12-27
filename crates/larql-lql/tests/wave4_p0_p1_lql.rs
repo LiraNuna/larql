@@ -305,9 +305,7 @@ fn parallel_warm_resume_and_snapshot_resume_enable_zero_disk_two_stage_sweep() {
     let snap = s.snapshot_overlay("slerp_parent").unwrap();
     assert!(snap.is_some());
 
-    let res_sum = s
-        .set_resume_overlay_from_snapshot("slerp_parent")
-        .unwrap();
+    let res_sum = s.set_resume_overlay_from_snapshot("slerp_parent").unwrap();
     assert!(res_sum.is_some());
 
     // Parallel warm at L3 across independent top-level trie subtrees!
@@ -340,8 +338,15 @@ fn parallel_warm_resume_and_snapshot_resume_enable_zero_disk_two_stage_sweep() {
         w3_scale: 1.0,
         zero: false,
     };
-    s.mount_ffn_slots(Some("resume_ref"), Some(3), &[patch], true, 1e-3, Some(0.10))
-        .unwrap();
+    s.mount_ffn_slots(
+        Some("resume_ref"),
+        Some(3),
+        &[patch],
+        true,
+        1e-3,
+        Some(0.10),
+    )
+    .unwrap();
     let ld = s
         .logit_diff(&prompts[0], DlaTarget::Id(1), DlaTarget::Id(2))
         .unwrap();
@@ -464,7 +469,11 @@ fn relative_assert_frozen_against_resume_ref_closes_gen4_head_blindspot() {
         ..Default::default()
     };
     let (rel_rep, rel_stats_opt) = s.assert_frozen_with_relative_stats(&rel_spec).unwrap();
-    assert!(rel_rep.ok, "unexpected violations: {:?}", rel_rep.violations);
+    assert!(
+        rel_rep.ok,
+        "unexpected violations: {:?}",
+        rel_rep.violations
+    );
     let (_, rel_stats) = rel_stats_opt.expect("relative stats returned");
     assert!(rel_stats.per_layer_ffn_frob.contains_key(&3));
     assert!(!rel_stats.per_layer_ffn_frob.contains_key(&0));
@@ -1014,7 +1023,10 @@ fn warmed_intermediate_layer_hits_for_deeper_child_and_rollout_bf16_dla_never_po
             Some(2),
         )
         .unwrap();
-    assert_eq!(f32_ref_before.base_logit_diff, f32_ref_after.base_logit_diff);
+    assert_eq!(
+        f32_ref_before.base_logit_diff,
+        f32_ref_after.base_logit_diff
+    );
     assert_eq!(
         f32_ref_before.candidate_logit_diff,
         f32_ref_after.candidate_logit_diff

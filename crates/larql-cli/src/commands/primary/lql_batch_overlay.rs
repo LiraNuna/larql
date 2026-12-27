@@ -37,7 +37,10 @@ pub(super) fn exec_overlay_op(
     }
 }
 
-fn exec_set_resume_from_snapshot(session: &mut Session, rec: &ProbeRecord) -> Result<Value, String> {
+fn exec_set_resume_from_snapshot(
+    session: &mut Session,
+    rec: &ProbeRecord,
+) -> Result<Value, String> {
     let snap = rec
         .name
         .as_deref()
@@ -201,9 +204,7 @@ fn exec_warm_resume_layer(
         if let Some(ref p) = rec.prompt {
             prompts.push(p.clone());
         } else {
-            return Err(
-                "`warm_resume_ref` requires `prompts`, `traces`, or `prompt`".to_string(),
-            );
+            return Err("`warm_resume_ref` requires `prompts`, `traces`, or `prompt`".to_string());
         }
     }
     let workers = rec.workers.unwrap_or(default_workers).max(1);

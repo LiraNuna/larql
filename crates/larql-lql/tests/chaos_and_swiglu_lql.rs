@@ -109,7 +109,12 @@ fn build_hybrid_fixture() -> HybridFixture {
         }
         let ffn_norm = norm_values(HIDDEN, seed + 3);
         for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
-            push_bf16(sh, &format!("{p}.operator_norm.weight"), &[HIDDEN], &op_norm);
+            push_bf16(
+                sh,
+                &format!("{p}.operator_norm.weight"),
+                &[HIDDEN],
+                &op_norm,
+            );
             push_bf16(
                 sh,
                 &format!("{p}.post_operator_norm.weight"),
@@ -130,9 +135,24 @@ fn build_hybrid_fixture() -> HybridFixture {
             let conv_w = lcg_values(HIDDEN * CONV_L_CACHE, seed + 5);
             let out_p = lcg_values(HIDDEN * HIDDEN, seed + 6);
             for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
-                push_bf16(sh, &format!("{p}.conv.in_proj.weight"), &[3 * HIDDEN, HIDDEN], &in_p);
-                push_bf16(sh, &format!("{p}.conv.conv.weight"), &[HIDDEN, 1, CONV_L_CACHE], &conv_w);
-                push_bf16(sh, &format!("{p}.conv.out_proj.weight"), &[HIDDEN, HIDDEN], &out_p);
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.in_proj.weight"),
+                    &[3 * HIDDEN, HIDDEN],
+                    &in_p,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.conv.weight"),
+                    &[HIDDEN, 1, CONV_L_CACHE],
+                    &conv_w,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.out_proj.weight"),
+                    &[HIDDEN, HIDDEN],
+                    &out_p,
+                );
             }
         } else {
             let qp = lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, seed + 4);
@@ -160,13 +180,48 @@ fn build_hybrid_fixture() -> HybridFixture {
                 (&mut ref_shard, &op_ref),
                 (&mut cand_shard, &op_cand),
             ] {
-                push_bf16(sh, &format!("{p}.self_attn.q_proj.weight"), &[Q_HEADS * HEAD_DIM, HIDDEN], &qp);
-                push_bf16(sh, &format!("{p}.self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &kp);
-                push_bf16(sh, &format!("{p}.self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &vp);
-                push_bf16(sh, &format!("{p}.self_attn.o_proj.weight"), &[HIDDEN, Q_HEADS * HEAD_DIM], o_mat);
-                push_bf16(sh, &format!("{p}.self_attn.q_norm.weight"), &[HEAD_DIM], &qn);
-                push_bf16(sh, &format!("{p}.self_attn.k_norm.weight"), &[HEAD_DIM], &kn);
-                push_bf16(sh, &format!("{p}.self_attn.gate_proj.weight"), &[Q_HEADS, HIDDEN], &gp);
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    &[Q_HEADS * HEAD_DIM, HIDDEN],
+                    &qp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    &[KV_HEADS * HEAD_DIM, HIDDEN],
+                    &kp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.v_proj.weight"),
+                    &[KV_HEADS * HEAD_DIM, HIDDEN],
+                    &vp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    &[HIDDEN, Q_HEADS * HEAD_DIM],
+                    o_mat,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.q_norm.weight"),
+                    &[HEAD_DIM],
+                    &qn,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.k_norm.weight"),
+                    &[HEAD_DIM],
+                    &kn,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.gate_proj.weight"),
+                    &[Q_HEADS, HIDDEN],
+                    &gp,
+                );
             }
         }
 
@@ -186,9 +241,24 @@ fn build_hybrid_fixture() -> HybridFixture {
             }
         }
         for sh in [&mut base_shard, &mut ref_shard, &mut cand_shard] {
-            push_bf16(sh, &format!("{p}.feed_forward.w1.weight"), &[INTERMEDIATE, HIDDEN], &w1);
-            push_bf16(sh, &format!("{p}.feed_forward.w2.weight"), &[HIDDEN, INTERMEDIATE], &w2);
-            push_bf16(sh, &format!("{p}.feed_forward.w3.weight"), &[INTERMEDIATE, HIDDEN], &w3);
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w1.weight"),
+                &[INTERMEDIATE, HIDDEN],
+                &w1,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w2.weight"),
+                &[HIDDEN, INTERMEDIATE],
+                &w2,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w3.weight"),
+                &[INTERMEDIATE, HIDDEN],
+                &w3,
+            );
         }
     }
     base_shard.write(&ckpt);
@@ -249,7 +319,16 @@ fn diff_seq_kl_persists_ref_cache_on_disk_and_reports_margin_erosion() {
     .unwrap();
 
     let cold = s1
-        .diff_seq_kl(prompt, Some(2), None, SeqKlTeacher::Reference, 4, 3, 2, true)
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            SeqKlTeacher::Reference,
+            4,
+            3,
+            2,
+            true,
+        )
         .unwrap();
     assert!(!cold.ref_cached);
     assert_eq!(cold.ref_cache_tier, "miss");
@@ -263,13 +342,20 @@ fn diff_seq_kl_persists_ref_cache_on_disk_and_reports_margin_erosion() {
             .count()
     );
     assert!(!cold.worst_margin_erosions.is_empty());
-    assert!(
-        (cold.worst_margin_erosions[0].margin_erosion - cold.max_margin_erosion).abs() < 1e-6
-    );
+    assert!((cold.worst_margin_erosions[0].margin_erosion - cold.max_margin_erosion).abs() < 1e-6);
 
     // Same session repeat hits RAM tier.
     let ram_hit = s1
-        .diff_seq_kl(prompt, Some(2), None, SeqKlTeacher::Reference, 4, 3, 2, false)
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            SeqKlTeacher::Reference,
+            4,
+            3,
+            2,
+            false,
+        )
         .unwrap();
     assert!(ram_hit.ref_cached);
     assert_eq!(ram_hit.ref_cache_tier, "ram");
@@ -284,7 +370,16 @@ fn diff_seq_kl_persists_ref_cache_on_disk_and_reports_margin_erosion() {
     })
     .unwrap();
     let disk_hit = s2
-        .diff_seq_kl(prompt, Some(2), None, SeqKlTeacher::Reference, 4, 3, 2, false)
+        .diff_seq_kl(
+            prompt,
+            Some(2),
+            None,
+            SeqKlTeacher::Reference,
+            4,
+            3,
+            2,
+            false,
+        )
         .unwrap();
     assert!(disk_hit.ref_cached);
     assert_eq!(disk_hit.ref_cache_tier, "disk");
@@ -463,7 +558,11 @@ fn scan_ffn_slots_finds_dormant_slot_with_exact_ballast_masked_ablation_kl() {
 
     let r2 = s.scan_ffn_slots(&opts).unwrap();
     assert_eq!(r2.resumed_traces, 2);
-    assert!((r2.top_slots[0].ablation_mean_kl.unwrap() - r1.top_slots[0].ablation_mean_kl.unwrap()).abs() < 1e-12);
+    assert!(
+        (r2.top_slots[0].ablation_mean_kl.unwrap() - r1.top_slots[0].ablation_mean_kl.unwrap())
+            .abs()
+            < 1e-12
+    );
 }
 
 #[test]
@@ -741,7 +840,10 @@ fn diff_seq_kl_batch_parallel_workers_match_serial_bit_for_bit() {
     for (p, r) in parallel.results.iter().zip(&serial.results) {
         assert_eq!(p.id, r.id);
         assert!((p.report.mean_kl - r.report.mean_kl).abs() < 1e-12);
-        assert_eq!(p.report.exact_top1_flip_count, r.report.exact_top1_flip_count);
+        assert_eq!(
+            p.report.exact_top1_flip_count,
+            r.report.exact_top1_flip_count
+        );
     }
 }
 
@@ -758,7 +860,10 @@ fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_v
                     slot: Some(5),
                     pos_prompts: vec!["[18] [19] [25] [26]".into(), "[20] [21] [25] [26]".into()],
                     neg_prompts: vec!["[1] [2] [3] [25]".into()],
-                    token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[15]".into()), delta: -0.15 }],
+                    token_deltas: vec![FitSwigluTokenDelta {
+                        target: DlaTarget::Text("[15]".into()),
+                        delta: -0.15,
+                    }],
                     ..SwigluNeuronSpec::default()
                 },
                 SwigluNeuronSpec {
@@ -766,17 +871,31 @@ fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_v
                     slot: None, // Auto-selects dormant slot 6 (0-flip quietest unused slot)!
                     pos_prompts: vec!["[22] [23] [27] [28]".into(), "[24] [25] [27] [28]".into()],
                     neg_prompts: vec!["[4] [5] [6] [27]".into()],
-                    token_deltas: vec![FitSwigluTokenDelta { target: DlaTarget::Text("[16]".into()), delta: 0.15 }],
+                    token_deltas: vec![FitSwigluTokenDelta {
+                        target: DlaTarget::Text("[16]".into()),
+                        delta: 0.15,
+                    }],
                     focal_pass: Some(true),
                     ridge_v: Some(true),
                     ..SwigluNeuronSpec::default()
                 },
             ],
-            neg_traces: vec![NullspaceTraceSpec { text: "[1] [2] [3] [4] [5] [6] [7]".into(), weight: 1.0 }],
+            neg_traces: vec![NullspaceTraceSpec {
+                text: "[1] [2] [3] [4] [5] [6] [7]".into(),
+                weight: 1.0,
+            }],
             max_iter: 60,
-            verify_kl_traces: vec![SeqKlBatchItem { id: "neg0".into(), prompt: "[1] [2] [3] [4] [5]".into(), start_pos: None, end_pos: None }],
+            verify_kl_traces: vec![SeqKlBatchItem {
+                id: "neg0".into(),
+                prompt: "[1] [2] [3] [4] [5]".into(),
+                start_pos: None,
+                end_pos: None,
+            }],
             verify_rollout: Some(DiffRolloutOptions {
-                prompts: vec![GreedyPromptSpec { id: "r0".into(), prompt: "[1] [2] [3] [4]".into() }],
+                prompts: vec![GreedyPromptSpec {
+                    id: "r0".into(),
+                    prompt: "[1] [2] [3] [4]".into(),
+                }],
                 max_new_tokens: 6,
                 include_text: false,
                 ..DiffRolloutOptions::default()
@@ -795,5 +914,8 @@ fn fit_swiglu_neurons_synthesizes_multiple_gates_with_single_capture_and_joint_v
     assert_eq!(rep.neurons[1].slot, 6);
     assert!(rep.neurons[1].auto_selected && !rep.neurons[0].top_neg_leaks.is_empty());
     assert!(rep.verify_kl.as_ref().is_some_and(|k| k.items_scored == 1));
-    assert!(rep.verify_rollout.as_ref().is_some_and(|r| r.prompts_evaluated == 1));
+    assert!(rep
+        .verify_rollout
+        .as_ref()
+        .is_some_and(|r| r.prompts_evaluated == 1));
 }

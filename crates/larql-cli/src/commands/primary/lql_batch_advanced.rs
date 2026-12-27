@@ -194,9 +194,9 @@ fn exec_diff_trace_divergence(
         })?;
     let mut items = Vec::with_capacity(raw_items.len());
     for (i, v) in raw_items.iter().enumerate() {
-        let obj = v.as_object().ok_or_else(|| {
-            format!("`diff_trace_divergence.items[{i}]` must be a JSON object")
-        })?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| format!("`diff_trace_divergence.items[{i}]` must be a JSON object"))?;
         let id = obj
             .get("id")
             .and_then(Value::as_str)
@@ -205,9 +205,7 @@ fn exec_diff_trace_divergence(
         let prompt = obj
             .get("prompt")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                format!("`diff_trace_divergence.items[{i}]` missing string `prompt`")
-            })?;
+            .ok_or_else(|| format!("`diff_trace_divergence.items[{i}]` missing string `prompt`"))?;
         let ref_completion = obj
             .get("ref_completion")
             .or_else(|| obj.get("ref"))

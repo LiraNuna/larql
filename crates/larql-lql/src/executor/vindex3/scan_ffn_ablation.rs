@@ -68,7 +68,9 @@ impl<'a> LoadedNorm<'a> {
                     / n.max(1) as f64;
                 let inv_std = 1.0 / (var + eps).sqrt();
                 (0..n)
-                    .map(|i| (((x[i] as f64) - mean) * inv_std * (self.weight[i] as f64 + offset)) as f32)
+                    .map(|i| {
+                        (((x[i] as f64) - mean) * inv_std * (self.weight[i] as f64 + offset)) as f32
+                    })
                     .collect()
             }
         }
@@ -246,7 +248,12 @@ fn run_jacobian_ablation(
         .collect();
     let col_w2_norms: Vec<f64> = col_w2s
         .iter()
-        .map(|w| w.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt())
+        .map(|w| {
+            w.iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt()
+        })
         .collect();
     let gp_w_vecs: Vec<Vec<f32>> = col_w2s
         .par_iter()
@@ -487,8 +494,9 @@ fn run_jacobian_ablation(
 
                     let z0 = &z0_chunk[ti];
                     let zd_opt = has_post.then(|| z_d_chunk[ti].as_slice());
-                    let (lin_kl, lin_flipped, max_abs_dz) =
-                        eval_linearized_kl_and_flip(z0, &tp.probs, tp.top1_id, zw, zd_opt, c_w, c_d, c_h);
+                    let (lin_kl, lin_flipped, max_abs_dz) = eval_linearized_kl_and_flip(
+                        z0, &tp.probs, tp.top1_id, zw, zd_opt, c_w, c_d, c_h,
+                    );
                     if lin_flipped
                         || lin_kl > LINEAR_EXACT_KL_THRESHOLD
                         || 2.0 * max_abs_dz >= tp.margin

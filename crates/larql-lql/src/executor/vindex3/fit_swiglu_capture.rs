@@ -401,7 +401,10 @@ pub(super) fn solve_ballast_w2_column(
     let mut g_rows = vec![vec![0.0f64; hidden]; k_toks];
     let inv_jac = 1.0 / jac_n.max(1) as f64;
     for cap in pos_caps.iter().take(jac_n) {
-        let pre_final = cap.final_pre_last.as_ref().expect("captured final_pre_last");
+        let pre_final = cap
+            .final_pre_last
+            .as_ref()
+            .expect("captured final_pre_last");
         let down_out = cap.down_out_last.as_ref();
         for (ki, u_tok) in u_rows.iter().enumerate() {
             let u_eff = match &plan.final_norm {
@@ -616,7 +619,9 @@ pub(super) fn capture_prompts_batch_for_swiglu(
             p_taps,
         )
         .map_err(|e| LqlError::exec("fit_swiglu shared prefix prefill failed", e))?;
-        let prefix_rows = want_layer_cap.then(|| p_out.layer_inputs.remove(&layer)).flatten();
+        let prefix_rows = want_layer_cap
+            .then(|| p_out.layer_inputs.remove(&layer))
+            .flatten();
 
         // Long suffixes (>= 32t) already saturate all cores inside `CpuExecutor::project_many`;
         // running multiple outer OS threads on top causes pool contention and L2/L3 thrashing.
@@ -762,9 +767,14 @@ fn capture_suffix_from_kv(
     .map_err(|e| LqlError::exec("fit_swiglu suffix capture failed", e))?;
 
     let ffn_in = ffn_in_last.ok_or_else(|| {
-        LqlError::Execution(format!("fit_swiglu_neurons: missing suffix ffn_input at L{layer}"))
+        LqlError::Execution(format!(
+            "fit_swiglu_neurons: missing suffix ffn_input at L{layer}"
+        ))
     })?;
-    let down_out_last = tap_out.ffn_down_output.remove(&layer).and_then(|mut v| v.pop());
+    let down_out_last = tap_out
+        .ffn_down_output
+        .remove(&layer)
+        .and_then(|mut v| v.pop());
     let resume_rows = match (prefix_rows, tap_out.layer_inputs.remove(&layer)) {
         (Some(pr), Some(sr)) if pr.len() + sr.len() == full_ids.len() => {
             let mut full = Vec::with_capacity(full_ids.len());

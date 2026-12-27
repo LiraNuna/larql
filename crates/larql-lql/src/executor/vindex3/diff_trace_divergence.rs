@@ -12,9 +12,7 @@ use super::dla_diff::{
     DlaChannelDelta, DlaColumnDelta, DlaDiffReport, DlaHeadDelta, DlaLayerDelta,
 };
 use super::prefix_plan::plan_prefix_trie_order;
-use super::ref_overlay::{
-    first_dirty_layer_between, resolve_diff_baseline, CompareBaseline,
-};
+use super::ref_overlay::{first_dirty_layer_between, resolve_diff_baseline, CompareBaseline};
 use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::ast::{CaptureLayers, DlaTarget};
 use crate::error::LqlError;
@@ -165,8 +163,11 @@ pub(crate) fn aggregate_divergence_culprits(
     if n == 0 {
         return DivergenceCulpritSummary::default();
     }
-    let mean_delta_logit_diff =
-        reports.iter().map(|r| r.delta_logit_diff as f64).sum::<f64>() / n as f64;
+    let mean_delta_logit_diff = reports
+        .iter()
+        .map(|r| r.delta_logit_diff as f64)
+        .sum::<f64>()
+        / n as f64;
 
     struct LayerAcc {
         mixer: &'static str,
@@ -221,7 +222,10 @@ pub(crate) fn aggregate_divergence_culprits(
 
     for rep in reports {
         for ld in &rep.layer_deltas {
-            for (comp, d) in [("operator", ld.delta_operator_dla), ("ffn", ld.delta_ffn_dla)] {
+            for (comp, d) in [
+                ("operator", ld.delta_operator_dla),
+                ("ffn", ld.delta_ffn_dla),
+            ] {
                 let e = layer_map.entry((ld.layer, comp)).or_insert(LayerAcc {
                     mixer: ld.mixer,
                     items_seen: 0,
@@ -389,32 +393,31 @@ impl Session {
 
         // If comparing against `resume_ref` with no explicit `layers`, auto-select unlocked layers
         // `dirty_layer..num_layers` (matching `diff_dla_against_resume_ref`).
-        let auto_layers: Option<CaptureLayers> =
-            if opts.layers.is_none() && opts.compare_against == CompareBaseline::ResumeRef {
-                let soft_prompt = prepared_cache.soft_prompt();
-                let n_layers = runtime.plan().layers.len();
-                if soft_prompt.is_some() || cand_key.is_none() {
-                    None
-                } else if cand_key.as_ref() == Some(&ref_state.key) {
-                    (n_layers > 0).then(|| CaptureLayers::One(n_layers - 1))
-                } else {
-                    match first_dirty_layer_between(
-                        runtime,
-                        &cand_ops,
-                        cand_overrides.as_ref(),
-                        cand_key.as_ref(),
-                        &ref_state,
-                    ) {
-                        Some(l) if l < n_layers => {
-                            Some(CaptureLayers::Many((l..n_layers).collect()))
-                        }
-                        Some(_) if n_layers > 0 => Some(CaptureLayers::One(n_layers - 1)),
-                        _ => None,
-                    }
-                }
-            } else {
+        let auto_layers: Option<CaptureLayers> = if opts.layers.is_none()
+            && opts.compare_against == CompareBaseline::ResumeRef
+        {
+            let soft_prompt = prepared_cache.soft_prompt();
+            let n_layers = runtime.plan().layers.len();
+            if soft_prompt.is_some() || cand_key.is_none() {
                 None
-            };
+            } else if cand_key.as_ref() == Some(&ref_state.key) {
+                (n_layers > 0).then(|| CaptureLayers::One(n_layers - 1))
+            } else {
+                match first_dirty_layer_between(
+                    runtime,
+                    &cand_ops,
+                    cand_overrides.as_ref(),
+                    cand_key.as_ref(),
+                    &ref_state,
+                ) {
+                    Some(l) if l < n_layers => Some(CaptureLayers::Many((l..n_layers).collect())),
+                    Some(_) if n_layers > 0 => Some(CaptureLayers::One(n_layers - 1)),
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
         let eff_layers = opts.layers.as_ref().or(auto_layers.as_ref());
 
         struct PlannedItem {
@@ -498,7 +501,8 @@ impl Session {
                 }
                 Some(t_star) => {
                     items_diverged += 1;
-                    if let (Some(&rtok), Some(&ctok)) = (ref_ids.get(t_star), cand_ids.get(t_star)) {
+                    if let (Some(&rtok), Some(&ctok)) = (ref_ids.get(t_star), cand_ids.get(t_star))
+                    {
                         planned.push(PlannedItem {
                             orig_idx: i,
                             prompt_tokens: prompt_ids.len(),
@@ -517,7 +521,9 @@ impl Session {
                             ref_total_tokens: ref_ids.len(),
                             cand_total_tokens: cand_ids.len(),
                             first_div_pos: Some(t_star),
-                            completion_div_offset: Some(t_star as isize - prompt_ids.len() as isize),
+                            completion_div_offset: Some(
+                                t_star as isize - prompt_ids.len() as isize,
+                            ),
                             ref_token_id: ref_ids.get(t_star).copied(),
                             ref_token: ref_ids
                                 .get(t_star)

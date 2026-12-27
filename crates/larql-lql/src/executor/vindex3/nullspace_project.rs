@@ -380,13 +380,8 @@ impl Session {
 
                 let proj = &projectors[&(b.layer, b.space)];
                 let samps = &samples_by_space[&(b.layer, b.space)];
-                let rms_before = protected_output_rms_weighted(
-                    &delta,
-                    b.rows,
-                    b.cols,
-                    samps,
-                    &sample_weights,
-                );
+                let rms_before =
+                    protected_output_rms_weighted(&delta, b.rows, b.cols, samps, &sample_weights);
                 let delta_proj =
                     proj.project_matrix_right(&delta, b.rows, b.cols, row_mask.as_deref());
                 let rms_after = protected_output_rms_weighted(

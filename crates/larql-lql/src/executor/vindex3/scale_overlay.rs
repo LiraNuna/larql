@@ -112,15 +112,11 @@ impl Session {
                 }
             }
         } else {
-            overlay
-                .external_overlay()
-                .cloned()
-                .ok_or_else(|| {
-                    LqlError::Execution(
-                        "scale_overlay requires an active external overlay or `source_snapshot`"
-                            .into(),
-                    )
-                })?
+            overlay.external_overlay().cloned().ok_or_else(|| {
+                LqlError::Execution(
+                    "scale_overlay requires an active external overlay or `source_snapshot`".into(),
+                )
+            })?
         };
 
         // 2. Resolve Anchor (`Ref` overlay if requested and mounted, else untouched Base).
@@ -221,10 +217,7 @@ impl Session {
             }
         }
 
-        let label = format!(
-            "scale_overlay(scale={:.4}, ref={})",
-            opts.scale, using_ref
-        );
+        let label = format!("scale_overlay(scale={:.4}, ref={})", opts.scale, using_ref);
         let scaled_ov = apply_dense_deltas_to_overlay(path, plan, anchor_ov, &deltas, label)
             .map_err(|e| LqlError::exec("scale_overlay build overlay failed", e))?;
         let live_tensors = scaled_ov.tensors().len();

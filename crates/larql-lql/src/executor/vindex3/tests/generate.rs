@@ -58,7 +58,12 @@ fn a_generation_loads_the_model_once() {
     assert_eq!(loads(&mut session, GENERATE), 0);
     // Fresh session loads the container once across prefill + all decode steps.
     let mut fresh = Session::new();
-    let path = dir.path().join("container").display().to_string().replace('\\', "\\\\");
+    let path = dir
+        .path()
+        .join("container")
+        .display()
+        .to_string()
+        .replace('\\', "\\\\");
     run(&mut fresh, &format!("USE \"{path}\";"));
     assert_eq!(loads(&mut fresh, GENERATE), one_pass);
 }

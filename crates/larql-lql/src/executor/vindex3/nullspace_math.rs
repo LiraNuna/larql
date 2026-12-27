@@ -74,7 +74,9 @@ pub(super) fn compute_trace_token_weights(
             let piece = tokenizer.decode(&[tid], false).unwrap_or_default();
             let mut w = 1.0f64;
             for r in rules {
-                if r.contains_any.iter().any(|pat| !pat.is_empty() && piece.contains(pat.as_str()))
+                if r.contains_any
+                    .iter()
+                    .any(|pat| !pat.is_empty() && piece.contains(pat.as_str()))
                 {
                     w = w.max(r.weight);
                 }
@@ -698,7 +700,9 @@ pub(super) fn read_projectors_safetensors(in_path: &Path) -> Result<LoadedProjec
             .get("data_offsets")
             .and_then(|v| v.as_array())
             .filter(|a| a.len() == 2)
-            .ok_or_else(|| LqlError::Execution(format!("projector `{name}` missing data_offsets")))?;
+            .ok_or_else(|| {
+                LqlError::Execution(format!("projector `{name}` missing data_offsets"))
+            })?;
         let start = offsets[0]
             .as_u64()
             .ok_or_else(|| LqlError::Execution(format!("projector `{name}` bad start offset")))?

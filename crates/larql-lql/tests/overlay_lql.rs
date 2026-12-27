@@ -1076,7 +1076,8 @@ fn export_overlay_delta_and_apply_overlay_delta_roundtrip_bit_identically() {
     let mut sess = Session::new();
     sess.execute(&parse(&format!(r#"USE "{}";"#, q(&base_vindex))).unwrap())
         .unwrap();
-    sess.set_ref_overlay(&ref_ckpt.display().to_string()).unwrap();
+    sess.set_ref_overlay(&ref_ckpt.display().to_string())
+        .unwrap();
     sess.execute(&parse(&format!(r#"OVERLAY SAFETENSORS "{}";"#, q(&ref_ckpt))).unwrap())
         .unwrap();
     sess.scale_delta(

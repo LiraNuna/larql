@@ -79,7 +79,11 @@ pub(super) fn solve_ridge_v_dual(
     let d = x_pos[0].len();
     let sqrt_a = alpha.max(0.0).sqrt();
     let use_neg = sqrt_a > 0.0 && !x_hard_neg.is_empty();
-    let n_neg = if use_neg { x_hard_neg.len().min(128) } else { 0 };
+    let n_neg = if use_neg {
+        x_hard_neg.len().min(128)
+    } else {
+        0
+    };
     let n = n_pos + n_neg;
     let lam = lambda.max(1e-8);
 
@@ -223,10 +227,7 @@ pub(super) fn run_kfold_cv_and_select_l2(
         } else {
             val_acts.iter().sum::<f64>() / val_acts.len() as f64
         };
-        let val_act_pos_min = val_acts
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
+        let val_act_pos_min = val_acts.iter().copied().fold(f64::INFINITY, f64::min);
         let val_act_pos_min = if val_act_pos_min.is_finite() {
             val_act_pos_min
         } else {
@@ -254,7 +255,8 @@ pub(super) fn run_kfold_cv_and_select_l2(
         .max_by(|a, b| {
             let sa = a.val_act_pos_min * (a.val_snr / 100.0).min(1.0);
             let sb = b.val_act_pos_min * (b.val_snr / 100.0).min(1.0);
-            sa.total_cmp(&sb).then_with(|| a.val_snr.total_cmp(&b.val_snr))
+            sa.total_cmp(&sb)
+                .then_with(|| a.val_snr.total_cmp(&b.val_snr))
         })
         .expect("non-empty grid");
 
@@ -455,12 +457,18 @@ pub(super) fn decode_top_neg_leaks(
         .map(|lk| {
             let (source, trace_index, ids, pos) = if lk.is_neg_prompt {
                 let ids = &neg_prompt_ids[lk.idx];
-                ("neg_prompt", lk.idx, ids.as_slice(), ids.len().saturating_sub(1))
+                (
+                    "neg_prompt",
+                    lk.idx,
+                    ids.as_slice(),
+                    ids.len().saturating_sub(1),
+                )
             } else {
                 let (ti, p) = neg_meta[lk.idx];
                 ("neg_trace", ti, neg_trace_ids[ti].as_slice(), p)
             };
-            let (token, context) = super::fit_swiglu_capture::decode_token_window(tokenizer, ids, pos);
+            let (token, context) =
+                super::fit_swiglu_capture::decode_token_window(tokenizer, ids, pos);
             super::fit_swiglu_multi::SwigluNegLeak {
                 source,
                 trace_index,
@@ -579,8 +587,13 @@ pub(super) fn validate_and_build_batch_jobs(
     layer: usize,
     d_ff: usize,
     vocab_size: usize,
-) -> Result<(Vec<super::fit_swiglu_capture::BatchPromptJob>, Vec<NeuronBatchMeta>), crate::error::LqlError>
-{
+) -> Result<
+    (
+        Vec<super::fit_swiglu_capture::BatchPromptJob>,
+        Vec<NeuronBatchMeta>,
+    ),
+    crate::error::LqlError,
+> {
     let mut seen_slots = std::collections::BTreeSet::new();
     for (i, (n, sm)) in opts.neurons.iter().zip(resolved_slots).enumerate() {
         if sm.slot >= d_ff {
@@ -614,8 +627,12 @@ pub(super) fn validate_and_build_batch_jobs(
     for (si, nspec) in opts.neurons.iter().enumerate() {
         let mut resolved_targets = Vec::with_capacity(nspec.token_deltas.len());
         for td in &nspec.token_deltas {
-            let (tid, label) =
-                super::dla_math::resolve_dla_target(tokenizer, &td.target, "token_deltas", vocab_size)?;
+            let (tid, label) = super::dla_math::resolve_dla_target(
+                tokenizer,
+                &td.target,
+                "token_deltas",
+                vocab_size,
+            )?;
             resolved_targets.push((tid, label, td.delta));
         }
         let target_ids: Vec<u32> = resolved_targets.iter().map(|(id, _, _)| *id).collect();
@@ -637,7 +654,11 @@ pub(super) fn validate_and_build_batch_jobs(
             all_jobs.push(super::fit_swiglu_capture::BatchPromptJob {
                 prompt_ids,
                 need_jac,
-                target_ids: if need_jac { target_ids.clone() } else { Vec::new() },
+                target_ids: if need_jac {
+                    target_ids.clone()
+                } else {
+                    Vec::new()
+                },
             });
         }
         let pos_end = all_jobs.len();
@@ -660,7 +681,10 @@ pub(super) fn validate_and_build_batch_jobs(
             jac_n,
             pos_range: (pos_start, pos_end),
             neg_range: (neg_start, neg_end),
-            hnw: nspec.hard_neg_weight.unwrap_or(opts.hard_neg_weight).max(1e-6),
+            hnw: nspec
+                .hard_neg_weight
+                .unwrap_or(opts.hard_neg_weight)
+                .max(1e-6),
         });
     }
     Ok((all_jobs, metas))

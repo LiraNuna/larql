@@ -223,14 +223,8 @@ impl super::V3ReadOnlyView<'_> {
             let mut entries = Vec::with_capacity(resolved_pos.len() * plans.len());
             for (&pos, hidden) in resolved_pos.iter().zip(&hiddens.0) {
                 for (pair_index, plan) in plans.iter().enumerate() {
-                    let ev = evaluate_contrastive_pair(
-                        runtime,
-                        tokenizer,
-                        &ops,
-                        &source,
-                        hidden,
-                        plan,
-                    )?;
+                    let ev =
+                        evaluate_contrastive_pair(runtime, tokenizer, &ops, &source, hidden, plan)?;
                     entries.push(MultiLogitDiffEntry {
                         position: pos,
                         pair_index,
@@ -295,172 +289,182 @@ impl super::V3ReadOnlyView<'_> {
 
         let start = std::time::Instant::now();
         with_sim_bf16_residual(self.sim_bf16, || {
-        let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
-        let (cand_ops, cand_overrides, cand_key) =
-            prepared_operands_for_session(runtime, overlay, prepared_cache)?;
-        let soft_prompt = prepared_cache.soft_prompt();
-        let candidate_has_weight_edits = cand_overrides.is_some();
-        let candidate_has_soft_prompt = soft_prompt.is_some();
+            let ref_state = resolve_diff_ref(runtime, prepared_cache)?;
+            let (cand_ops, cand_overrides, cand_key) =
+                prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+            let soft_prompt = prepared_cache.soft_prompt();
+            let candidate_has_weight_edits = cand_overrides.is_some();
+            let candidate_has_soft_prompt = soft_prompt.is_some();
 
-        let dirty_layer = (!candidate_has_soft_prompt)
-            .then(|| {
-                first_dirty_layer_between(
-                    runtime,
-                    &cand_ops,
-                    cand_overrides.as_ref(),
-                    cand_key.as_ref(),
-                    &ref_state,
-                )
-            })
-            .flatten();
-        let cand_dirty_layer = (!candidate_has_soft_prompt)
-            .then(|| {
-                best_cand_resume_dirty_layer(
-                    runtime,
-                    prepared_cache,
-                    &cand_ops,
-                    cand_overrides.as_ref(),
-                    cand_key.as_ref(),
-                    &ref_state,
-                )
-            })
-            .flatten();
+            let dirty_layer = (!candidate_has_soft_prompt)
+                .then(|| {
+                    first_dirty_layer_between(
+                        runtime,
+                        &cand_ops,
+                        cand_overrides.as_ref(),
+                        cand_key.as_ref(),
+                        &ref_state,
+                    )
+                })
+                .flatten();
+            let cand_dirty_layer = (!candidate_has_soft_prompt)
+                .then(|| {
+                    best_cand_resume_dirty_layer(
+                        runtime,
+                        prepared_cache,
+                        &cand_ops,
+                        cand_overrides.as_ref(),
+                        cand_key.as_ref(),
+                        &ref_state,
+                    )
+                })
+                .flatten();
 
-        let dirty_pfp = dirty_layer.and_then(|l| {
-            super::disk_cache::prefix_state_fingerprint(runtime.plan(), Some(&ref_state.key), None, l)
-        });
-        let (base_hiddens, base_cached) = forward_hiddens_at_positions(
-            runtime,
-            &ref_state.ops,
-            prepared_cache,
-            Some(&ref_state.key),
-            Some(ref_state.state_fp.as_str()),
-            None,
-            &prompt_ids,
-            &resolved_pos,
-            dirty_layer.zip(dirty_pfp.as_deref()),
-            None,
-        )?;
-
-        let mut resume_layer = None;
-        let cand_fp =
-            super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
-        let same_as_ref = cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
-        let (cand_hiddens, candidate_cached) = if same_as_ref {
-            (base_hiddens.clone(), base_cached)
-        } else {
-            let resume_ckpt = cand_dirty_layer.and_then(|max_l| {
-                prepared_cache.get_prefix_layer_at_most(
+            let dirty_pfp = dirty_layer.and_then(|l| {
+                super::disk_cache::prefix_state_fingerprint(
                     runtime.plan(),
-                    cand_key.as_ref(),
+                    Some(&ref_state.key),
                     None,
-                    &prompt_ids,
-                    max_l,
+                    l,
                 )
             });
-            let cand_cap_pfp = cand_dirty_layer.and_then(|l| {
-                super::disk_cache::prefix_state_fingerprint(runtime.plan(), cand_key.as_ref(), None, l)
-            });
-            let cand_cap = if resume_ckpt.is_none() {
-                cand_dirty_layer.zip(cand_cap_pfp.as_deref())
-            } else {
-                None
-            };
-            let res = forward_hiddens_at_positions(
+            let (base_hiddens, base_cached) = forward_hiddens_at_positions(
                 runtime,
-                &cand_ops,
+                &ref_state.ops,
                 prepared_cache,
-                cand_key.as_ref(),
-                cand_fp.as_deref(),
-                soft_prompt.as_deref(),
+                Some(&ref_state.key),
+                Some(ref_state.state_fp.as_str()),
+                None,
                 &prompt_ids,
                 &resolved_pos,
-                cand_cap,
-                resume_ckpt.as_ref().map(|(rl, c)| (*rl, c.rows.as_slice())),
+                dirty_layer.zip(dirty_pfp.as_deref()),
+                None,
             )?;
-            if !res.1 {
-                resume_layer = resume_ckpt.map(|(rl, _)| rl);
-            }
-            res
-        };
 
-        let ref_source_op = match &ref_state.overrides {
-            Some(ov) => OperandSource::overlaid(runtime.store(), ov),
-            None => runtime.operands(),
-        };
-        let cand_source = match &cand_overrides {
-            Some(ov) => OperandSource::overlaid(runtime.store(), ov),
-            None => runtime.operands(),
-        };
-        let mut entries = Vec::with_capacity(resolved_pos.len() * plans.len());
-        for (p_idx, &pos) in resolved_pos.iter().enumerate() {
-            let bh = &base_hiddens[p_idx];
-            let ch = &cand_hiddens[p_idx];
-            for (pair_index, plan) in plans.iter().enumerate() {
-                let base_ev = evaluate_contrastive_pair(
-                    runtime,
-                    tokenizer,
-                    &ref_state.ops,
-                    &ref_source_op,
-                    bh,
-                    plan,
-                )?;
-                let cand_ev = if same_as_ref {
-                    super::logit_diff::EvaluatedPair {
-                        id_a: base_ev.id_a,
-                        label_a: base_ev.label_a.clone(),
-                        logit_a: base_ev.logit_a,
-                        id_b: base_ev.id_b,
-                        label_b: base_ev.label_b.clone(),
-                        logit_b: base_ev.logit_b,
-                    }
+            let mut resume_layer = None;
+            let cand_fp =
+                super::disk_cache::state_fingerprint(cand_key.as_ref(), soft_prompt.as_deref());
+            let same_as_ref = cand_fp.as_deref() == Some(ref_state.state_fp.as_str());
+            let (cand_hiddens, candidate_cached) = if same_as_ref {
+                (base_hiddens.clone(), base_cached)
+            } else {
+                let resume_ckpt = cand_dirty_layer.and_then(|max_l| {
+                    prepared_cache.get_prefix_layer_at_most(
+                        runtime.plan(),
+                        cand_key.as_ref(),
+                        None,
+                        &prompt_ids,
+                        max_l,
+                    )
+                });
+                let cand_cap_pfp = cand_dirty_layer.and_then(|l| {
+                    super::disk_cache::prefix_state_fingerprint(
+                        runtime.plan(),
+                        cand_key.as_ref(),
+                        None,
+                        l,
+                    )
+                });
+                let cand_cap = if resume_ckpt.is_none() {
+                    cand_dirty_layer.zip(cand_cap_pfp.as_deref())
                 } else {
-                    evaluate_contrastive_pair(
+                    None
+                };
+                let res = forward_hiddens_at_positions(
+                    runtime,
+                    &cand_ops,
+                    prepared_cache,
+                    cand_key.as_ref(),
+                    cand_fp.as_deref(),
+                    soft_prompt.as_deref(),
+                    &prompt_ids,
+                    &resolved_pos,
+                    cand_cap,
+                    resume_ckpt.as_ref().map(|(rl, c)| (*rl, c.rows.as_slice())),
+                )?;
+                if !res.1 {
+                    resume_layer = resume_ckpt.map(|(rl, _)| rl);
+                }
+                res
+            };
+
+            let ref_source_op = match &ref_state.overrides {
+                Some(ov) => OperandSource::overlaid(runtime.store(), ov),
+                None => runtime.operands(),
+            };
+            let cand_source = match &cand_overrides {
+                Some(ov) => OperandSource::overlaid(runtime.store(), ov),
+                None => runtime.operands(),
+            };
+            let mut entries = Vec::with_capacity(resolved_pos.len() * plans.len());
+            for (p_idx, &pos) in resolved_pos.iter().enumerate() {
+                let bh = &base_hiddens[p_idx];
+                let ch = &cand_hiddens[p_idx];
+                for (pair_index, plan) in plans.iter().enumerate() {
+                    let base_ev = evaluate_contrastive_pair(
                         runtime,
                         tokenizer,
-                        &cand_ops,
-                        &cand_source,
-                        ch,
+                        &ref_state.ops,
+                        &ref_source_op,
+                        bh,
                         plan,
-                    )?
-                };
-                let b_ld = base_ev.logit_a - base_ev.logit_b;
-                let c_ld = cand_ev.logit_a - cand_ev.logit_b;
-                let show_base = plan.uses_max_other();
-                entries.push(MultiDiffLogitDiffEntry {
-                    position: pos,
-                    pair_index,
-                    target_a: cand_ev.label_a,
-                    token_id_a: cand_ev.id_a,
-                    target_b: cand_ev.label_b,
-                    token_id_b: cand_ev.id_b,
-                    base_target_a: show_base.then_some(base_ev.label_a),
-                    base_token_id_a: show_base.then_some(base_ev.id_a),
-                    base_target_b: show_base.then_some(base_ev.label_b),
-                    base_token_id_b: show_base.then_some(base_ev.id_b),
-                    base_logit_a: base_ev.logit_a,
-                    base_logit_b: base_ev.logit_b,
-                    base_logit_diff: b_ld,
-                    candidate_logit_a: cand_ev.logit_a,
-                    candidate_logit_b: cand_ev.logit_b,
-                    candidate_logit_diff: c_ld,
-                    delta_logit_diff: c_ld - b_ld,
-                });
+                    )?;
+                    let cand_ev = if same_as_ref {
+                        super::logit_diff::EvaluatedPair {
+                            id_a: base_ev.id_a,
+                            label_a: base_ev.label_a.clone(),
+                            logit_a: base_ev.logit_a,
+                            id_b: base_ev.id_b,
+                            label_b: base_ev.label_b.clone(),
+                            logit_b: base_ev.logit_b,
+                        }
+                    } else {
+                        evaluate_contrastive_pair(
+                            runtime,
+                            tokenizer,
+                            &cand_ops,
+                            &cand_source,
+                            ch,
+                            plan,
+                        )?
+                    };
+                    let b_ld = base_ev.logit_a - base_ev.logit_b;
+                    let c_ld = cand_ev.logit_a - cand_ev.logit_b;
+                    let show_base = plan.uses_max_other();
+                    entries.push(MultiDiffLogitDiffEntry {
+                        position: pos,
+                        pair_index,
+                        target_a: cand_ev.label_a,
+                        token_id_a: cand_ev.id_a,
+                        target_b: cand_ev.label_b,
+                        token_id_b: cand_ev.id_b,
+                        base_target_a: show_base.then_some(base_ev.label_a),
+                        base_token_id_a: show_base.then_some(base_ev.id_a),
+                        base_target_b: show_base.then_some(base_ev.label_b),
+                        base_token_id_b: show_base.then_some(base_ev.id_b),
+                        base_logit_a: base_ev.logit_a,
+                        base_logit_b: base_ev.logit_b,
+                        base_logit_diff: b_ld,
+                        candidate_logit_a: cand_ev.logit_a,
+                        candidate_logit_b: cand_ev.logit_b,
+                        candidate_logit_diff: c_ld,
+                        delta_logit_diff: c_ld - b_ld,
+                    });
+                }
             }
-        }
 
-        Ok(MultiDiffLogitDiffReport {
-            prompt_ids,
-            positions: resolved_pos,
-            entries,
-            candidate_has_weight_edits,
-            candidate_has_soft_prompt,
-            base_cached,
-            candidate_cached,
-            ref_source: ref_state.ref_source,
-            resume_layer,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        })
+            Ok(MultiDiffLogitDiffReport {
+                prompt_ids,
+                positions: resolved_pos,
+                entries,
+                candidate_has_weight_edits,
+                candidate_has_soft_prompt,
+                base_cached,
+                candidate_cached,
+                ref_source: ref_state.ref_source,
+                resume_layer,
+                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            })
         })
     }
 }

@@ -216,57 +216,58 @@ pub(super) fn diff_seq_kl_with_resolved(
         .and_then(|cd| {
             prepared_cache.get_prefix_layer_at_most(plan, cand_key, None, &prompt_ids, cd)
         });
-    let (ref_normed_opt, ref_cand_resume_buf) =
-        if ref_cached {
-            (
-                disk_ref_normed,
-                cached_ckpt.map(|(cl, ckpt)| (cl, ckpt.rows.clone())),
-            )
-        } else {
-            let ref_res = cached_ckpt
-                .as_ref()
-                .map(|(cl, ckpt)| (*cl, ckpt.rows.as_slice()));
-            let cap_target = dirty_layer.or_else(|| (last_layer > 0).then_some(last_layer));
-            let want_rl =
-                cap_target.filter(|&rl| cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < rl));
-            let want_fp = want_rl.and_then(|rl| {
-                super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, rl)
-            });
-            let warm = want_fp.as_deref().map(|fp| (prepared_cache, fp));
-            let ref_prefix = (use_prefix_cache && want_rl.is_none())
-                .then_some((prepared_cache, &ref_state.key, s_pos));
-            let (ref_rows, cap_rl, ref_offset) = forward_all_post_layer(
-                runtime,
-                &ref_state.ops,
-                &prompt_ids,
-                None,
-                ref_res,
-                want_rl,
-                warm,
-                ref_prefix,
-            )?;
-            let normed: Vec<Vec<f32>> = (s_pos..e_pos)
-                .into_par_iter()
-                .map(|p| {
-                    ref_state
-                        .ops
-                        .apply_final_norm(runtime.backend(), &ref_rows[p - ref_offset])
-                })
-                .collect();
-            prepared_cache.put_seq_kl_ref_normed(
-                &ref_state.state_fp,
-                &prompt_ids,
-                s_pos,
-                e_pos,
-                &normed,
-            );
-            let cand_res = match (dirty_layer, cap_rl, cached_ckpt) {
-                (Some(rl), Some(r), _) if want_rl == Some(rl) => Some((rl, r)),
-                (_, None, Some((cl, ckpt))) => Some((cl, ckpt.rows.clone())),
-                _ => None,
-            };
-            (Some(normed), cand_res)
+    let (ref_normed_opt, ref_cand_resume_buf) = if ref_cached {
+        (
+            disk_ref_normed,
+            cached_ckpt.map(|(cl, ckpt)| (cl, ckpt.rows.clone())),
+        )
+    } else {
+        let ref_res = cached_ckpt
+            .as_ref()
+            .map(|(cl, ckpt)| (*cl, ckpt.rows.as_slice()));
+        let cap_target = dirty_layer.or_else(|| (last_layer > 0).then_some(last_layer));
+        let want_rl = cap_target.filter(|&rl| cached_ckpt.as_ref().is_none_or(|(cl, _)| *cl < rl));
+        let want_fp = want_rl.and_then(|rl| {
+            super::disk_cache::prefix_state_fingerprint(plan, Some(&ref_state.key), None, rl)
+        });
+        let warm = want_fp.as_deref().map(|fp| (prepared_cache, fp));
+        let ref_prefix = (use_prefix_cache && want_rl.is_none()).then_some((
+            prepared_cache,
+            &ref_state.key,
+            s_pos,
+        ));
+        let (ref_rows, cap_rl, ref_offset) = forward_all_post_layer(
+            runtime,
+            &ref_state.ops,
+            &prompt_ids,
+            None,
+            ref_res,
+            want_rl,
+            warm,
+            ref_prefix,
+        )?;
+        let normed: Vec<Vec<f32>> = (s_pos..e_pos)
+            .into_par_iter()
+            .map(|p| {
+                ref_state
+                    .ops
+                    .apply_final_norm(runtime.backend(), &ref_rows[p - ref_offset])
+            })
+            .collect();
+        prepared_cache.put_seq_kl_ref_normed(
+            &ref_state.state_fp,
+            &prompt_ids,
+            s_pos,
+            e_pos,
+            &normed,
+        );
+        let cand_res = match (dirty_layer, cap_rl, cached_ckpt) {
+            (Some(rl), Some(r), _) if want_rl == Some(rl) => Some((rl, r)),
+            (_, None, Some((cl, ckpt))) => Some((cl, ckpt.rows.clone())),
+            _ => None,
         };
+        (Some(normed), cand_res)
+    };
 
     let cand_resume_buf = match (deeper_cand_ckpt, ref_cand_resume_buf) {
         (Some((dl, dckpt)), Some((rl, _))) if dl > rl => Some((dl, dckpt.rows.clone())),

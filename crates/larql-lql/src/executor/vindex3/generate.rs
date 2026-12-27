@@ -6,7 +6,9 @@ use std::path::Path;
 
 use larql_inference::layer_graph::generate::detok::Detokenizer;
 use larql_inference::layer_graph::generate::{resolve_stop_ids, StopIdsError};
-use larql_inference::vindex3::{continue_session, LogitsSession, SessionGeneration, Vindex3Session};
+use larql_inference::vindex3::{
+    continue_session, LogitsSession, SessionGeneration, Vindex3Session,
+};
 use larql_inference::{EosConfig, SamplingConfig};
 use larql_vindex::format::vindex3::knowledge::KnowledgeOverlay;
 use larql_vindex::format::vindex3::opplan::exec::kv::KvState;
@@ -110,7 +112,8 @@ pub(crate) fn greedy_generate(
     max_new: usize,
     eos: &EosConfig,
 ) -> Result<(SessionGeneration, String), LqlError> {
-    let (ops, overrides, cache_key) = prepared_operands_for_session(runtime, overlay, prepared_cache)?;
+    let (ops, overrides, cache_key) =
+        prepared_operands_for_session(runtime, overlay, prepared_cache)?;
     super::confirm_patched_weights_ran(overrides.as_ref())?;
     let soft_prompt = prepared_cache.soft_prompt();
     let (mut kv, prefill_logits): (Box<dyn KvState>, Vec<f32>) = if let Some(ref wkey) = cache_key
@@ -280,7 +283,10 @@ impl Session {
                 }
                 generated_ids.push(next_id);
                 text.push_str(&detok.push(next_id));
-                if let Some(pos) = stop_strings.iter().filter_map(|s| text.find(s.as_str())).min()
+                if let Some(pos) = stop_strings
+                    .iter()
+                    .filter_map(|s| text.find(s.as_str()))
+                    .min()
                 {
                     text.truncate(pos);
                     stopped_reason = "stop_string";

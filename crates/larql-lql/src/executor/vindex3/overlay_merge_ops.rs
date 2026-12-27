@@ -23,9 +23,11 @@ fn load_banked_overlay(
     raw_path: &str,
 ) -> Result<Arc<ExternalWeightOverlay>, LqlError> {
     if let Some(snap_name) = raw_path.strip_prefix("snapshot:") {
-        let snap = prepared_cache.get_overlay_snapshot(snap_name).ok_or_else(|| {
-            LqlError::Execution(format!("unknown in-RAM overlay snapshot `{snap_name}`"))
-        })?;
+        let snap = prepared_cache
+            .get_overlay_snapshot(snap_name)
+            .ok_or_else(|| {
+                LqlError::Execution(format!("unknown in-RAM overlay snapshot `{snap_name}`"))
+            })?;
         return snap.ok_or_else(|| {
             LqlError::Execution(format!(
                 "snapshot `{snap_name}` captured untouched Base (no overlay tensors)"

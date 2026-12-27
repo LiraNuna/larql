@@ -430,77 +430,77 @@ impl super::V3ReadOnlyView<'_> {
         // `sim_bf16_ref == self.sim_bf16`; otherwise run cache-isolated without polluting caches.
         let (base_report, base_cached) =
             with_sim_bf16_residual(sim_bf16_ref, || -> Result<_, LqlError> {
-            if ref_cache_ok {
-                if let Some(cached) =
-                    prepared_cache.get_state_dla(&ref_state.state_fp, &base_dla_key)
-                {
-                    return Ok((cached, true));
+                if ref_cache_ok {
+                    if let Some(cached) =
+                        prepared_cache.get_state_dla(&ref_state.state_fp, &base_dla_key)
+                    {
+                        return Ok((cached, true));
+                    }
                 }
-            }
-            let base_ckpt_opts = if ref_cache_ok {
-                let target_already_cached = target_resume.is_none_or(|tr| {
-                    prepared_cache
-                        .get_state_layer_exact(&resume_pfp, &prompt_ids_for_key, tr)
-                        .is_some()
-                });
-                let base_resume = target_already_cached
-                    .then(|| {
+                let base_ckpt_opts = if ref_cache_ok {
+                    let target_already_cached = target_resume.is_none_or(|tr| {
                         prepared_cache
-                            .get_prefix_layer_at_most(
-                                plan,
-                                Some(&ref_state.key),
-                                None,
-                                &prompt_ids_for_key,
-                                min_tap_layer,
-                            )
-                            .map(|(rl, c)| (rl, DlaResumeCheckpoint::Full(c)))
-                            .filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers))
-                    })
-                    .flatten();
-                DlaCheckpointOpts {
-                    capture_layer: if base_resume.is_some() {
-                        None
-                    } else {
-                        target_resume
-                    },
-                    capture_state_fp: resume_pfp.clone(),
-                    resume_from: base_resume,
+                            .get_state_layer_exact(&resume_pfp, &prompt_ids_for_key, tr)
+                            .is_some()
+                    });
+                    let base_resume = target_already_cached
+                        .then(|| {
+                            prepared_cache
+                                .get_prefix_layer_at_most(
+                                    plan,
+                                    Some(&ref_state.key),
+                                    None,
+                                    &prompt_ids_for_key,
+                                    min_tap_layer,
+                                )
+                                .map(|(rl, c)| (rl, DlaResumeCheckpoint::Full(c)))
+                                .filter(|(rl, ckpt)| ckpt.satisfies_dla_layers(*rl, &req_layers))
+                        })
+                        .flatten();
+                    DlaCheckpointOpts {
+                        capture_layer: if base_resume.is_some() {
+                            None
+                        } else {
+                            target_resume
+                        },
+                        capture_state_fp: resume_pfp.clone(),
+                        resume_from: base_resume,
+                    }
+                } else {
+                    DlaCheckpointOpts {
+                        capture_layer: None,
+                        capture_state_fp: String::new(),
+                        resume_from: None,
+                    }
+                };
+                let report = compute_dla_on_ids(
+                    runtime,
+                    tokenizer,
+                    prepared_cache,
+                    &ref_state.ops,
+                    ref_state.overrides.as_ref(),
+                    ref_cache_ok.then(|| ref_state.key.clone()),
+                    None,
+                    prompt_ids_for_key.clone(),
+                    &target_a,
+                    &target_b,
+                    layers,
+                    top_columns,
+                    top_heads,
+                    top_channels,
+                    false,
+                    &base_ckpt_opts,
+                    start,
+                )?;
+                if ref_cache_ok {
+                    prepared_cache.put_state_dla(
+                        &ref_state.state_fp,
+                        base_dla_key.clone(),
+                        report.clone(),
+                    );
                 }
-            } else {
-                DlaCheckpointOpts {
-                    capture_layer: None,
-                    capture_state_fp: String::new(),
-                    resume_from: None,
-                }
-            };
-            let report = compute_dla_on_ids(
-                runtime,
-                tokenizer,
-                prepared_cache,
-                &ref_state.ops,
-                ref_state.overrides.as_ref(),
-                ref_cache_ok.then(|| ref_state.key.clone()),
-                None,
-                prompt_ids_for_key.clone(),
-                &target_a,
-                &target_b,
-                layers,
-                top_columns,
-                top_heads,
-                top_channels,
-                false,
-                &base_ckpt_opts,
-                start,
-            )?;
-            if ref_cache_ok {
-                prepared_cache.put_state_dla(
-                    &ref_state.state_fp,
-                    base_dla_key.clone(),
-                    report.clone(),
-                );
-            }
-            Ok((report, false))
-        })?;
+                Ok((report, false))
+            })?;
 
         // 2. Run Candidate (active overlay/weight edits + active soft prompt), checking
         // overlay-keyed cache first when `sim_bf16_cand == self.sim_bf16`; otherwise run
@@ -589,177 +589,176 @@ impl super::V3ReadOnlyView<'_> {
 
         let _ = (base_cached, candidate_cached);
 
-            let layer_deltas: Vec<DlaLayerDelta> = base_report
-                .layers
-                .iter()
-                .zip(cand_report.layers.iter())
-                .map(|(b, c)| DlaLayerDelta {
-                    layer: b.layer,
-                    mixer: b.mixer,
-                    base_operator_dla: b.operator_dla,
-                    candidate_operator_dla: c.operator_dla,
-                    delta_operator_dla: c.operator_dla - b.operator_dla,
-                    base_ffn_dla: b.ffn_dla,
-                    candidate_ffn_dla: c.ffn_dla,
-                    delta_ffn_dla: c.ffn_dla - b.ffn_dla,
-                    base_layer_dla: b.layer_dla,
-                    candidate_layer_dla: c.layer_dla,
-                    delta_layer_dla: c.layer_dla - b.layer_dla,
-                })
-                .collect();
+        let layer_deltas: Vec<DlaLayerDelta> = base_report
+            .layers
+            .iter()
+            .zip(cand_report.layers.iter())
+            .map(|(b, c)| DlaLayerDelta {
+                layer: b.layer,
+                mixer: b.mixer,
+                base_operator_dla: b.operator_dla,
+                candidate_operator_dla: c.operator_dla,
+                delta_operator_dla: c.operator_dla - b.operator_dla,
+                base_ffn_dla: b.ffn_dla,
+                candidate_ffn_dla: c.ffn_dla,
+                delta_ffn_dla: c.ffn_dla - b.ffn_dla,
+                base_layer_dla: b.layer_dla,
+                candidate_layer_dla: c.layer_dla,
+                delta_layer_dla: c.layer_dla - b.layer_dla,
+            })
+            .collect();
 
-            let top_h = top_heads.unwrap_or(0) as usize;
-            let mut head_deltas = Vec::new();
-            if top_h > 0 {
-                let base_map: BTreeMap<(usize, usize), &super::DlaHeadRow> = base_report
-                    .top_heads
-                    .iter()
-                    .map(|r| ((r.layer, r.head), r))
-                    .collect();
-                for c in &cand_report.top_heads {
-                    let (b_val, weight_term, act_term) = match base_map.get(&(c.layer, c.head)) {
-                        Some(b) => {
-                            let cross = if !b.head_out.is_empty()
-                                && b.head_out.len() == c.head_proj.len()
-                            {
+        let top_h = top_heads.unwrap_or(0) as usize;
+        let mut head_deltas = Vec::new();
+        if top_h > 0 {
+            let base_map: BTreeMap<(usize, usize), &super::DlaHeadRow> = base_report
+                .top_heads
+                .iter()
+                .map(|r| ((r.layer, r.head), r))
+                .collect();
+            for c in &cand_report.top_heads {
+                let (b_val, weight_term, act_term) = match base_map.get(&(c.layer, c.head)) {
+                    Some(b) => {
+                        let cross =
+                            if !b.head_out.is_empty() && b.head_out.len() == c.head_proj.len() {
                                 dot_f64(&b.head_out, &c.head_proj)
                             } else {
                                 b.contribution as f64
                             };
-                            let wt = (cross - (b.contribution as f64)) as f32;
-                            let at = ((c.contribution as f64) - cross) as f32;
-                            (b.contribution, wt, at)
-                        }
-                        None => (0.0, 0.0, c.contribution),
-                    };
-                    head_deltas.push(DlaHeadDelta {
-                        layer: c.layer,
-                        head: c.head,
-                        base: b_val,
-                        candidate: c.contribution,
-                        delta: c.contribution - b_val,
-                        weight_term,
-                        act_term,
-                    });
-                }
-                head_deltas.sort_by(|a, b| {
-                    b.delta
-                        .abs()
-                        .total_cmp(&a.delta.abs())
-                        .then_with(|| a.layer.cmp(&b.layer))
-                        .then_with(|| a.head.cmp(&b.head))
+                        let wt = (cross - (b.contribution as f64)) as f32;
+                        let at = ((c.contribution as f64) - cross) as f32;
+                        (b.contribution, wt, at)
+                    }
+                    None => (0.0, 0.0, c.contribution),
+                };
+                head_deltas.push(DlaHeadDelta {
+                    layer: c.layer,
+                    head: c.head,
+                    base: b_val,
+                    candidate: c.contribution,
+                    delta: c.contribution - b_val,
+                    weight_term,
+                    act_term,
                 });
-                head_deltas.truncate(top_h);
             }
+            head_deltas.sort_by(|a, b| {
+                b.delta
+                    .abs()
+                    .total_cmp(&a.delta.abs())
+                    .then_with(|| a.layer.cmp(&b.layer))
+                    .then_with(|| a.head.cmp(&b.head))
+            });
+            head_deltas.truncate(top_h);
+        }
 
-            let top_k = top_columns.unwrap_or(0) as usize;
-            let mut column_deltas = Vec::new();
-            if top_k > 0 {
-                let base_map: BTreeMap<(usize, usize), (f32, f32, f32)> = base_report
-                    .top_columns
-                    .iter()
-                    .map(|r| {
-                        (
-                            (r.layer, r.column),
-                            (r.contribution, r.activation, r.projection),
-                        )
-                    })
-                    .collect();
-                for c in &cand_report.top_columns {
-                    let (b_val, b_act, b_proj) = base_map
-                        .get(&(c.layer, c.column))
-                        .copied()
-                        .unwrap_or((0.0, 0.0, 0.0));
-                    let weight_term =
-                        ((b_act as f64) * ((c.projection as f64) - (b_proj as f64))) as f32;
-                    let act_term =
-                        (((c.activation as f64) - (b_act as f64)) * (c.projection as f64)) as f32;
-                    column_deltas.push(DlaColumnDelta {
-                        layer: c.layer,
-                        column: c.column,
-                        base: b_val,
-                        candidate: c.contribution,
-                        delta: c.contribution - b_val,
-                        weight_term,
-                        act_term,
-                    });
-                }
-                column_deltas.sort_by(|a, b| {
-                    b.delta
-                        .abs()
-                        .total_cmp(&a.delta.abs())
-                        .then_with(|| a.layer.cmp(&b.layer))
-                        .then_with(|| a.column.cmp(&b.column))
+        let top_k = top_columns.unwrap_or(0) as usize;
+        let mut column_deltas = Vec::new();
+        if top_k > 0 {
+            let base_map: BTreeMap<(usize, usize), (f32, f32, f32)> = base_report
+                .top_columns
+                .iter()
+                .map(|r| {
+                    (
+                        (r.layer, r.column),
+                        (r.contribution, r.activation, r.projection),
+                    )
+                })
+                .collect();
+            for c in &cand_report.top_columns {
+                let (b_val, b_act, b_proj) = base_map
+                    .get(&(c.layer, c.column))
+                    .copied()
+                    .unwrap_or((0.0, 0.0, 0.0));
+                let weight_term =
+                    ((b_act as f64) * ((c.projection as f64) - (b_proj as f64))) as f32;
+                let act_term =
+                    (((c.activation as f64) - (b_act as f64)) * (c.projection as f64)) as f32;
+                column_deltas.push(DlaColumnDelta {
+                    layer: c.layer,
+                    column: c.column,
+                    base: b_val,
+                    candidate: c.contribution,
+                    delta: c.contribution - b_val,
+                    weight_term,
+                    act_term,
                 });
-                column_deltas.truncate(top_k);
             }
+            column_deltas.sort_by(|a, b| {
+                b.delta
+                    .abs()
+                    .total_cmp(&a.delta.abs())
+                    .then_with(|| a.layer.cmp(&b.layer))
+                    .then_with(|| a.column.cmp(&b.column))
+            });
+            column_deltas.truncate(top_k);
+        }
 
-            let top_c = top_channels.unwrap_or(0) as usize;
-            let mut channel_deltas = Vec::new();
-            if top_c > 0 {
-                let base_map: BTreeMap<(usize, usize), (f32, f32, f32)> = base_report
-                    .top_channels
-                    .iter()
-                    .map(|r| {
-                        (
-                            (r.layer, r.channel),
-                            (r.contribution, r.activation, r.projection),
-                        )
-                    })
-                    .collect();
-                for c in &cand_report.top_channels {
-                    let (b_val, b_act, b_proj) = base_map
-                        .get(&(c.layer, c.channel))
-                        .copied()
-                        .unwrap_or((0.0, 0.0, 0.0));
-                    let weight_term =
-                        ((b_act as f64) * ((c.projection as f64) - (b_proj as f64))) as f32;
-                    let act_term =
-                        (((c.activation as f64) - (b_act as f64)) * (c.projection as f64)) as f32;
-                    channel_deltas.push(DlaChannelDelta {
-                        layer: c.layer,
-                        channel: c.channel,
-                        base: b_val,
-                        candidate: c.contribution,
-                        delta: c.contribution - b_val,
-                        weight_term,
-                        act_term,
-                    });
-                }
-                channel_deltas.sort_by(|a, b| {
-                    b.delta
-                        .abs()
-                        .total_cmp(&a.delta.abs())
-                        .then_with(|| a.layer.cmp(&b.layer))
-                        .then_with(|| a.channel.cmp(&b.channel))
+        let top_c = top_channels.unwrap_or(0) as usize;
+        let mut channel_deltas = Vec::new();
+        if top_c > 0 {
+            let base_map: BTreeMap<(usize, usize), (f32, f32, f32)> = base_report
+                .top_channels
+                .iter()
+                .map(|r| {
+                    (
+                        (r.layer, r.channel),
+                        (r.contribution, r.activation, r.projection),
+                    )
+                })
+                .collect();
+            for c in &cand_report.top_channels {
+                let (b_val, b_act, b_proj) = base_map
+                    .get(&(c.layer, c.channel))
+                    .copied()
+                    .unwrap_or((0.0, 0.0, 0.0));
+                let weight_term =
+                    ((b_act as f64) * ((c.projection as f64) - (b_proj as f64))) as f32;
+                let act_term =
+                    (((c.activation as f64) - (b_act as f64)) * (c.projection as f64)) as f32;
+                channel_deltas.push(DlaChannelDelta {
+                    layer: c.layer,
+                    channel: c.channel,
+                    base: b_val,
+                    candidate: c.contribution,
+                    delta: c.contribution - b_val,
+                    weight_term,
+                    act_term,
                 });
-                channel_deltas.truncate(top_c);
             }
+            channel_deltas.sort_by(|a, b| {
+                b.delta
+                    .abs()
+                    .total_cmp(&a.delta.abs())
+                    .then_with(|| a.layer.cmp(&b.layer))
+                    .then_with(|| a.channel.cmp(&b.channel))
+            });
+            channel_deltas.truncate(top_c);
+        }
 
-            Ok(DlaDiffReport {
-                prompt_ids: cand_report.prompt_ids,
-                target_a: cand_report.target_a,
-                token_id_a: cand_report.token_id_a,
-                target_b: cand_report.target_b,
-                token_id_b: cand_report.token_id_b,
-                base_logit_diff: base_report.exact_logit_diff,
-                candidate_logit_diff: cand_report.exact_logit_diff,
-                delta_logit_diff: cand_report.exact_logit_diff - base_report.exact_logit_diff,
-                base_embedding_dla: base_report.embedding_dla,
-                candidate_embedding_dla: cand_report.embedding_dla,
-                delta_embedding_dla: cand_report.embedding_dla - base_report.embedding_dla,
-                candidate_has_weight_edits,
-                candidate_has_soft_prompt,
-                base_cached,
-                candidate_cached,
-                ref_source: ref_state.ref_source.clone(),
-                resume_layer,
-                layer_deltas,
-                head_deltas,
-                column_deltas,
-                channel_deltas,
-                elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            })
+        Ok(DlaDiffReport {
+            prompt_ids: cand_report.prompt_ids,
+            target_a: cand_report.target_a,
+            token_id_a: cand_report.token_id_a,
+            target_b: cand_report.target_b,
+            token_id_b: cand_report.token_id_b,
+            base_logit_diff: base_report.exact_logit_diff,
+            candidate_logit_diff: cand_report.exact_logit_diff,
+            delta_logit_diff: cand_report.exact_logit_diff - base_report.exact_logit_diff,
+            base_embedding_dla: base_report.embedding_dla,
+            candidate_embedding_dla: cand_report.embedding_dla,
+            delta_embedding_dla: cand_report.embedding_dla - base_report.embedding_dla,
+            candidate_has_weight_edits,
+            candidate_has_soft_prompt,
+            base_cached,
+            candidate_cached,
+            ref_source: ref_state.ref_source.clone(),
+            resume_layer,
+            layer_deltas,
+            head_deltas,
+            column_deltas,
+            channel_deltas,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 }
 

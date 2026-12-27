@@ -108,9 +108,24 @@ fn build_fixture() -> Wave4Fixture {
         }
         let ffn_norm = norm_values(HIDDEN, seed + 3);
         for sh in [&mut base_sh, &mut ref_sh, &mut ca_sh, &mut cb_sh] {
-            push_bf16(sh, &format!("{p}.operator_norm.weight"), &[HIDDEN], &op_norm);
-            push_bf16(sh, &format!("{p}.post_operator_norm.weight"), &[HIDDEN], &post_op_norm);
-            push_bf16(sh, &format!("{p}.post_ffn_norm.weight"), &[HIDDEN], &post_ffn_norm);
+            push_bf16(
+                sh,
+                &format!("{p}.operator_norm.weight"),
+                &[HIDDEN],
+                &op_norm,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.post_operator_norm.weight"),
+                &[HIDDEN],
+                &post_op_norm,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.post_ffn_norm.weight"),
+                &[HIDDEN],
+                &post_ffn_norm,
+            );
             push_bf16(sh, &format!("{p}.ffn_norm.weight"), &[HIDDEN], &ffn_norm);
         }
 
@@ -119,9 +134,24 @@ fn build_fixture() -> Wave4Fixture {
             let conv_w = lcg_values(HIDDEN * CONV_L_CACHE, seed + 5);
             let out_p = lcg_values(HIDDEN * HIDDEN, seed + 6);
             for sh in [&mut base_sh, &mut ref_sh, &mut ca_sh, &mut cb_sh] {
-                push_bf16(sh, &format!("{p}.conv.in_proj.weight"), &[3 * HIDDEN, HIDDEN], &in_p);
-                push_bf16(sh, &format!("{p}.conv.conv.weight"), &[HIDDEN, 1, CONV_L_CACHE], &conv_w);
-                push_bf16(sh, &format!("{p}.conv.out_proj.weight"), &[HIDDEN, HIDDEN], &out_p);
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.in_proj.weight"),
+                    &[3 * HIDDEN, HIDDEN],
+                    &in_p,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.conv.weight"),
+                    &[HIDDEN, 1, CONV_L_CACHE],
+                    &conv_w,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.out_proj.weight"),
+                    &[HIDDEN, HIDDEN],
+                    &out_p,
+                );
             }
         } else {
             let qp = lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, seed + 4);
@@ -144,13 +174,48 @@ fn build_fixture() -> Wave4Fixture {
                 (&mut ca_sh, &op_ref),
                 (&mut cb_sh, &op_ref),
             ] {
-                push_bf16(sh, &format!("{p}.self_attn.q_proj.weight"), &[Q_HEADS * HEAD_DIM, HIDDEN], &qp);
-                push_bf16(sh, &format!("{p}.self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &kp);
-                push_bf16(sh, &format!("{p}.self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &vp);
-                push_bf16(sh, &format!("{p}.self_attn.o_proj.weight"), &[HIDDEN, Q_HEADS * HEAD_DIM], o_mat);
-                push_bf16(sh, &format!("{p}.self_attn.q_norm.weight"), &[HEAD_DIM], &qn);
-                push_bf16(sh, &format!("{p}.self_attn.k_norm.weight"), &[HEAD_DIM], &kn);
-                push_bf16(sh, &format!("{p}.self_attn.gate_proj.weight"), &[Q_HEADS, HIDDEN], &gp);
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    &[Q_HEADS * HEAD_DIM, HIDDEN],
+                    &qp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    &[KV_HEADS * HEAD_DIM, HIDDEN],
+                    &kp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.v_proj.weight"),
+                    &[KV_HEADS * HEAD_DIM, HIDDEN],
+                    &vp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    &[HIDDEN, Q_HEADS * HEAD_DIM],
+                    o_mat,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.q_norm.weight"),
+                    &[HEAD_DIM],
+                    &qn,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.k_norm.weight"),
+                    &[HEAD_DIM],
+                    &kn,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.gate_proj.weight"),
+                    &[Q_HEADS, HIDDEN],
+                    &gp,
+                );
             }
         }
 
@@ -180,9 +245,24 @@ fn build_fixture() -> Wave4Fixture {
             (&mut ca_sh, &w2_a),
             (&mut cb_sh, &w2_b),
         ] {
-            push_bf16(sh, &format!("{p}.feed_forward.w1.weight"), &[INTERMEDIATE, HIDDEN], &w1);
-            push_bf16(sh, &format!("{p}.feed_forward.w2.weight"), &[HIDDEN, INTERMEDIATE], w2_cur);
-            push_bf16(sh, &format!("{p}.feed_forward.w3.weight"), &[INTERMEDIATE, HIDDEN], &w3);
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w1.weight"),
+                &[INTERMEDIATE, HIDDEN],
+                &w1,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w2.weight"),
+                &[HIDDEN, INTERMEDIATE],
+                w2_cur,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w3.weight"),
+                &[INTERMEDIATE, HIDDEN],
+                &w3,
+            );
         }
     }
     base_sh.write(&base_ckpt);
@@ -298,7 +378,10 @@ fn fit_swiglu_neurons_wave4_protect_cv_ridge_tags_quant_and_prefix_branching() {
     assert_eq!(cv.folds, 2);
     assert_eq!(cv.grid_results.len(), 2);
     assert!(cv.selected_l2 == 0.005 || cv.selected_l2 == 0.02);
-    let qs = n.quant_safety.as_ref().expect("quant_safety report present");
+    let qs = n
+        .quant_safety
+        .as_ref()
+        .expect("quant_safety report present");
     assert!(qs.q8_snr.is_finite() && qs.q4_snr.is_finite());
     assert!(qs.u_max_ratio_vs_tensor.is_finite());
 
@@ -311,7 +394,11 @@ fn fit_swiglu_neurons_wave4_protect_cv_ridge_tags_quant_and_prefix_branching() {
     .unwrap();
     let rep2 = s2.fit_swiglu_neurons(&fit_opts).unwrap();
     assert_eq!(rep2.prefix_branched_prompts, 0);
-    assert!(rep2.resumed_passes >= 7, "expected all branched pos + neg prompts/traces to resume from disk L3, got {}", rep2.resumed_passes);
+    assert!(
+        rep2.resumed_passes >= 7,
+        "expected all branched pos + neg prompts/traces to resume from disk L3, got {}",
+        rep2.resumed_passes
+    );
 }
 
 #[test]

@@ -564,10 +564,9 @@ impl PreparedOperands {
                     .position
                     .as_ref()
                     .is_some_and(|p| !op_untouched(&p.table, store))
-                || embedding
-                    .norm_operands
-                    .as_ref()
-                    .is_some_and(|n| !op_untouched(&n.weight, store) || !op_untouched(&n.bias, store))
+                || embedding.norm_operands.as_ref().is_some_and(|n| {
+                    !op_untouched(&n.weight, store) || !op_untouched(&n.bias, store)
+                })
                 || embedding
                     .projection
                     .as_ref()
@@ -590,7 +589,10 @@ impl PreparedOperands {
         }
         if let Some(output) = &plan.output {
             if !op_untouched(&output.projection, store)
-                || output.bias.as_ref().is_some_and(|b| !op_untouched(b, store))
+                || output
+                    .bias
+                    .as_ref()
+                    .is_some_and(|b| !op_untouched(b, store))
                 || output
                     .input_projection
                     .as_ref()

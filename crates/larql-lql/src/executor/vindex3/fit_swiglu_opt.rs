@@ -490,7 +490,10 @@ pub(super) fn collect_top_neg_leaks(
 }
 
 /// Solve small dense linear system `A x = b` (`k x k`) via Gaussian elimination with partial pivoting.
-pub(super) fn solve_small_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>, String> {
+pub(super) fn solve_small_linear(
+    mut a: Vec<Vec<f64>>,
+    mut b: Vec<f64>,
+) -> Result<Vec<f64>, String> {
     let n = b.len();
     for i in 0..n {
         let mut piv = i;

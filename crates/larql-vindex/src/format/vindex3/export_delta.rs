@@ -74,8 +74,10 @@ pub fn export_overlay_delta(
         serde_json::from_str(&std::fs::read_to_string(container.join(graph_name))?)
             .map_err(|e| VindexError::Parse(format!("parse {graph_name}: {e}")))?;
 
-    let mut canonical_by_object: BTreeMap<&str, &crate::format::vindex3::index::RepresentationEntry> =
-        BTreeMap::new();
+    let mut canonical_by_object: BTreeMap<
+        &str,
+        &crate::format::vindex3::index::RepresentationEntry,
+    > = BTreeMap::new();
     for entry in index
         .representations
         .values()
@@ -121,7 +123,12 @@ pub fn export_overlay_delta(
                 )));
             }
             let hf_name = reconstruct_hf_name(&strip, &t.name);
-            selected.push((hf_name, t.dtype.clone(), t.shape.clone(), live_bytes.as_ref()));
+            selected.push((
+                hf_name,
+                t.dtype.clone(),
+                t.shape.clone(),
+                live_bytes.as_ref(),
+            ));
         }
     }
     selected.sort_by(|a, b| a.0.cmp(&b.0));
@@ -397,10 +404,14 @@ fn read_safetensors_index(
     let hdr_len = u64::from_le_bytes(len_buf);
     let mut hdr_bytes = vec![0u8; hdr_len as usize];
     f.read_exact(&mut hdr_bytes)?;
-    let hdr: serde_json::Value = serde_json::from_slice(&hdr_bytes)
-        .map_err(|e| VindexError::Parse(format!("parse safetensors header {}: {e}", path.display())))?;
+    let hdr: serde_json::Value = serde_json::from_slice(&hdr_bytes).map_err(|e| {
+        VindexError::Parse(format!("parse safetensors header {}: {e}", path.display()))
+    })?;
     let obj = hdr.as_object().ok_or_else(|| {
-        VindexError::Parse(format!("safetensors header {} must be JSON object", path.display()))
+        VindexError::Parse(format!(
+            "safetensors header {} must be JSON object",
+            path.display()
+        ))
     })?;
     let mut meta_out = None;
     let mut entries = Vec::new();
@@ -419,7 +430,10 @@ fn read_safetensors_index(
             .and_then(|v| v.as_array())
             .ok_or_else(|| VindexError::Parse(format!("tensor `{name}` missing shape")))?
             .iter()
-            .map(|v| v.as_u64().ok_or_else(|| VindexError::Parse(format!("bad shape on `{name}`"))))
+            .map(|v| {
+                v.as_u64()
+                    .ok_or_else(|| VindexError::Parse(format!("bad shape on `{name}`")))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let offs = val
             .get("data_offsets")

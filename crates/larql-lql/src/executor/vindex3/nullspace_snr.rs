@@ -13,9 +13,7 @@ use larql_vindex::format::vindex3::opplan::LayerFfn;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use super::nullspace_math::{
-    NullspaceProjector, NullspaceTokenWeightRule, NullspaceTraceSpec,
-};
+use super::nullspace_math::{NullspaceProjector, NullspaceTokenWeightRule, NullspaceTraceSpec};
 use super::nullspace_snr_io::{
     collect_protected_stats, load_protected_stats_file, save_protected_stats_file,
     FfnProtectedStats,
@@ -460,16 +458,7 @@ impl Session {
                 let c_vec = contrast_ffn_abs.get(&l);
                 let layer_cols: Vec<FfnColumnSnrEntry> = (0..width)
                     .into_par_iter()
-                    .map(|c| {
-                        score_ffn_column(
-                            l,
-                            c,
-                            &captured,
-                            &g_idxs,
-                            st,
-                            c_vec.map(|v| v[c]),
-                        )
-                    })
+                    .map(|c| score_ffn_column(l, c, &captured, &g_idxs, st, c_vec.map(|v| v[c])))
                     .collect();
                 all_ffn.extend(layer_cols);
             }
@@ -629,7 +618,8 @@ fn score_ffn_column(
         (target_act_abs_mean * target_act_abs_mean) / (protected_rms * protected_rms + 1e-4);
     let contrast_ratio = contrast_act_abs_mean.map(|ca| target_act_abs_mean / (ca + 1e-3));
     let contrast_sniper_snr = contrast_act_abs_mean.map(|ca| {
-        (target_act_abs_mean * target_act_abs_mean) / (protected_rms * protected_rms + ca * ca + 1e-4)
+        (target_act_abs_mean * target_act_abs_mean)
+            / (protected_rms * protected_rms + ca * ca + 1e-4)
     });
     let classification = if protected_rms >= 2.0 || protected_max >= 10.0 {
         "global_trap"

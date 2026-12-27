@@ -750,12 +750,9 @@ pub(super) fn exec_probe(
             serde_json::to_value(&gen).map_err(|e| e.to_string())
         }
         other => {
-            if let Some(res) = super::lql_batch_advanced::exec_advanced_probe(
-                session,
-                other,
-                rec,
-                default_workers,
-            ) {
+            if let Some(res) =
+                super::lql_batch_advanced::exec_advanced_probe(session, other, rec, default_workers)
+            {
                 return res;
             }
             Err(format!(

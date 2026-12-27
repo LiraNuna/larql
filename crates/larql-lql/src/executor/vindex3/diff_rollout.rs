@@ -326,7 +326,10 @@ impl Session {
                 dirty_ctx.as_ref().map(|(fp, l)| (fp.as_str(), *l)),
                 bos_token,
                 &opts.prompts[pi],
-                opts.prompt_starts.get(pi).and_then(Option::as_ref).or(opts.default_start.as_ref()),
+                opts.prompt_starts
+                    .get(pi)
+                    .and_then(Option::as_ref)
+                    .or(opts.default_start.as_ref()),
                 &opts.anchors,
                 max_new,
                 &stop_ids,
@@ -484,8 +487,7 @@ impl Session {
                 .iter()
                 .filter_map(|it| it.first_flip_dla.as_ref())
                 .collect();
-            (!dlas.is_empty())
-                .then(|| aggregate_divergence_culprits(&dlas, opts.dla_top_culprits))
+            (!dlas.is_empty()).then(|| aggregate_divergence_culprits(&dlas, opts.dla_top_culprits))
         } else {
             None
         };

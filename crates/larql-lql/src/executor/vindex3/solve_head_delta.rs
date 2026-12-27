@@ -23,6 +23,7 @@ use larql_vindex::format::vindex3::opplan::exec::prepared::{ExecutionSlice, Prep
 use serde::Serialize;
 
 use super::nullspace_math::{NullspaceTokenWeightRule, NullspaceTraceSpec};
+use super::prepared_operands_for_session;
 use super::solve_head_math::{
     assemble_solver_tensor_deltas, build_ballast_masks, compile_solver_probes, dot_slice_f64,
     group_unique_prompts, observe_probes_dedup, validate_solver_targets,
@@ -31,7 +32,6 @@ use super::solve_head_nullspace::build_solver_nullspace_projectors;
 use super::solve_head_qp::{
     apply_group_norm_caps, compute_group_norms, constraint_violation, solve_dual_qp, ConstraintKind,
 };
-use super::prepared_operands_for_session;
 use crate::ast::DlaTarget;
 use crate::error::LqlError;
 use crate::executor::{Backend, Session};
@@ -423,9 +423,7 @@ impl Session {
                             }
                             (Some(lo), None) => ConstraintKind::LowerBound(lo as f64 - cur),
                             (None, Some(hi)) => ConstraintKind::UpperBound(hi as f64 - cur),
-                            (None, None) => {
-                                ConstraintKind::Equality(desired_lds[k] as f64 - cur)
-                            }
+                            (None, None) => ConstraintKind::Equality(desired_lds[k] as f64 - cur),
                         }
                     }
                 })
@@ -472,8 +470,9 @@ impl Session {
                 let mut tr_ffn = 0.0f64;
                 for k in 0..m {
                     for &l in heads_by_layer.keys() {
-                        tr_attn += dot_slice_f64(&states[k].u_by_layer[&l], &states[k].u_by_layer[&l])
-                            * dot_slice_f64(&a_hat[&l][k], &a_hat[&l][k]);
+                        tr_attn +=
+                            dot_slice_f64(&states[k].u_by_layer[&l], &states[k].u_by_layer[&l])
+                                * dot_slice_f64(&a_hat[&l][k], &a_hat[&l][k]);
                     }
                     for &l in ffn_cols_by_layer.keys() {
                         tr_ffn += dot_slice_f64(
@@ -623,7 +622,8 @@ impl Session {
             .map_err(|e| LqlError::exec("solve_head_delta prepare operands failed", e))?;
             let cand_src2 = OperandSource::overlaid(runtime.store(), &cand_overrides);
 
-            let resume_arg = (min_edit_layer > 0).then_some((min_edit_layer, resume_cache.as_slice()));
+            let resume_arg =
+                (min_edit_layer > 0).then_some((min_edit_layer, resume_cache.as_slice()));
             let (next_states, _) = observe_probes_dedup(
                 runtime,
                 &cand_ops,

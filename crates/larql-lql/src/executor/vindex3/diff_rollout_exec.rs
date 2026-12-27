@@ -10,8 +10,8 @@ use larql_vindex::format::vindex3::opplan::exec::controls::with_sim_bf16_residua
 use larql_vindex::format::vindex3::opplan::exec::kv::KvState;
 use larql_vindex::format::vindex3::opplan::exec::prepared::PreparedOperands;
 use larql_vindex::format::vindex3::opplan::exec::{
-    prefill_prepared, prefill_prepared_embeds, prefill_prepared_observed_with_taps,
-    BatchTapOutput, BatchTapRequest,
+    prefill_prepared, prefill_prepared_embeds, prefill_prepared_observed_with_taps, BatchTapOutput,
+    BatchTapRequest,
 };
 use larql_vindex::tokenizers::Tokenizer;
 use sha2::{Digest, Sha256};
@@ -245,8 +245,14 @@ pub(super) fn run_shared_multi_anchor_rollouts(
 
         let mut shared_kv = PrefixContinuation::new();
         if let Some(sp) = soft_prompt {
-            prefill_prepared_embeds(runtime.plan(), ops, &sp.embeds, runtime.backend(), &mut shared_kv)
-                .map_err(|e| LqlError::exec("diff_rollout soft-prompt prefill failed", e))?;
+            prefill_prepared_embeds(
+                runtime.plan(),
+                ops,
+                &sp.embeds,
+                runtime.backend(),
+                &mut shared_kv,
+            )
+            .map_err(|e| LqlError::exec("diff_rollout soft-prompt prefill failed", e))?;
         }
         let mut results: Vec<Option<(CachedRefRollout, bool)>> = vec![None; cuts_in_order.len()];
         let mut prev_cut = 0usize;
@@ -272,7 +278,9 @@ pub(super) fn run_shared_multi_anchor_rollouts(
                         &mut |_| Ok(()),
                         Some((&req, &mut taps)),
                     )
-                    .map_err(|e| LqlError::exec("diff_rollout shared dirty-tap prefill failed", e))?;
+                    .map_err(|e| {
+                        LqlError::exec("diff_rollout shared dirty-tap prefill failed", e)
+                    })?;
                     if let Some(rows) = taps.layer_inputs.remove(&dl) {
                         accum_layer_rows.extend(rows);
                         if accum_layer_rows.len() == cut {
@@ -290,21 +298,25 @@ pub(super) fn run_shared_multi_anchor_rollouts(
                         LqlError::Execution("component carries no output head".into())
                     })?
                 } else {
-                    prefill_prepared(runtime.plan(), ops, delta, runtime.backend(), &mut shared_kv)
-                        .map_err(|e| {
-                            LqlError::exec("diff_rollout shared incremental prefill failed", e)
-                        })?
-                        .logits
-                        .ok_or_else(|| {
-                            LqlError::Execution("component carries no output head".into())
-                        })?
+                    prefill_prepared(
+                        runtime.plan(),
+                        ops,
+                        delta,
+                        runtime.backend(),
+                        &mut shared_kv,
+                    )
+                    .map_err(|e| {
+                        LqlError::exec("diff_rollout shared incremental prefill failed", e)
+                    })?
+                    .logits
+                    .ok_or_else(|| LqlError::Execution("component carries no output head".into()))?
                 };
                 prev_cut = cut;
                 prev_logits = Some(l);
             }
-            let first_logits = prev_logits
-                .clone()
-                .ok_or_else(|| LqlError::Execution("diff_rollout: missing prefill logits".into()))?;
+            let first_logits = prev_logits.clone().ok_or_else(|| {
+                LqlError::Execution("diff_rollout: missing prefill logits".into())
+            })?;
             let mut branch_kv = shared_kv.clone();
             let trace = decode_from_kv(
                 runtime,
@@ -320,7 +332,10 @@ pub(super) fn run_shared_multi_anchor_rollouts(
             )?;
             results[idx] = Some((trace, false));
         }
-        Ok(results.into_iter().map(|r| r.expect("populated anchor")).collect())
+        Ok(results
+            .into_iter()
+            .map(|r| r.expect("populated anchor"))
+            .collect())
     })
 }
 
@@ -356,7 +371,8 @@ pub(super) fn run_tracked_greedy(
             )?;
             (Box::new(state), l, res)
         } else if !sim_bf16 {
-            if let Some(wkey) = cache_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime))
+            if let Some(wkey) =
+                cache_key.filter(|_| prefix_cache::plan_supports_prefix_cache(runtime))
             {
                 let pkey = prepared_cache.prefix_key(wkey.clone());
                 let (state, l) = prefix_cache::prefill_for_generate_cached(
@@ -437,7 +453,11 @@ fn decode_from_kv(
         }
         generated_ids.push(next_id);
         text.push_str(&detok.push(next_id));
-        if let Some(pos) = stop_strings.iter().filter_map(|s| text.find(s.as_str())).min() {
+        if let Some(pos) = stop_strings
+            .iter()
+            .filter_map(|s| text.find(s.as_str()))
+            .min()
+        {
             text.truncate(pos);
             stopped_reason = "stop_string".to_string();
             break;

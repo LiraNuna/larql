@@ -544,9 +544,8 @@ fn load_projectors_from_file(
 }
 
 fn parse_csv_usize(val: Option<&String>) -> Result<Vec<usize>, LqlError> {
-    let s = val.ok_or_else(|| {
-        LqlError::Execution("saved projector missing index metadata".into())
-    })?;
+    let s =
+        val.ok_or_else(|| LqlError::Execution("saved projector missing index metadata".into()))?;
     if s.trim().is_empty() {
         return Ok(Vec::new());
     }

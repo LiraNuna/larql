@@ -198,7 +198,8 @@ impl Session {
         let (ops, overrides, cache_key) =
             prepared_operands_for_session(runtime, overlay, prepared_cache)?;
         let soft_prompt = prepared_cache.soft_prompt();
-        let state_fp = prefix_state_fingerprint(plan, cache_key.as_ref(), soft_prompt.as_deref(), layer);
+        let state_fp =
+            prefix_state_fingerprint(plan, cache_key.as_ref(), soft_prompt.as_deref(), layer);
         let source = match &overrides {
             Some(ov) => OperandSource::overlaid(runtime.store(), ov),
             None => runtime.operands(),
@@ -212,33 +213,33 @@ impl Session {
         // Auto-detect sparsely modified FFN slots vs active Ref overlay (when mounted) or untouched
         // Base so `slot: "auto"` never overwrites previously installed surgical neurons (e.g. Wart-1 /
         // Wart-3 on a stacked Tier-2 anchor whose dense `w2` LoRA diff touches all `d_ff` columns).
-        let protected_modified_slots: Vec<usize> = if opts.protect_modified_slots && overrides.is_some()
-        {
-            let ref_ov_overrides = prepared_cache
-                .ref_overlay()
-                .map(|slot| {
-                    slot.overlay
-                        .clone_overrides()
-                        .map_err(|e| LqlError::exec("scan_ffn_slots clone ref overrides failed", e))
-                })
-                .transpose()?;
-            let baseline_source = match &ref_ov_overrides {
-                Some(rov) => OperandSource::overlaid(runtime.store(), rov),
-                None => runtime.operands(),
+        let protected_modified_slots: Vec<usize> =
+            if opts.protect_modified_slots && overrides.is_some() {
+                let ref_ov_overrides = prepared_cache
+                    .ref_overlay()
+                    .map(|slot| {
+                        slot.overlay.clone_overrides().map_err(|e| {
+                            LqlError::exec("scan_ffn_slots clone ref overrides failed", e)
+                        })
+                    })
+                    .transpose()?;
+                let baseline_source = match &ref_ov_overrides {
+                    Some(rov) => OperandSource::overlaid(runtime.store(), rov),
+                    None => runtime.operands(),
+                };
+                detect_modified_ffn_slots(
+                    &baseline_source,
+                    &source,
+                    &dense.down,
+                    &dense.up,
+                    dense.gate.as_ref(),
+                    &w2,
+                    hidden,
+                    d_ff,
+                )?
+            } else {
+                Vec::new()
             };
-            detect_modified_ffn_slots(
-                &baseline_source,
-                &source,
-                &dense.down,
-                &dense.up,
-                dense.gate.as_ref(),
-                &w2,
-                hidden,
-                d_ff,
-            )?
-        } else {
-            Vec::new()
-        };
         let mut skip_slots: BTreeSet<usize> = opts
             .exclude_slots
             .iter()
@@ -290,9 +291,9 @@ impl Session {
             let e_pos = seq_len;
 
             let cached_ckpt = if soft_prompt.is_none() {
-                state_fp.as_deref().and_then(|fp| {
-                    prepared_cache.get_state_layer_at_most(fp, &prompt_ids, layer)
-                })
+                state_fp
+                    .as_deref()
+                    .and_then(|fp| prepared_cache.get_state_layer_at_most(fp, &prompt_ids, layer))
             } else {
                 None
             };
@@ -368,13 +369,19 @@ impl Session {
             }
 
             let down_in = tap_out.ffn_down_input.remove(&layer).ok_or_else(|| {
-                LqlError::Execution(format!("scan_ffn_slots: missing ffn_down_input at L{layer}"))
+                LqlError::Execution(format!(
+                    "scan_ffn_slots: missing ffn_down_input at L{layer}"
+                ))
             })?;
             let down_out = tap_out.ffn_down_output.remove(&layer).ok_or_else(|| {
-                LqlError::Execution(format!("scan_ffn_slots: missing ffn_down_output at L{layer}"))
+                LqlError::Execution(format!(
+                    "scan_ffn_slots: missing ffn_down_output at L{layer}"
+                ))
             })?;
             let pa_rows = post_attn_rows.ok_or_else(|| {
-                LqlError::Execution(format!("scan_ffn_slots: missing post_attention at L{layer}"))
+                LqlError::Execution(format!(
+                    "scan_ffn_slots: missing post_attention at L{layer}"
+                ))
             })?;
             let fin_rows = final_rows.ok_or_else(|| {
                 LqlError::Execution("scan_ffn_slots: missing final post_layer rows".into())
@@ -467,7 +474,11 @@ impl Session {
                     all_entries[a]
                         .max_impact
                         .total_cmp(&all_entries[b].max_impact)
-                        .then_with(|| all_entries[a].rms_impact.total_cmp(&all_entries[b].rms_impact))
+                        .then_with(|| {
+                            all_entries[a]
+                                .rms_impact
+                                .total_cmp(&all_entries[b].rms_impact)
+                        })
                         .then_with(|| a.cmp(&b))
                 });
                 let mut by_rms = candidates;
@@ -475,7 +486,11 @@ impl Session {
                     all_entries[a]
                         .rms_impact
                         .total_cmp(&all_entries[b].rms_impact)
-                        .then_with(|| all_entries[a].max_impact.total_cmp(&all_entries[b].max_impact))
+                        .then_with(|| {
+                            all_entries[a]
+                                .max_impact
+                                .total_cmp(&all_entries[b].max_impact)
+                        })
                         .then_with(|| a.cmp(&b))
                 });
                 let n_max = (target_n * 2).div_ceil(3);
@@ -495,7 +510,11 @@ impl Session {
                     all_entries[a]
                         .max_impact
                         .total_cmp(&all_entries[b].max_impact)
-                        .then_with(|| all_entries[a].rms_impact.total_cmp(&all_entries[b].rms_impact))
+                        .then_with(|| {
+                            all_entries[a]
+                                .rms_impact
+                                .total_cmp(&all_entries[b].rms_impact)
+                        })
                         .then_with(|| a.cmp(&b))
                 });
                 eval_slots.extend(by_max.into_iter().take(target_n));
@@ -516,17 +535,14 @@ impl Session {
         }
 
         // Evenly subsample tokens for ablation KL if `all_abl_tokens.len() > max_ablation_tokens`.
-        let abl_tokens: Vec<&SampledAblationToken> = if opts.max_ablation_tokens > 0
-            && all_abl_tokens.len() > opts.max_ablation_tokens
-        {
-            let n_all = all_abl_tokens.len();
-            let k = opts.max_ablation_tokens;
-            (0..k)
-                .map(|i| &all_abl_tokens[(i * n_all) / k])
-                .collect()
-        } else {
-            all_abl_tokens.iter().collect()
-        };
+        let abl_tokens: Vec<&SampledAblationToken> =
+            if opts.max_ablation_tokens > 0 && all_abl_tokens.len() > opts.max_ablation_tokens {
+                let n_all = all_abl_tokens.len();
+                let k = opts.max_ablation_tokens;
+                (0..k).map(|i| &all_abl_tokens[(i * n_all) / k]).collect()
+            } else {
+                all_abl_tokens.iter().collect()
+            };
 
         let mut ablation_mode = if layer == last_layer {
             "exact_last_layer"

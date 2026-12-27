@@ -10,8 +10,7 @@ use super::diff_seq_kl::{diff_seq_kl_with_resolved, DiffSeqKlReport, SeqKlFlipDl
 use super::diff_trace_divergence::aggregate_divergence_culprits;
 use super::prefix_plan::plan_prefix_trie_order;
 use super::ref_overlay::{
-    best_cand_resume_dirty_layer, first_dirty_layer_between, resolve_diff_baseline,
-    CompareBaseline,
+    best_cand_resume_dirty_layer, first_dirty_layer_between, resolve_diff_baseline, CompareBaseline,
 };
 use super::{encode_raw_prompt, prepared_operands_for_session};
 use crate::ast::{CaptureLayers, DlaTarget};
@@ -387,8 +386,8 @@ impl Session {
         }
         let trie = plan_prefix_trie_order(&token_seqs);
         let splits: Vec<Vec<u32>> = trie.shared_prefixes.into_iter().map(|(p, _)| p).collect();
-        let _splits_guard = (!splits.is_empty())
-            .then(|| prepared_cache.prefix().set_planned_splits_guard(splits));
+        let _splits_guard =
+            (!splits.is_empty()).then(|| prepared_cache.prefix().set_planned_splits_guard(splits));
         let subtrees = trie.subtrees;
         let workers = opts.workers.clamp(1, subtrees.len().clamp(1, 8));
 

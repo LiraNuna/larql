@@ -708,25 +708,27 @@ pub fn compute_relative_overlay_integrity_stats(
 
     let pairs: Vec<Option<((String, String), TensorAuditOutcome)>> = all_keys
         .into_par_iter()
-        .map(|key| match (cand_map.get(&key).copied(), base_map.get(&key).copied()) {
-            (Some(ct), Some(bt)) => {
-                if ct.sha256 == bt.sha256 && ct.bytes.len() == bt.bytes.len() {
-                    return None;
+        .map(
+            |key| match (cand_map.get(&key).copied(), base_map.get(&key).copied()) {
+                (Some(ct), Some(bt)) => {
+                    if ct.sha256 == bt.sha256 && ct.bytes.len() == bt.bytes.len() {
+                        return None;
+                    }
+                    let out = meta.audit_bf16_pair(&key, &ct.shape, &bt.bytes, &ct.bytes);
+                    Some((key, out))
                 }
-                let out = meta.audit_bf16_pair(&key, &ct.shape, &bt.bytes, &ct.bytes);
-                Some((key, out))
-            }
-            (Some(ct), None) => {
-                let out = meta.audit_against_base(&key, ct, &catalog, &seg_mmaps);
-                Some((key, out))
-            }
-            (None, Some(bt)) => {
-                // Candidate reverted to canonical Base; `|W_base - W_ref| == |W_ref - W_base|`.
-                let out = meta.audit_against_base(&key, bt, &catalog, &seg_mmaps);
-                Some((key, out))
-            }
-            (None, None) => None,
-        })
+                (Some(ct), None) => {
+                    let out = meta.audit_against_base(&key, ct, &catalog, &seg_mmaps);
+                    Some((key, out))
+                }
+                (None, Some(bt)) => {
+                    // Candidate reverted to canonical Base; `|W_base - W_ref| == |W_ref - W_base|`.
+                    let out = meta.audit_against_base(&key, bt, &catalog, &seg_mmaps);
+                    Some((key, out))
+                }
+                (None, None) => None,
+            },
+        )
         .collect();
 
     let mut diff_keys = Vec::new();

@@ -104,9 +104,24 @@ fn build_fixture() -> Wave3Fixture {
         }
         let ffn_norm = norm_values(HIDDEN, seed + 3);
         for sh in [&mut base_sh, &mut ref_sh, &mut l3_sh, &mut strong_sh] {
-            push_bf16(sh, &format!("{p}.operator_norm.weight"), &[HIDDEN], &op_norm);
-            push_bf16(sh, &format!("{p}.post_operator_norm.weight"), &[HIDDEN], &post_op_norm);
-            push_bf16(sh, &format!("{p}.post_ffn_norm.weight"), &[HIDDEN], &post_ffn_norm);
+            push_bf16(
+                sh,
+                &format!("{p}.operator_norm.weight"),
+                &[HIDDEN],
+                &op_norm,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.post_operator_norm.weight"),
+                &[HIDDEN],
+                &post_op_norm,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.post_ffn_norm.weight"),
+                &[HIDDEN],
+                &post_ffn_norm,
+            );
             push_bf16(sh, &format!("{p}.ffn_norm.weight"), &[HIDDEN], &ffn_norm);
         }
 
@@ -115,9 +130,24 @@ fn build_fixture() -> Wave3Fixture {
             let conv_w = lcg_values(HIDDEN * CONV_L_CACHE, seed + 5);
             let out_p = lcg_values(HIDDEN * HIDDEN, seed + 6);
             for sh in [&mut base_sh, &mut ref_sh, &mut l3_sh, &mut strong_sh] {
-                push_bf16(sh, &format!("{p}.conv.in_proj.weight"), &[3 * HIDDEN, HIDDEN], &in_p);
-                push_bf16(sh, &format!("{p}.conv.conv.weight"), &[HIDDEN, 1, CONV_L_CACHE], &conv_w);
-                push_bf16(sh, &format!("{p}.conv.out_proj.weight"), &[HIDDEN, HIDDEN], &out_p);
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.in_proj.weight"),
+                    &[3 * HIDDEN, HIDDEN],
+                    &in_p,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.conv.weight"),
+                    &[HIDDEN, 1, CONV_L_CACHE],
+                    &conv_w,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.conv.out_proj.weight"),
+                    &[HIDDEN, HIDDEN],
+                    &out_p,
+                );
             }
         } else {
             let qp = lcg_values(Q_HEADS * HEAD_DIM * HIDDEN, seed + 4);
@@ -144,13 +174,48 @@ fn build_fixture() -> Wave3Fixture {
                 (&mut l3_sh, &op_ref),
                 (&mut strong_sh, &op_strong),
             ] {
-                push_bf16(sh, &format!("{p}.self_attn.q_proj.weight"), &[Q_HEADS * HEAD_DIM, HIDDEN], &qp);
-                push_bf16(sh, &format!("{p}.self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &kp);
-                push_bf16(sh, &format!("{p}.self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &vp);
-                push_bf16(sh, &format!("{p}.self_attn.o_proj.weight"), &[HIDDEN, Q_HEADS * HEAD_DIM], o_mat);
-                push_bf16(sh, &format!("{p}.self_attn.q_norm.weight"), &[HEAD_DIM], &qn);
-                push_bf16(sh, &format!("{p}.self_attn.k_norm.weight"), &[HEAD_DIM], &kn);
-                push_bf16(sh, &format!("{p}.self_attn.gate_proj.weight"), &[Q_HEADS, HIDDEN], &gp);
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.q_proj.weight"),
+                    &[Q_HEADS * HEAD_DIM, HIDDEN],
+                    &qp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.k_proj.weight"),
+                    &[KV_HEADS * HEAD_DIM, HIDDEN],
+                    &kp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.v_proj.weight"),
+                    &[KV_HEADS * HEAD_DIM, HIDDEN],
+                    &vp,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.o_proj.weight"),
+                    &[HIDDEN, Q_HEADS * HEAD_DIM],
+                    o_mat,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.q_norm.weight"),
+                    &[HEAD_DIM],
+                    &qn,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.k_norm.weight"),
+                    &[HEAD_DIM],
+                    &kn,
+                );
+                push_bf16(
+                    sh,
+                    &format!("{p}.self_attn.gate_proj.weight"),
+                    &[Q_HEADS, HIDDEN],
+                    &gp,
+                );
             }
         }
 
@@ -172,9 +237,24 @@ fn build_fixture() -> Wave3Fixture {
             (&mut l3_sh, &w2_l3),
             (&mut strong_sh, &w2),
         ] {
-            push_bf16(sh, &format!("{p}.feed_forward.w1.weight"), &[INTERMEDIATE, HIDDEN], &w1);
-            push_bf16(sh, &format!("{p}.feed_forward.w2.weight"), &[HIDDEN, INTERMEDIATE], w2_cur);
-            push_bf16(sh, &format!("{p}.feed_forward.w3.weight"), &[INTERMEDIATE, HIDDEN], &w3);
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w1.weight"),
+                &[INTERMEDIATE, HIDDEN],
+                &w1,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w2.weight"),
+                &[HIDDEN, INTERMEDIATE],
+                w2_cur,
+            );
+            push_bf16(
+                sh,
+                &format!("{p}.feed_forward.w3.weight"),
+                &[INTERMEDIATE, HIDDEN],
+                &w3,
+            );
         }
     }
     base_sh.write(&base_ckpt);

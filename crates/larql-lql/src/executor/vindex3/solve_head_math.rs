@@ -193,7 +193,14 @@ pub(super) fn compile_solver_probes(
         let (id_a, label_a) = resolve_dla_target(tokenizer, &t.target_a, "FOR", vocab_size)?;
         let (id_b, label_b) = resolve_dla_target(tokenizer, &t.target_b, "VS", vocab_size)?;
         let u_diff = load_u_diff(
-            orig_ops, orig_source, proj, id_a, id_b, vocab_size, hidden, mult,
+            orig_ops,
+            orig_source,
+            proj,
+            id_a,
+            id_b,
+            vocab_size,
+            hidden,
+            mult,
         )?;
         compiled.push(CompiledProbe {
             id: t.id.clone(),
@@ -220,7 +227,14 @@ pub(super) fn compile_solver_probes(
         let (id_a, label_a) = resolve_dla_target(tokenizer, &p.target_a, "FOR", vocab_size)?;
         let (id_b, label_b) = resolve_dla_target(tokenizer, &p.target_b, "VS", vocab_size)?;
         let u_diff = load_u_diff(
-            orig_ops, orig_source, proj, id_a, id_b, vocab_size, hidden, mult,
+            orig_ops,
+            orig_source,
+            proj,
+            id_a,
+            id_b,
+            vocab_size,
+            hidden,
+            mult,
         )?;
         compiled.push(CompiledProbe {
             id: p.id.clone(),
@@ -307,8 +321,8 @@ pub(super) fn observe_probes_dedup(
         };
 
         let mut kv = v3_continuation(runtime)?.build();
-        let res_pt = resume_cache
-            .and_then(|(rl, cache)| cache[gi].as_deref().map(|rows| (rl, rows)));
+        let res_pt =
+            resume_cache.and_then(|(rl, cache)| cache[gi].as_deref().map(|rows| (rl, rows)));
         let (observed, mut tap_out) = if let Some((rl, rows)) = res_pt {
             let rp = ResumePoint {
                 next_layer: rl,
@@ -424,7 +438,8 @@ pub(super) fn observe_probes_dedup(
 
         for &k in &grp.probe_indices {
             let cp = &compiled[k];
-            let logit_diff = exit.logits[cp.token_id_a as usize] - exit.logits[cp.token_id_b as usize];
+            let logit_diff =
+                exit.logits[cp.token_id_a as usize] - exit.logits[cp.token_id_b as usize];
             let u_eff = match &plan.final_norm {
                 Some(norm) => norm_vjp(source, norm, &pre_final_row, &cp.u_diff)
                     .map_err(|e| LqlError::exec("solve_head_delta final_norm VJP failed", e))?,
@@ -436,8 +451,10 @@ pub(super) fn observe_probes_dedup(
                 let lp = &plan.layers[l];
                 let mut u_l = scale_layer_u(&u_eff, lp, source);
                 if let Some(ref post_norm) = lp.post_attention_norm {
-                    u_l = norm_vjp(source, post_norm, &attn_out_by_layer[&l], &u_l)
-                        .map_err(|e| LqlError::exec("solve_head_delta post_attn_norm VJP failed", e))?;
+                    u_l =
+                        norm_vjp(source, post_norm, &attn_out_by_layer[&l], &u_l).map_err(|e| {
+                            LqlError::exec("solve_head_delta post_attn_norm VJP failed", e)
+                        })?;
                 }
                 let mask = &attn_ballast_masks[&l];
                 u_by_layer.insert(
@@ -454,8 +471,10 @@ pub(super) fn observe_probes_dedup(
                 let lp = &plan.layers[l];
                 let mut u_l = scale_layer_u(&u_eff, lp, source);
                 if let Some(ref post_norm) = lp.post_ffn_norm {
-                    u_l = norm_vjp(source, post_norm, &down_out_by_layer[&l], &u_l)
-                        .map_err(|e| LqlError::exec("solve_head_delta post_ffn_norm VJP failed", e))?;
+                    u_l =
+                        norm_vjp(source, post_norm, &down_out_by_layer[&l], &u_l).map_err(|e| {
+                            LqlError::exec("solve_head_delta post_ffn_norm VJP failed", e)
+                        })?;
                 }
                 let mask = &ffn_ballast_masks[&l];
                 u_ffn_by_layer.insert(
